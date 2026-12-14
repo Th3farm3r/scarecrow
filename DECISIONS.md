@@ -9,7 +9,8 @@ Entries are dated. All dates are UTC.
 - [Part 1. Items verified before coding](#part-1-items-verified-before-coding)
 - [Part 2. Decisions taken](#part-2-decisions-taken)
 - [Part 3. Rulings from revision 2 of the specification](#part-3-rulings-from-revision-2-of-the-specification)
-- [Part 4. Open questions](#part-4-open-questions)
+- [Part 4. Rulings from revision 3 of the specification](#part-4-rulings-from-revision-3-of-the-specification)
+- [Part 5. Open questions](#part-5-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -310,11 +311,11 @@ Locked rewards are held in a lock ledger that only the host can write. It maps
 an address and a day to a count of wisps. It lives in the same state tree as
 the accounts, under its own key namespace, so `state_root` commits to both.
 
-At height (D + 8) times 720 the host removes every bucket for day D and tells
-the runtime to credit each amount. The runtime's interface is: apply a
-transaction, credit an account, read an account. It never stores, reads or
-releases a locked reward, and `Account` has no `locked` field. The earlier
-default, in which the runtime stored and swept buckets, is withdrawn.
+At height (D + 8) times 720 the host removes every bucket for day D and adds
+each amount to its account's balance. The runtime never stores, reads or
+releases a locked reward. The earlier default, in which the runtime stored and
+swept buckets, is withdrawn. Revision 3 narrows the runtime further. See R11
+and R12.
 
 ### R8. Shares, uncles and the payout window
 
@@ -337,99 +338,129 @@ scheme table.
   accepts.
 - The repository is pushed nowhere until a host is named.
 
-## Part 4. Open questions
+## Part 4. Rulings from revision 3 of the specification
+
+Revision 3 of the specification, dated 2026-12-14, answers the milestone 1
+report. Everything in this part is settled and is now written into the
+specification itself.
+
+### R11. The host owns who may act
+
+The host owns the signature check, the stored public key and the nonce. They
+live in an authentication record for each address, created at the first spend,
+which the runtime cannot read or write. An account is a balance and nothing
+else, and balances are the only state the runtime owns. The state tree holds
+three namespaces: balances, authentication records and the lock ledger.
+
+The earlier default, in which the runtime checked the nonce, is withdrawn.
+
+### R12. The runtime returns balance changes and writes nothing
+
+`sc-runtime` exposes one pure function. Given a transaction body, the balances
+it touches and the current settings, it returns a rejection or a list of
+balance changes. The host applies the changes only if all of these hold:
+
+- no balance but the sender's falls,
+- the sender's falls by no more than the amount plus the fee,
+- the changes sum to zero with the fee pool counted,
+- no balance goes negative.
+
+Otherwise the transaction is invalid. A later runtime written by the AI then
+cannot replay a transaction, swap a key or take coins from anyone but the
+sender.
+
+### R13. Order inside a block
+
+The host releases the buckets that mature at this height, then the transactions
+are applied in the order listed, then the host credits the block's rewards. A
+reward that matures at height 5,760 can be spent in block 5,760.
+
+### R14. Decoding, vectors, signing and address text
+
+- Decoding rejects trailing bytes, truncated input, a fourth uncle and an
+  oversized transaction. Rules about values are separate rule functions.
+- The ML-DSA-44 known-answer tests are the NIST ACVP and Project Wycheproof
+  vectors, run through both libraries. At milestone 1 both gave the expected
+  answer on all 220 vectors, and two property tests found no disagreement.
+- Signing is randomized. Signing one transfer twice gives two IDs, and the
+  nonce lets only one of them into the chain.
+- Only the exact lower-case address text the encoder produces is accepted.
+
+### R15. Block timestamps, `tx_root` and the genesis note
+
+- A block's timestamp may be earlier than its parent block's. There is no extra
+  block timestamp rule, because LWMA-1 handles out-of-order timestamps.
+- `tx_root` is the RFC 6962 Merkle root of the transaction IDs with SHA3-256.
+  An empty list gives the hash of the empty input.
+- The genesis candidate's `prev_block` is the SHA3-256 hash of the genesis
+  note.
+
+## Part 5. Open questions
 
 Each question states the default in force and the milestone it affects. None of
 these changes a number or a rule that the specification states.
 
-### Q11. What decoding rejects (milestone 1)
+### Q20. How the runtime learns the size of a transaction (milestone 2)
 
-The specification says malformed bytes are rejected, without listing what
-counts as malformed.
+The runtime checks that the fee covers the encoded size. It is given the
+transaction body, but the size also depends on the signature, which the runtime
+never sees.
 
-Default: decoding a structure fails on trailing bytes, on a truncated input, on
-an uncle list longer than 3, and on a transaction longer than 8,192 bytes.
-Borsh itself rejects an option tag other than 0 or 1. Rules about values, such
-as an unknown version or a wrong chain ID, are separate named rule functions
-and are not part of decoding.
-
-Built at milestone 1 as described. The transaction limit also applies to a
-transaction inside a block, so a block that carries an oversized transaction
-does not decode. A property test confirms that whatever decodes also encodes
-back to the same bytes, so each value has one encoding.
-
-### Q12. Source of the ML-DSA known-answer tests (milestone 1)
-
-`aws-lc-rs` ships no test vectors with its crate. Default: the tests use the
-NIST ACVP vectors for ML-DSA-44 key generation and signature verification, and
-the Project Wycheproof ML-DSA-44 verification vectors. Both sets run through
-both libraries, and the two must agree on every vector. The files are listed in
-`DEPENDENCIES.md`.
-
-Result at milestone 1: 25 key generation vectors, 15 NIST verification vectors
-and 180 Wycheproof vectors. Both libraries give the expected answer on all 220.
-Two property tests also compare them on random seeds and on signatures with one
-damaged byte, and found no disagreement.
-
-### Q13. Signing randomness (milestone 1)
-
-ML-DSA signing may be randomized or deterministic. Default: the library's
-default, which is randomized. A transaction ID covers the signature, so signing
-the same transfer twice gives two IDs. Only one can be included, because both
-use the same nonce.
-
-### Q19. Spelling of address text (milestone 1)
-
-Bech32m allows an address to be written in upper case, and a decoder can accept
-data bits that an encoder would never produce.
-
-Default: only the exact text the encoder produces is accepted. An upper-case
-address is rejected, as is one with the older Bech32 checksum. Each address then
-has one spelling, which matters wherever text addresses are compared.
-
-### Q14. Order of operations inside a block (milestone 2)
-
-The specification does not say whether matured buckets are released before or
-after the block's transactions.
-
-Default: the host releases matured buckets first, then applies the transactions
-in order, then credits the treasury and the lock ledger. A reward that matures
-at height 5,760 can therefore be spent in block 5,760.
-
-### Q15. Who checks the key and the signature (milestone 2)
-
-A transaction is valid when its key hashes to the sender address and its
-signature verifies. The host boundary puts signature checks outside the
+Default: the host passes the encoded size of the whole transaction next to the
+body. The alternative, in which the runtime adds the signature length of the
+scheme to the size of the body, would put the scheme table's lengths inside the
 runtime.
 
-Default: the host checks both, using the key in the transaction or the one the
-runtime returns from "read an account". The runtime checks the nonce, the
-balance, the fee and the recipient. It then depends only on `sc-primitives` and
-links no cryptography, which keeps it compiling to WASM.
+### Q21. What the settings hold (milestone 2)
 
-### Q16. Block timestamps along the main chain (milestone 3)
+The runtime is given "the current settings" without a list of them.
 
-The timestamp rule now constrains a share against its own share ancestors.
-Because a share may name any known valid block as `prev_block`, a block's
-timestamp can be earlier than its parent block's.
+Default: the fee rate and the treasury address. The runtime needs the treasury
+address to decide whether a recipient is allowed, and it cannot derive it,
+because it links no hash function.
 
-Default: no extra block rule. The LWMA-1 reference already handles
-out-of-order timestamps by treating such a block as one second after the
-previous one.
+### Q22. Which side checks the remaining transaction rules (milestone 2)
 
-### Q17. How `tx_root` is built (milestone 4)
+The specification assigns the nonce, the key and the signature to the host, and
+the fee, the recipient and the balance to the runtime. It does not assign the
+version, the chain ID or the rule that the amount is at least 1 wisp.
 
-The specification names a Merkle root of the transaction IDs without defining
-the tree.
+Default: the host checks the version and the chain ID, because they decide
+whether the transaction belongs to this chain at all. The runtime checks the
+amount, because it is part of what the action does.
 
-Default: the tree of RFC 6962 with SHA3-256, including its 0x00 leaf prefix and
-0x01 node prefix. It needs no duplicated leaves, which avoids a known way to
-forge two transaction lists with one root. An empty list gives the hash of the
-empty input.
+### Q23. A key supplied when it should not be, or missing when needed (milestone 2)
 
-### Q18. Where the genesis note is stored (milestone 4)
+The transaction's `public_key` is "present only when the sender has no stored
+key".
 
-The genesis block has "a short text note", but no structure has a field for it.
+Default: both directions are rules. A transaction that carries a key while one
+is stored is invalid, and so is one that carries no key while none is stored.
 
-Default: the genesis candidate's `prev_block` is the SHA3-256 hash of the note.
-Its `prev_share` is 32 zero bytes.
+### Q24. Runtime output that names an address twice (milestone 2)
+
+Default: the host adds up the changes for each address before it checks them.
+Splitting a debit across two entries therefore gains nothing.
+
+### Q25. Whether a zero balance is stored (milestone 2)
+
+An account "is created the first time the address receives coins". The
+specification does not say what happens when a balance returns to zero. The
+answer changes the state root.
+
+Default: a balance of zero is never stored. An address with no entry has a
+balance of zero, and an entry is removed when its balance reaches zero. The
+same holds for lock ledger buckets. The state is then a function of who holds
+what, and not of the history that led there. Authentication records are never
+removed, because a nonce must never repeat.
+
+### Q26. Where the host state lives, and what milestone 2 builds of the rewards (milestone 2)
+
+Default: the host's state, its transaction rules and its checks on the
+runtime's output live in `sc-chain`. The state is held in memory in ordered
+maps. The state tree and its key namespaces arrive with block rules at
+milestone 4, and storage at milestone 5.
+
+Milestone 2 also builds the reward amounts, the fee split and the lock
+schedule, because the supply property test needs them. Dividing the miner pool
+by share weight stays in milestone 4.
