@@ -1,5 +1,19 @@
 //! SHA3-256 hashing, the signature scheme table and address derivation.
 //!
-//! All cryptography comes from named libraries; nothing here is hand-written. Filled in at milestone 1.
+//! All cryptography comes from named libraries. Nothing here is hand-written:
+//! this crate only wires the libraries to the types of `sc-primitives`.
 
 #![forbid(unsafe_code)]
+
+pub mod address;
+pub mod hash;
+pub mod id;
+pub mod ml_dsa_44;
+pub mod scheme;
+
+pub use address::{
+    AddressError, address_from_public_key, decode_address, encode_address, treasury_address,
+};
+pub use hash::sha3_256;
+pub use id::{block_candidate_id, block_id, share_id, transaction_id};
+pub use scheme::{Scheme, SignatureError, scheme, verify};

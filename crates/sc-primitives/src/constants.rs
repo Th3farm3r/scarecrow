@@ -1,0 +1,133 @@
+//! Every consensus number, in one file.
+//!
+//! All consensus math uses integers. Percentages are written as a numerator
+//! and a denominator, never as a fraction.
+
+use crate::Wisps;
+
+// --- Coin ---------------------------------------------------------------
+
+/// Wisps in one straw.
+pub const WISPS_PER_STRAW: Wisps = 100_000_000;
+
+// --- Networks -----------------------------------------------------------
+
+/// Chain ID of the test network.
+pub const CHAIN_ID_TESTNET: u32 = 2;
+/// Chain ID reserved for the main network.
+pub const CHAIN_ID_MAINNET: u32 = 1;
+/// Bech32m address prefix on the test network.
+pub const ADDRESS_PREFIX_TESTNET: &str = "tscrw";
+/// Bech32m address prefix on the main network.
+pub const ADDRESS_PREFIX_MAINNET: &str = "scrw";
+/// Default peer-to-peer port.
+pub const DEFAULT_P2P_PORT: u16 = 28280;
+/// Default RPC port.
+pub const DEFAULT_RPC_PORT: u16 = 28281;
+
+// --- Versions -----------------------------------------------------------
+
+/// The only transaction version phase 1 accepts.
+pub const TRANSACTION_VERSION: u8 = 1;
+/// The only share header version phase 1 accepts.
+pub const SHARE_VERSION: u8 = 1;
+
+// --- Timing -------------------------------------------------------------
+
+/// Target seconds between blocks.
+pub const BLOCK_TIME_TARGET_SECS: u64 = 120;
+/// Target seconds between shares.
+pub const SHARE_TIME_TARGET_SECS: u64 = 10;
+/// Blocks in one day at the target block time.
+pub const BLOCKS_PER_DAY: u64 = 720;
+/// A share's timestamp must be later than the median of this many ancestors.
+pub const TIMESTAMP_MEDIAN_WINDOW: usize = 11;
+/// A share's timestamp may be at most this many seconds ahead of the node's
+/// clock. Every block is a share, so this one limit covers both chains.
+pub const TIMESTAMP_FUTURE_LIMIT_SECS: u64 = 60;
+
+// --- Emission -----------------------------------------------------------
+
+/// The full block reward, reached at the end of the ramp.
+pub const FULL_BLOCK_REWARD: Wisps = 10 * WISPS_PER_STRAW;
+/// Blocks over which the reward ramps up from zero. This is 30 days.
+pub const REWARD_RAMP_BLOCKS: u64 = 21_600;
+/// The treasury receives the block reward divided by this number, which is 10%.
+pub const TREASURY_REWARD_DIVISOR: u64 = 10;
+
+// --- Fees ---------------------------------------------------------------
+
+/// Minimum fee for each byte of an encoded transaction.
+pub const FEE_RATE_WISPS_PER_BYTE: Wisps = 100;
+/// The treasury receives total fees divided by this number, which is half.
+pub const TREASURY_FEE_DIVISOR: u64 = 2;
+
+// --- Share chain and payouts ----------------------------------------------
+
+/// Direct ancestor shares in the payout window. This is about 6 hours.
+pub const PAYOUT_WINDOW_SHARES: u64 = 2_160;
+/// Most uncles one share may include.
+pub const MAX_UNCLES: usize = 3;
+/// An uncle of a share at height n has a height from n-1 down to n minus this.
+pub const MAX_UNCLE_DEPTH: u64 = 3;
+/// Percentage of an uncle's difficulty credited to the uncle's own miner.
+pub const UNCLE_WEIGHT_PERCENT: u128 = 80;
+/// Percentage of an uncle's difficulty credited to the miner that included it.
+pub const UNCLE_INCLUDER_WEIGHT_PERCENT: u128 = 20;
+/// Shares that no best-chain block's payout depends on are pruned after this
+/// many seconds, which is 7 days.
+pub const SHARE_PRUNE_AFTER_SECS: u64 = 7 * 24 * 60 * 60;
+
+// --- Reward lock ----------------------------------------------------------
+
+/// Blocks in one lock bucket. A bucket covers one day.
+pub const LOCK_BUCKET_BLOCKS: u64 = BLOCKS_PER_DAY;
+/// A bucket is released this many bucket-lengths after it opens, so every
+/// reward waits at least 7 days.
+pub const LOCK_RELEASE_AFTER_BUCKETS: u64 = 8;
+
+// --- Difficulty -----------------------------------------------------------
+
+/// LWMA-1 window for the main chain, in blocks.
+pub const BLOCK_DIFFICULTY_WINDOW: u64 = 60;
+/// LWMA-1 window for the share chain, in shares.
+pub const SHARE_DIFFICULTY_WINDOW: u64 = 120;
+/// Block difficulty until the block window is full.
+pub const STARTING_BLOCK_DIFFICULTY: u128 = 60_000;
+/// Share difficulty until the share window is full.
+pub const STARTING_SHARE_DIFFICULTY: u128 = 5_000;
+
+// --- Proof of work ----------------------------------------------------------
+
+/// The RandomX key changes every this many blocks.
+pub const RANDOMX_KEY_INTERVAL_BLOCKS: u64 = 2_048;
+/// A new RandomX key takes effect this many blocks after the block it names.
+pub const RANDOMX_KEY_LAG_BLOCKS: u64 = 64;
+/// The Argon salt compiled into RandomX. It is the only change from the
+/// library's default configuration.
+pub const RANDOMX_ARGON_SALT: &str = "ScarecrowTestRX";
+
+// --- Size limits ------------------------------------------------------------
+
+/// Largest encoded block, in bytes.
+pub const MAX_BLOCK_SIZE: usize = 1_000_000;
+/// Largest encoded transaction, in bytes.
+pub const MAX_TRANSACTION_SIZE: usize = 8_192;
+
+// --- Signatures and addresses -------------------------------------------------
+
+/// Scheme ID of the treasury address. It has no signature rule, so no
+/// transaction from it can ever be valid.
+pub const SCHEME_ID_TREASURY: u8 = 0x00;
+/// Scheme ID of ML-DSA-44.
+pub const SCHEME_ID_ML_DSA_44: u8 = 0x01;
+/// Bytes in an ML-DSA-44 public key.
+pub const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1_312;
+/// Bytes in an ML-DSA-44 signature.
+pub const ML_DSA_44_SIGNATURE_LEN: usize = 2_420;
+/// Context string bound into every transaction signature.
+pub const TRANSACTION_SIGNATURE_CONTEXT: &[u8] = b"scarecrow/tx/v1";
+/// Text hashed to give the treasury address.
+pub const TREASURY_ADDRESS_TEXT: &[u8] = b"scarecrow/treasury";
+/// Bytes in an address: the scheme ID, then a 32-byte hash.
+pub const ADDRESS_LEN: usize = 33;

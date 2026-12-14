@@ -8,8 +8,9 @@ The coin is called straw. One straw divides into 100,000,000 wisps.
 
 ## Status
 
-Milestone 0 of 7 is complete: the workspace is scaffolded and the checks run.
-There is no working node yet.
+Milestone 1 of 7 is complete: the types, constants, canonical encoding,
+hashing, signature wrapper and addresses are built and tested. There is no
+working node yet.
 
 ## Layout
 
@@ -34,7 +35,8 @@ ci/check.sh
 ```
 
 The script needs `cargo-deny` and `cargo-audit`, installed with
-`cargo install --locked cargo-deny cargo-audit`.
+`cargo install --locked cargo-deny cargo-audit`. Building needs a C compiler
+for the signature library.
 
 ## Records
 

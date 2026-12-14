@@ -9,12 +9,22 @@ yanked = "deny"
 [licenses]
 # Licences compatible with shipping this workspace under MIT OR Apache-2.0.
 # Extend this list only with a matching entry in DEPENDENCIES.md.
-allow = ["MIT", "Apache-2.0"]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    # aws-lc-rs and the AWS-LC code it builds.
+    "ISC",
+    "BSD-3-Clause",
+    # unicode-ident, used at build time by the derive macros.
+    "Unicode-3.0",
+]
 unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Crates of this workspace depend on each other by path, with no version.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

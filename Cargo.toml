@@ -19,6 +19,20 @@ rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[workspace.dependencies]
+# Every entry here has a row in DEPENDENCIES.md.
+sc-primitives = { path = "crates/sc-primitives" }
+
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "unstable"] }
+bech32 = "0.12.0"
+borsh = { version = "1.9.0", features = ["derive"] }
+sha3 = "0.12.0"
+
+# Test-only.
+ml-dsa = "=0.1.3"
+proptest = "1"
+serde_json = "1"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

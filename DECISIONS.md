@@ -236,6 +236,23 @@ stable in 1.100.1. Release builds will go through a script that passes
 `--remap-path-prefix` and `-ffile-prefix-map`, and CI will search the binaries
 for paths. This is built at milestone 7, before any binary is published.
 
+### D8. Independent test vectors
+
+Fixed vectors for encodings, IDs and addresses are computed by two short Python
+scripts kept beside them. The scripts encode Borsh by hand, take SHA3-256 from
+Python's standard library and implement Bech32m from the BIP-350 reference.
+They share no code with the Rust implementation, so a vector that matches
+checks the format itself and not just a round trip. Python is needed only to
+regenerate the vectors.
+
+### D9. A transaction is two structures in code
+
+`Transaction` holds a `TransactionBody` and the signature. The body's Borsh
+encoding is the signed message, and the transaction's encoding is the body
+followed by the signature. The bytes are exactly the field order of the
+specification. The split only stops the signed message and the encoding from
+drifting apart.
+
 ## Part 3. Rulings from revision 2 of the specification
 
 Revision 2 of the specification, dated 2026-12-14, answers the milestone 0
@@ -336,6 +353,11 @@ Borsh itself rejects an option tag other than 0 or 1. Rules about values, such
 as an unknown version or a wrong chain ID, are separate named rule functions
 and are not part of decoding.
 
+Built at milestone 1 as described. The transaction limit also applies to a
+transaction inside a block, so a block that carries an oversized transaction
+does not decode. A property test confirms that whatever decodes also encodes
+back to the same bytes, so each value has one encoding.
+
 ### Q12. Source of the ML-DSA known-answer tests (milestone 1)
 
 `aws-lc-rs` ships no test vectors with its crate. Default: the tests use the
@@ -344,12 +366,26 @@ the Project Wycheproof ML-DSA-44 verification vectors. Both sets run through
 both libraries, and the two must agree on every vector. The files are listed in
 `DEPENDENCIES.md`.
 
+Result at milestone 1: 25 key generation vectors, 15 NIST verification vectors
+and 180 Wycheproof vectors. Both libraries give the expected answer on all 220.
+Two property tests also compare them on random seeds and on signatures with one
+damaged byte, and found no disagreement.
+
 ### Q13. Signing randomness (milestone 1)
 
 ML-DSA signing may be randomized or deterministic. Default: the library's
 default, which is randomized. A transaction ID covers the signature, so signing
 the same transfer twice gives two IDs. Only one can be included, because both
 use the same nonce.
+
+### Q19. Spelling of address text (milestone 1)
+
+Bech32m allows an address to be written in upper case, and a decoder can accept
+data bits that an encoder would never produce.
+
+Default: only the exact text the encoder produces is accepted. An upper-case
+address is rejected, as is one with the older Bech32 checksum. Each address then
+has one spelling, which matters wherever text addresses are compared.
 
 ### Q14. Order of operations inside a block (milestone 2)
 
