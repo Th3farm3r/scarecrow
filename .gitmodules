@@ -1,0 +1,3 @@
+[submodule "crates/sc-pow/vendor/RandomX"]
+	path = crates/sc-pow/vendor/RandomX
+	url = https://github.com/tevador/RandomX.git

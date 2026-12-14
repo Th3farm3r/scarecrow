@@ -8,11 +8,17 @@ The coin is called straw. One straw divides into 100,000,000 wisps.
 
 ## Status
 
-Milestone 2 of 7 is complete. The types, encoding, hashing, signatures and
-addresses are built, and so is the state transition: the runtime decides what a
-transfer does and returns balance changes, and the host decides who may act,
-checks those changes, and keeps the nonces, the stored keys and the reward
-lock. There is no working node yet.
+Milestone 3 of 7 is complete. Built and tested so far:
+
+- the types, encoding, hashing, signatures and addresses;
+- the state transition: the runtime decides whether a transfer is acceptable
+  and returns balance changes, and the host decides who may act, checks the
+  exact effect of those changes, and keeps the nonces, the stored keys and the
+  reward lock;
+- proof of work: the RandomX binding with the Scarecrow salt, the key
+  schedule, the difficulty target and the LWMA-1 difficulty algorithm.
+
+There is no working node yet.
 
 ## Layout
 
@@ -20,13 +26,25 @@ lock. There is no working node yet.
 | --- | --- |
 | `sc-primitives` | Types, constants, encoding |
 | `sc-crypto` | Hashing, the signature wrapper, address derivation |
-| `sc-pow` | The RandomX binding and key handling |
-| `sc-runtime` | The runtime: one pure function that turns a transfer into balance changes |
+| `sc-pow` | The RandomX binding, key handling, the difficulty target and LWMA-1 |
+| `sc-runtime` | The pure transaction function and its rules: amount, fee, recipient and balance |
 | `sc-sharechain` | Share validation, the payout window, share storage |
-| `sc-chain` | The host state and its checks, rewards and the reward lock, block validation, fork choice, difficulty, storage |
+| `sc-chain` | Host rules and host state, rewards and the lock schedule, block validation, fork choice, storage |
 | `sc-net` | Peer-to-peer networking and sync |
 | `sc-node` | The `scarecrowd` binary, miner and RPC |
 | `sc-wallet` | The `scarecrow-cli` binary |
+
+## Building
+
+RandomX is a git submodule. After cloning, fetch it:
+
+```
+git submodule update --init
+```
+
+Building needs a C and C++ compiler and CMake. The build script of `sc-pow`
+builds RandomX with one line changed, the Argon salt, and fails if it cannot
+make that change.
 
 ## Checks
 
@@ -37,17 +55,5 @@ ci/check.sh
 ```
 
 The script needs `cargo-deny` and `cargo-audit`, installed with
-`cargo install --locked cargo-deny cargo-audit`. Building needs a C compiler
-for the signature library.
-
-## Records
-
-- [DECISIONS.md](DECISIONS.md) records what was verified before coding, the
-  decisions taken and the open questions.
-- [DEPENDENCIES.md](DEPENDENCIES.md) lists each library, its version and why it
-  was chosen.
-
-## Licence
-
-Licensed under either of the [MIT licence](LICENSE-MIT) or the
-[Apache Licence, Version 2.0](LICENSE-APACHE), at your option.
+`cargo install --locked cargo-deny cargo-audit`. One step builds the RandomX
+dataset and needs 2 GB of free memory.

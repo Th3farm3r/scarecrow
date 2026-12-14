@@ -11,7 +11,8 @@ Entries are dated. All dates are UTC.
 - [Part 3. Rulings from revision 2 of the specification](#part-3-rulings-from-revision-2-of-the-specification)
 - [Part 4. Rulings from revision 3 of the specification](#part-4-rulings-from-revision-3-of-the-specification)
 - [Part 5. Rulings from revision 4 of the specification](#part-5-rulings-from-revision-4-of-the-specification)
-- [Part 6. Open questions](#part-6-open-questions)
+- [Part 6. Questions settled by revision 4](#part-6-questions-settled-by-revision-4)
+- [Part 7. Open questions](#part-7-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -58,9 +59,14 @@ Two consequences:
   phase 1 accepts. A main network with its own salt needs its own build.
 
 Checked locally: v1.2.3 with only the salt line changed builds cleanly. Its test
-binary passes 75 tests and skips the ones tied to the default configuration.
-The hashes differ from the default build, as expected. New vectors for the
-changed salt are recorded at milestone 3.
+binary passes 75 tests and skips 18 that are tied to the upstream salt. The
+hashes differ from the default build, as expected.
+
+Corrected at milestone 3: the test binary does not end cleanly with a changed
+salt. After those 93 tests it stops at test 94, "Preserve rounding mode", which
+compares a hash with the upstream-salt answer but is not skipped when the salt
+differs. That is an oversight in the upstream test, not a fault in the library.
+The milestone 0 note above left it out. See Q40.
 
 ### V3. Rust binding: write a thin FFI layer
 
@@ -77,7 +83,7 @@ set the salt safely, so `sc-pow` gets its own thin FFI layer.
   CPUs.
 
 **Decision.** `sc-pow` vendors RandomX v1.2.3 as a git submodule pinned to the
-commit above. Its build script copies the source to the build directory, replaces
+commit above, at `crates/sc-pow/vendor/RandomX`. Its build script copies the source to the build directory, replaces
 the salt line, and fails the build if the expected original line is not found.
 The FFI surface is about ten functions. A startup self-test hashes a fixed input
 and compares it with the recorded vector, so a wrong salt cannot go unnoticed.
@@ -297,8 +303,11 @@ not mention them:
 
 - The arithmetic follows the reference line by line, including its overflow
   branch and threshold, widened from 64-bit to 128-bit integers.
-- The reference's optional step that zeroes low digits for readability is left
-  out, in the generator as well as in the Rust code.
+- The reference's optional step that zeroes low digits for readability was to
+  be left out, in the generator as well as in the Rust code. **Withdrawn at
+  milestone 3.** The step is inside the reference function, so leaving it out
+  means editing the reference, and the specification says the reference is
+  compiled unchanged and matched exactly. The step is now in. See Q34.
 
 ### R6. Timestamp limit: 60 seconds
 
@@ -426,6 +435,11 @@ milestones lean on them: a zero entry is never stored and authentication
 records are never removed (Q25), the runtime's output does not name the fee
 pool and sums to exactly minus the fee (Q27), and reward crediting belongs to
 `sc-chain` (Q31).
+
+## Part 6. Questions settled by revision 4
+
+Each of these was logged at milestone 2 with the default below. Revision 4
+rules that all of them stand, and Q28 led to R16.
 
 ### Q20. How the runtime learns the size of a transaction (milestone 2)
 
@@ -555,3 +569,148 @@ Default: `sc-runtime` is a `no_std` crate that depends only on `sc-primitives`.
 `ci/check-runtime.sh` builds it for `wasm32-unknown-unknown` and fails if it
 gains the standard library, a hash, a signature library, a source of
 randomness or a host crate.
+
+## Part 7. Open questions
+
+Each question states the default in force. All were logged at milestone 3.
+Q34 to Q36 change what difficulty a chain computes, so they are the ones to
+rule on before milestone 4 builds on them.
+
+### Q33. Where LWMA-1 lives (milestone 3)
+
+The workspace table puts difficulty in `sc-chain`. Both chains use the one
+algorithm, and `sc-sharechain` cannot depend on `sc-chain`, because a block is
+a share and block validation will call share validation.
+
+Default: the algorithm and its two parameter sets live in `sc-pow`, below both
+crates. `sc-chain` and `sc-sharechain` will each call it with their own window
+of entries.
+
+### Q34. The reference's digit step is part of the algorithm (milestone 3)
+
+The published LWMA-1 function ends with a step its comment calls optional: it
+rounds the result to three or four significant digits "for easy reading". The
+step is inside the function body. R5 recorded a default to leave it out.
+
+The specification says the generator "compiles the reference C++ unchanged" and
+the Rust code "must match them exactly". Both cannot hold with the step left
+out, so the earlier default is withdrawn.
+
+Default: the step is in. The Rust function follows the reference to its last
+line and equals it on every vector. The effect on the chain is that a
+difficulty above 1,000 is a round number, at most half a percent from the
+unrounded value.
+
+The alternative is to edit the reference, by removing the step, and say so.
+The Rust change would be the removal of one loop.
+
+### Q35. The reference overflows 64 bits for the block parameters (milestone 3)
+
+This is a fault in the reference, found by the generator. The reference
+multiplies the average difficulty by N times (N + 1) times T times 99 in 64-bit
+integers, and switches to a divide-first formula only above 2,000,000 times N
+squared times T. For a window of 60 at 120 seconds that product passes 64 bits
+when the average difficulty is above 424,250,337,476, while the switch comes
+at 864,000,000,000. Between the two the reference as written returns a wrong,
+wrapped value. For a window of 120 at 10 seconds the switch comes first, and
+nothing wraps.
+
+Default: as R5 already says, the Rust code uses 128-bit integers, where the
+product cannot overflow, and keeps the reference's switch point. The generator
+compiles the unchanged reference twice, as written and with its integers
+widened to 128 bits by a macro. The two builds agree on every vector outside
+that range. Inside it, 56 vectors are marked, and the Rust code must equal the
+widened result.
+
+That range means a block difficulty near 4e11, which is a hash rate of about
+3.5 billion hashes a second. A test network will not reach it.
+
+### Q36. A difficulty is never zero (milestone 3)
+
+The reference can return zero: a window of difficulty 1 with slow blocks gives
+1 times 99 divided by 600. Sixty-one of the committed vectors are zero. A
+chain could get there if mining almost stopped for a few days. At zero the rule
+"hash times D is less than 2 to the power 256" holds for every hash, and the
+next average is zero again, so the chain could never recover.
+
+Default: two guards. `next_difficulty` raises a result of zero to 1. At 1 every
+hash is still a block, but the blocks then arrive at once and the difficulty
+climbs tenfold per window, which a test shows. And `meets_difficulty` holds for
+no hash when the difficulty is zero.
+
+### Q37. When the window is full (milestone 3)
+
+"Each [starting difficulty] applies until its window is full." The reference
+needs N + 1 timestamps to measure N solve times.
+
+Default: the window is full when the chain holds N + 1 entries, counting the
+genesis entry. Blocks 1 to 60 carry 60,000 and block 61 is the first with a
+computed difficulty. Shares 1 to 120 carry 5,000 and share 121 is the first.
+The genesis timestamp is therefore in the first windows. It is a constant that
+may lie well before the first mined block, and the algorithm's limit of six
+target times on any one solve time bounds its effect.
+
+### Q38. Inputs the reference does not handle (milestone 3)
+
+The reference subtracts the target time from the oldest timestamp, which goes
+below zero for a timestamp in the first seconds of 1970. It also assumes its
+sums fit.
+
+Default: both are errors, and the share or block is invalid. A window whose
+oldest timestamp is less than the target time is refused. A window whose
+difficulties sum past 128 bits is refused. The tests show that the sum is the
+only step that can overflow.
+
+### Q39. How RandomX is run (milestone 3)
+
+The specification fixes the algorithm and the mode: light to verify, fast to
+mine. It leaves the library's speed options open. None of them changes a hash.
+
+Default:
+
+- The just-in-time compiler is used where the CPU supports it, with the
+  library's `SECURE` option, which keeps its pages from being writable and
+  executable at once. Measured through the binding: 12.3 ms per hash in light
+  mode, the same as without the option at milestone 0.
+- Hardware AES and the faster Argon2 routines are used when the CPU has them.
+- Large pages are not used. They need system configuration.
+- The verifier keeps the machines of the two most recent keys, 256 MB each, so
+  the change from one key to the next does not rebuild a cache per share.
+- RandomX is always built optimized, whatever the Rust profile, and with
+  `ARCH=default`, so a binary is not tied to the CPU it was built on.
+
+### Q40. RandomX's own tests under a changed salt (milestone 3)
+
+`ci/check-randomx.sh` builds RandomX twice. Unchanged, its test program passes
+all 95 tests. With the Scarecrow salt, 75 pass, 18 are skipped as tied to the
+upstream salt, and the program then stops at test 94, which lacks that guard.
+See the correction under V2.
+
+Default: the script requires exactly that outcome and fails on any other. The
+property test 94 is about, that the floating point rounding mode is restored
+after a hash, is checked by the vector generator instead.
+
+### Q41. A build variable that makes a wrong build on purpose (milestone 3)
+
+"The startup self-test fails on a build with the wrong salt" needs a build with
+the wrong salt.
+
+Default: the build script of `sc-pow` reads one variable,
+`SC_POW_WRONG_SALT_FOR_SELF_TEST`. Set to 1, it builds RandomX with a fixed
+wrong salt and prints a warning. It can set no other salt. `ci/check-randomx.sh`
+uses it to build the self-test in a separate directory and requires it to fail
+with the self-test's own message. A node built this way does not start.
+
+### Q42. The self-test (milestone 3)
+
+Default: the self-test hashes one fixed input under one fixed key in light
+mode, with the engine the node will use, and compares 32 bytes. It takes about
+half a second. Its expected hash is the first committed vector, written by the
+C++ generator. Calling it at startup is milestone 7, when the node is built.
+
+### Q43. Cloning needs the submodule (milestone 3)
+
+RandomX is a git submodule, as V3 decided, so its source is not in this
+repository and a clone needs `git submodule update --init`, which fetches from
+GitHub. The build fails with that instruction if the source is missing. The
+alternative is to copy the source into the repository.

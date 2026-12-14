@@ -1,11 +1,24 @@
 [package]
 name = "sc-pow"
-description = "Scarecrow RandomX binding and key handling"
+description = "Scarecrow proof of work: the RandomX binding, key handling and difficulty"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+build = "build.rs"
+# The RandomX library is linked statically under this name.
+links = "randomx"
+
+[dependencies]
+sc-primitives.workspace = true
+
+[build-dependencies]
+cmake.workspace = true
+sc-primitives.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

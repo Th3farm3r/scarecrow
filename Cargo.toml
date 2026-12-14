@@ -28,6 +28,7 @@ sc-runtime = { path = "crates/sc-runtime" }
 aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "unstable"] }
 bech32 = "0.12.0"
 borsh = { version = "1.9.0", features = ["derive"] }
+cmake = "0.1.58"
 sha3 = "0.12.0"
 
 # Test-only.

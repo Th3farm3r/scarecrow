@@ -538,6 +538,11 @@ version = "0.1.0"
 [[package]]
 name = "sc-pow"
 version = "0.1.0"
+dependencies = [
+ "cmake",
+ "proptest",
+ "sc-primitives",
+]
 
 [[package]]
 name = "sc-primitives"

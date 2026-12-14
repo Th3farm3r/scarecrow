@@ -14,6 +14,15 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 step "Tests"
 cargo test --workspace --locked
 
+step "Fast mode of RandomX (needs 2 GB of memory)"
+cargo test --locked --package sc-pow --test randomx -- --ignored
+
+step "RandomX: the pinned source, its reference tests, the vectors and the self-test"
+ci/check-randomx.sh
+
+step "LWMA-1: the vectors come from the unchanged reference"
+ci/check-lwma.sh
+
 step "unsafe appears only in the RandomX binding"
 ci/check-unsafe.sh
 
