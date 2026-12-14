@@ -5,8 +5,8 @@ use proptest::option;
 use proptest::prelude::*;
 use sc_primitives::constants::{MAX_TRANSACTION_SIZE, MAX_UNCLES};
 use sc_primitives::{
-    Address, AuthRecord, Block, BlockCandidate, Hash256, ShareHeader, Transaction, TransactionBody,
-    Uncles, Wisps, decode, encode,
+    Address, AuthRecord, Block, BlockCandidate, Hash256, Share, ShareHeader, Transaction,
+    TransactionBody, Uncles, Wisps, decode, encode,
 };
 
 // --- Fixed vectors ----------------------------------------------------------
@@ -155,6 +155,27 @@ fn block_matches_golden_vector() {
         transactions: vec![sample_transaction()],
     };
     assert_golden("BLOCK", &block);
+}
+
+#[test]
+fn a_share_is_its_header_followed_by_its_candidate() {
+    let share = Share {
+        header: sample_share_header(),
+        candidate: sample_candidate(),
+    };
+    let mut expected = golden("SHARE_HEADER");
+    expected.extend(golden("BLOCK_CANDIDATE"));
+    assert_eq!(encode(&share), expected);
+    assert_eq!(decode::<Share>(&expected).unwrap(), share);
+
+    // A block with no transactions is the same bytes and an empty list.
+    let block = Block {
+        share_header: sample_share_header(),
+        candidate: sample_candidate(),
+        transactions: Vec::new(),
+    };
+    expected.extend([0, 0, 0, 0]);
+    assert_eq!(encode(&block), expected);
 }
 
 // --- Malformed input ----------------------------------------------------------
@@ -393,6 +414,12 @@ proptest! {
     #[test]
     fn share_header_round_trips(value in share_header()) {
         prop_assert_eq!(decode::<ShareHeader>(&encode(&value)).unwrap(), value);
+    }
+
+    #[test]
+    fn share_round_trips(header in share_header(), candidate in candidate()) {
+        let value = Share { header, candidate };
+        prop_assert_eq!(decode::<Share>(&encode(&value)).unwrap(), value);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "sc-chain"
-description = "Scarecrow block validation, fork choice, difficulty and storage"
+description = "Scarecrow host rules, rewards, state root, block validation and fork choice"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,16 @@ publish.workspace = true
 sc-primitives.workspace = true
 sc-crypto.workspace = true
 sc-runtime.workspace = true
+sc-pow.workspace = true
+sc-sharechain.workspace = true
+anyhow.workspace = true
+borsh.workspace = true
+jmt.workspace = true
 
 [dev-dependencies]
+# The in-memory tree store of `jmt`, to compare a tree kept up to date block
+# by block with one built from nothing.
+jmt = { workspace = true, features = ["mocks"] }
 proptest.workspace = true
 
 [lints]

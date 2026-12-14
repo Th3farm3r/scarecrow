@@ -5,7 +5,7 @@ use std::io;
 use borsh::{BorshDeserialize, BorshSerialize};
 
 use crate::constants::MAX_UNCLES;
-use crate::{Address, Hash256};
+use crate::{Address, BlockCandidate, Hash256};
 
 /// The uncle list of a share: at most [`MAX_UNCLES`] share IDs.
 ///
@@ -69,4 +69,17 @@ pub struct ShareHeader {
     pub block_commitment: Hash256,
     /// Varied by the miner.
     pub nonce: u64,
+}
+
+/// A share as peers exchange it: a share header and the block candidate it
+/// commits to.
+///
+/// A share whose hash also meets the candidate's block difficulty becomes a
+/// block once its transactions are attached.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct Share {
+    /// The header that was hashed.
+    pub header: ShareHeader,
+    /// The candidate named by the header's `block_commitment`.
+    pub candidate: BlockCandidate,
 }

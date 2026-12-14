@@ -24,4 +24,4 @@ pub mod verifier;
 pub use key::randomx_key_height;
 pub use self_test::{SelfTestError, self_test};
 pub use target::meets_difficulty;
-pub use verifier::Verifier;
+pub use verifier::{ProofOfWork, Verifier};

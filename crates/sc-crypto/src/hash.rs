@@ -16,3 +16,24 @@ pub fn sha3_256_of_parts(parts: &[&[u8]]) -> Hash256 {
     }
     Hash256(hasher.finalize().into())
 }
+
+/// SHA3-256 fed in pieces, for callers that cannot hold the whole input.
+#[derive(Clone, Default)]
+pub struct Sha3Stream(Sha3_256);
+
+impl Sha3Stream {
+    /// A hasher that has read nothing.
+    pub fn new() -> Sha3Stream {
+        Sha3Stream(Sha3_256::new())
+    }
+
+    /// Reads more of the input.
+    pub fn update(&mut self, data: &[u8]) {
+        self.0.update(data);
+    }
+
+    /// The hash of everything read.
+    pub fn finalize(self) -> Hash256 {
+        Hash256(self.0.finalize().into())
+    }
+}

@@ -10,6 +10,15 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[dependencies]
+sc-primitives = { workspace = true }
+sc-pow = { workspace = true }
+sc-sharechain = { workspace = true }
+sc-chain = { workspace = true }
+
+[dev-dependencies]
+sc-crypto = { workspace = true }
+
 [[bin]]
 name = "scarecrowd"
 path = "src/main.rs"

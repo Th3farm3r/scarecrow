@@ -32,6 +32,14 @@ pub const TRANSACTION_VERSION: u8 = 1;
 /// The only share header version phase 1 accepts.
 pub const SHARE_VERSION: u8 = 1;
 
+// --- Genesis ------------------------------------------------------------
+
+/// Timestamp of the genesis block: 2026-12-14 00:00:00 UTC.
+pub const GENESIS_TIMESTAMP: u64 = 1_797_206_400;
+/// The genesis note. The genesis candidate's `prev_block` is its SHA3-256
+/// hash.
+pub const GENESIS_NOTE: &[u8] = b"Scarecrow test network, phase 1.";
+
 // --- Timing -------------------------------------------------------------
 
 /// Target seconds between blocks.
@@ -85,6 +93,15 @@ pub const LOCK_BUCKET_BLOCKS: u64 = BLOCKS_PER_DAY;
 /// A bucket is released this many bucket-lengths after it opens, so every
 /// reward waits at least 7 days.
 pub const LOCK_RELEASE_AFTER_BUCKETS: u64 = 8;
+
+// --- State tree -----------------------------------------------------------
+
+/// First byte of a state tree key that holds a balance.
+pub const STATE_NAMESPACE_BALANCES: u8 = 0x01;
+/// First byte of a state tree key that holds an authentication record.
+pub const STATE_NAMESPACE_AUTH_RECORDS: u8 = 0x02;
+/// First byte of a state tree key that holds a lock ledger bucket.
+pub const STATE_NAMESPACE_LOCK_LEDGER: u8 = 0x03;
 
 // --- Difficulty -----------------------------------------------------------
 

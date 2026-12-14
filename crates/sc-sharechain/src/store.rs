@@ -1,0 +1,214 @@
+//! The shares a node knows, held in memory.
+//!
+//! Every share in the store has passed the share rules, and so have all its
+//! ancestors and uncles. The only way in is [`ShareStore::insert`], which
+//! takes a share that [`crate::check::check_share`] has checked.
+//!
+//! The maps are ordered, so every walk over the store is in one fixed order.
+
+use std::collections::BTreeMap;
+
+use sc_crypto::share_id;
+use sc_primitives::{Hash256, Share, ShareHeader};
+
+use crate::check::CheckedShare;
+
+/// A share in the store, with what the node worked out when it checked it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredShare {
+    id: Hash256,
+    share: Share,
+    pow_hash: Option<Hash256>,
+    cumulative_difficulty: u128,
+    arrival: u64,
+}
+
+impl StoredShare {
+    /// The share's ID.
+    pub fn id(&self) -> &Hash256 {
+        &self.id
+    }
+
+    /// The share: its header and its block candidate.
+    pub fn share(&self) -> &Share {
+        &self.share
+    }
+
+    /// The share's header.
+    pub fn header(&self) -> &ShareHeader {
+        &self.share.header
+    }
+
+    /// The share's height.
+    pub fn height(&self) -> u64 {
+        self.share.header.share_height
+    }
+
+    /// The proof-of-work hash. The genesis share has none.
+    pub fn pow_hash(&self) -> Option<&Hash256> {
+        self.pow_hash.as_ref()
+    }
+
+    /// The difficulty of this share, its ancestors and all their uncles,
+    /// added up. The genesis share counts for nothing.
+    pub fn cumulative_difficulty(&self) -> u128 {
+        self.cumulative_difficulty
+    }
+
+    /// The position of this share in the order this node received shares.
+    /// It breaks ties in fork choice and is not part of consensus.
+    pub fn arrival(&self) -> u64 {
+        self.arrival
+    }
+}
+
+/// The shares a node knows.
+#[derive(Clone, Debug)]
+pub struct ShareStore {
+    shares: BTreeMap<Hash256, StoredShare>,
+    /// The IDs of the shares that name each share as their parent.
+    children: BTreeMap<Hash256, Vec<Hash256>>,
+    /// The IDs of the shares at each height, in order of arrival.
+    by_height: BTreeMap<u64, Vec<Hash256>>,
+    genesis_id: Hash256,
+}
+
+impl ShareStore {
+    /// A store that holds only the genesis share. The genesis share is not
+    /// checked: it has no parent and no proof of work, and it is a constant.
+    pub fn new(genesis: Share) -> ShareStore {
+        let genesis_id = share_id(&genesis.header);
+        let mut store = ShareStore {
+            shares: BTreeMap::new(),
+            children: BTreeMap::new(),
+            by_height: BTreeMap::new(),
+            genesis_id,
+        };
+        store.place(StoredShare {
+            id: genesis_id,
+            share: genesis,
+            pow_hash: None,
+            cumulative_difficulty: 0,
+            arrival: 0,
+        });
+        store
+    }
+
+    /// Adds a share that has passed every rule, and returns it as stored.
+    /// Adding a share that is already in the store changes nothing.
+    pub fn insert(&mut self, checked: CheckedShare) -> &StoredShare {
+        let (id, share, pow_hash, cumulative_difficulty) = checked.into_parts();
+        if !self.shares.contains_key(&id) {
+            let arrival = self.shares.len() as u64;
+            self.place(StoredShare {
+                id,
+                share,
+                pow_hash: Some(pow_hash),
+                cumulative_difficulty,
+                arrival,
+            });
+        }
+        &self.shares[&id]
+    }
+
+    fn place(&mut self, stored: StoredShare) {
+        if stored.id != self.genesis_id {
+            self.children
+                .entry(stored.header().prev_share)
+                .or_default()
+                .push(stored.id);
+        }
+        self.by_height
+            .entry(stored.height())
+            .or_default()
+            .push(stored.id);
+        self.shares.insert(stored.id, stored);
+    }
+
+    /// The ID of the genesis share.
+    pub fn genesis_id(&self) -> &Hash256 {
+        &self.genesis_id
+    }
+
+    /// How many shares the store holds, the genesis share included.
+    pub fn len(&self) -> usize {
+        self.shares.len()
+    }
+
+    /// Whether the store holds no share. It always holds the genesis share.
+    pub fn is_empty(&self) -> bool {
+        self.shares.is_empty()
+    }
+
+    /// The share with this ID, if the store holds it.
+    pub fn get(&self, id: &Hash256) -> Option<&StoredShare> {
+        self.shares.get(id)
+    }
+
+    /// Whether the store holds the share with this ID.
+    pub fn contains(&self, id: &Hash256) -> bool {
+        self.shares.contains_key(id)
+    }
+
+    /// The parent of a share. The genesis share has none.
+    pub fn parent(&self, share: &StoredShare) -> Option<&StoredShare> {
+        if share.id == self.genesis_id {
+            return None;
+        }
+        self.shares.get(&share.header().prev_share)
+    }
+
+    /// A share and then its ancestors, newest first, ending with the genesis
+    /// share. Uncles are not ancestors.
+    pub fn chain_from<'a>(&'a self, id: &Hash256) -> impl Iterator<Item = &'a StoredShare> {
+        let mut next = self.shares.get(id);
+        std::iter::from_fn(move || {
+            let current = next?;
+            next = self.parent(current);
+            Some(current)
+        })
+    }
+
+    /// The share at `height` on the chain that ends at the share `id`: the
+    /// share itself or one of its ancestors.
+    pub fn ancestor_at_height(&self, id: &Hash256, height: u64) -> Option<&StoredShare> {
+        self.chain_from(id)
+            .take_while(|share| share.height() >= height)
+            .find(|share| share.height() == height)
+    }
+
+    /// Whether `ancestor` is the share `id` or one of its ancestors.
+    pub fn is_on_chain_of(&self, ancestor: &Hash256, id: &Hash256) -> bool {
+        let Some(ancestor) = self.shares.get(ancestor) else {
+            return false;
+        };
+        self.ancestor_at_height(id, ancestor.height())
+            .is_some_and(|share| share.id == ancestor.id)
+    }
+
+    /// The IDs of the shares at a height, in order of arrival.
+    pub fn ids_at_height(&self, height: u64) -> &[Hash256] {
+        self.by_height.get(&height).map_or(&[], Vec::as_slice)
+    }
+
+    /// The end of the heaviest share chain that contains the share `id`: the
+    /// share with the most cumulative difficulty among `id` and its
+    /// descendants. Between equals, the one this node received first wins.
+    pub fn heaviest_chain_through(&self, id: &Hash256) -> Option<&StoredShare> {
+        let mut best = self.shares.get(id)?;
+        let mut to_visit = vec![best.id];
+        while let Some(current) = to_visit.pop() {
+            let share = &self.shares[&current];
+            let heavier = share.cumulative_difficulty > best.cumulative_difficulty;
+            let equal_and_earlier = share.cumulative_difficulty == best.cumulative_difficulty
+                && share.arrival < best.arrival;
+            if heavier || equal_and_earlier {
+                best = share;
+            }
+            if let Some(children) = self.children.get(&current) {
+                to_visit.extend(children);
+            }
+        }
+        Some(best)
+    }
+}

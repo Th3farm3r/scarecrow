@@ -19,6 +19,15 @@ use sc_primitives::constants::{
 };
 use sc_primitives::{Address, Transaction, TransactionBody, Wisps};
 
+/// Decodes a hex string. Panics on anything that is not hex.
+pub fn hex(text: &str) -> Vec<u8> {
+    assert!(text.len().is_multiple_of(2), "hex string has an odd length");
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).expect("valid hex"))
+        .collect()
+}
+
 /// A test key with its public key and address.
 pub struct Wallet {
     pub signing_key: SigningKey,
@@ -128,3 +137,8 @@ pub fn funded_state(address: Address) -> State {
     assert_eq!(state.total_locked(), 0);
     state
 }
+
+#[path = "../../../../testing/fake_pow.rs"]
+pub mod fake_pow;
+pub mod model;
+pub mod sim;

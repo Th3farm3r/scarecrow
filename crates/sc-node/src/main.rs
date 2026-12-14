@@ -1,6 +1,7 @@
 //! `scarecrowd`: the Scarecrow node, with its built-in miner and RPC.
 //!
-//! Filled in from milestone 4 onward.
+//! The miner is in the library of this crate. The program itself is filled
+//! in when storage and networking exist, in milestones 5 and 6.
 
 #![forbid(unsafe_code)]
 

@@ -22,7 +22,7 @@ pub use block::{Block, BlockCandidate};
 pub use encoding::{DecodeError, decode, encode};
 pub use hash::Hash256;
 pub use network::Network;
-pub use share::{ShareHeader, Uncles};
+pub use share::{Share, ShareHeader, Uncles};
 pub use transaction::{Transaction, TransactionBody};
 
 /// A count of wisps. One straw is [`constants::WISPS_PER_STRAW`] wisps.

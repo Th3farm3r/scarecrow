@@ -12,7 +12,9 @@ Entries are dated. All dates are UTC.
 - [Part 4. Rulings from revision 3 of the specification](#part-4-rulings-from-revision-3-of-the-specification)
 - [Part 5. Rulings from revision 4 of the specification](#part-5-rulings-from-revision-4-of-the-specification)
 - [Part 6. Questions settled by revision 4](#part-6-questions-settled-by-revision-4)
-- [Part 7. Open questions](#part-7-open-questions)
+- [Part 7. Rulings from revision 5 of the specification](#part-7-rulings-from-revision-5-of-the-specification)
+- [Part 8. Questions settled by revision 5](#part-8-questions-settled-by-revision-5)
+- [Part 9. Open questions](#part-9-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -570,11 +572,51 @@ Default: `sc-runtime` is a `no_std` crate that depends only on `sc-primitives`.
 gains the standard library, a hash, a signature library, a source of
 randomness or a host crate.
 
-## Part 7. Open questions
+## Part 7. Rulings from revision 5 of the specification
 
-Each question states the default in force. All were logged at milestone 3.
-Q34 to Q36 change what difficulty a chain computes, so they are the ones to
-rule on before milestone 4 builds on them.
+Revision 5 of the specification, dated 2026-12-14, answers the milestone 3
+report. Everything in this part is settled and is now written into the
+specification itself.
+
+### R18. The eleven defaults of milestone 3 stand
+
+Q33 to Q43 stand as taken. They are kept in Part 8 as the record of what was
+decided and why. The four that set what difficulty a chain computes are
+restated in the specification:
+
+- The digit step of the reference stays in (Q34). Exact agreement with the
+  unchanged reference is worth more than removing a cosmetic step that moves a
+  difficulty by at most half a percent.
+- The Rust code follows the reference widened to 128 bits (Q35).
+- A result of zero becomes 1, and no hash meets a difficulty of zero (Q36).
+- Block 61 and share 121 are the first with a computed difficulty (Q37). The
+  reference's limit of six target times bounds the effect of an old genesis
+  timestamp.
+
+### R19. One share chain
+
+The share rules as first written let a miner keep a private share chain and
+still produce valid blocks. Each of that miner's blocks would pay its whole
+reward to that miner, and the chain would have no single share chain for
+finality to count later. One block rule closes both gaps.
+
+- Block rule 6: a block's share must have its parent block's share as an
+  ancestor. The blocks of a chain therefore all lie on one share chain.
+- The best share chain is the heaviest one that contains the share of the
+  best main-chain block.
+- A share that is not a block keeps the earlier rule: its candidate may name
+  any known valid block.
+
+In the code the rule is `share_descends_from_parent_block_share` in
+`sc-chain`, and the fork choice is `ShareStore::heaviest_chain_through`. The
+test `a_block_on_a_private_share_chain_is_rejected` builds the attack: the
+block breaks no other rule, would pay its miner the whole pool, and is
+rejected.
+
+## Part 8. Questions settled by revision 5
+
+Each of these was logged at milestone 3 with the default below. Revision 5
+rules that all of them stand.
 
 ### Q33. Where LWMA-1 lives (milestone 3)
 
@@ -714,3 +756,270 @@ RandomX is a git submodule, as V3 decided, so its source is not in this
 repository and a clone needs `git submodule update --init`, which fetches from
 GitHub. The build fails with that instruction if the source is missing. The
 alternative is to copy the source into the repository.
+
+## Part 9. Open questions
+
+Each question states the default in force. All were logged at milestone 4,
+on 2026-12-14. Q44 to Q50 decide what a valid chain is or what a block pays,
+so they are the ones to rule on before storage and networking build on them.
+
+### Q44. What the state root is (milestone 4)
+
+The specification names one Jellyfish Merkle Tree with three namespaces. It
+does not give the keys, the values or the version of the tree a root is read
+from.
+
+Default:
+
+- The tree holds one entry for each balance, each authentication record and
+  each lock ledger bucket. A zero entry is never stored (Q25), so it is never
+  in the tree.
+- Key bytes are one namespace byte and then the fields as Borsh: `0x01` and
+  the address for a balance, `0x02` and the address for an authentication
+  record, `0x03`, the day and the address for a lock ledger bucket. The day
+  comes first so that the buckets of one day are neighbours for storage.
+- The tree is addressed by the SHA3-256 hash of the key bytes. Values are the
+  Borsh bytes of the balance, the record or the wisps.
+- The state root is the root of the tree that holds exactly those entries. It
+  does not depend on the order or the history of writes. The code builds the
+  tree from nothing for each root, which is the definition. Storage may keep
+  a tree up to date instead and must arrive at the same root.
+- The root of the empty state is the tree's placeholder, the 32 bytes of the
+  text `SPARSE_MERKLE_PLACEHOLDER_HASH__`.
+
+Checked two ways. `tests/vectors/state_tree_vectors.py` states the tree in
+full without the `jmt` crate, as a binary sparse Merkle tree in which a
+subtree with one entry is replaced by that entry's leaf, and the Rust code
+matches its 14 vectors. A property test writes the same entries to a stored
+tree in several versions and random order, and gets the same root.
+
+`jmt` reports storage errors as `anyhow::Error`, so `anyhow` is a direct
+dependency of `sc-chain`. It is used to name that one type and nowhere else.
+
+### Q45. `tx_root` is a small tree written here (milestone 4)
+
+R15 fixed `tx_root` as the RFC 6962 tree with SHA3-256. No maintained crate
+offers that tree over an arbitrary hash without bringing a second hash
+implementation, and the rule against hand-written cryptography names hashing,
+signatures, key derivation, encryption and RandomX.
+
+Default: `sc-crypto::merkle` arranges calls to the library's SHA3-256 in the
+RFC 6962 shape, in about 30 lines. Every hash is the library's. An independent
+Python script gives the roots for 0 to 9, 15, 16, 17 and 100 entries, and the
+Rust code matches them. If this counts as hand-written cryptography, the
+alternative is to depend on a crate for it.
+
+### Q46. The genesis constants (milestone 4)
+
+The specification says the genesis timestamp and note are constants and does
+not give them. It gives the genesis share no proof of work and no weight.
+
+Default:
+
+- Timestamp 1,797,206,400, which is 2026-12-14 00:00:00 UTC.
+- Note: the 32 bytes of `Scarecrow test network, phase 1.`
+- `share_difficulty` and `block_difficulty` are both 0. A difficulty of zero
+  is what "no proof of work" means in the header, and it makes the other
+  sentences true without a special case: the genesis share adds no weight to
+  a payout window and no cumulative difficulty to either chain.
+- `prev_share` is 32 zero bytes, the uncle list is empty and the nonce is 0.
+- The genesis state is empty, so its `state_root` is the placeholder of Q44.
+
+The genesis ID is
+`a7c35942839d09ab1236adbaf1ae82015dbf9280c405b56fc229a1d72c7ce79d`. An
+independent script builds the header byte by byte and gets the same ID. A
+reset of the test network needs a new timestamp or note.
+
+The difficulty windows include the genesis entry until they are full, and the
+starting difficulty applies until then (Q37), so its zero difficulty is never
+read by LWMA-1.
+
+### Q47. What an uncle may be (milestone 4)
+
+Share rule 4 says an uncle is a valid share that is not already an ancestor or
+an uncle in this chain, with a height one to three below the share's.
+
+Default: the rule is read as written, and nothing is added.
+
+- An uncle need not be a child of an ancestor. Any valid share at an allowed
+  height counts, even one from a share chain that split long ago. Every uncle
+  cost its full difficulty in work, so this gives no free weight.
+- One share may not list the same uncle twice.
+- "Already an uncle in this chain" looks at the uncles of the share's
+  ancestors. Only the ancestors one to three heights above the uncle can
+  hold it.
+- An uncle's own uncles are not counted, in weight or in cumulative
+  difficulty.
+
+A stricter reading would require an uncle's parent to be an ancestor. That is
+a consensus change, so it is not taken without a ruling.
+
+### Q48. The timestamp rule on a young chain, and a timestamp ahead of the clock (milestone 4)
+
+Rule 3 uses the median of the last 11 shares. Shares 1 to 10 have fewer.
+
+Default: the median of the shares there are, back to the genesis share. With
+an even count the later of the two middle values is taken, so the rule is the
+same code at every height: sort, and take the entry at half the length.
+
+The second half of rule 3 depends on the node's clock. A share that is more
+than 60 seconds ahead is refused now and may be accepted later. It is the only
+rule whose answer can change, so the node treats that refusal as "not yet"
+and never records such a share as invalid. Everything else about a share is
+the same on every node.
+
+### Q49. Rounding in the payout (milestone 4)
+
+Rule 7 gives an uncle's miner 80% and the includer 20%. Most difficulties do
+not divide by five.
+
+Default: the uncle's miner receives 80% rounded down, and the includer
+receives the rest, so the two parts always add up to the uncle's full
+difficulty. For a difficulty of 4,999 that is 3,999 and 1,000.
+
+Rule 8 says the division is computed in 128-bit integers. The product of the
+pool and a weight passes 128 bits only when a miner's weight in one window is
+above 2 to the power 64, far beyond any real chain.
+
+Default: such a block is invalid. Nothing wraps and nothing saturates.
+
+### Q50. A block that fails a block rule can still be a share (milestone 4)
+
+Block rule 1 says the header of a block is a valid share. The share rules do
+not look inside the candidate beyond rule 5.
+
+Default: when a block fails a block rule, its share is kept if it passes the
+share rules. That covers a block with a wrong state root, a wrong `tx_root`,
+an invalid transaction or a share off its parent block's share chain. The
+work was done and the share rules say it counts. A node then treats it as any
+other share: it has weight in the payout window if it is on the best share
+chain. A block over the size limit is refused whole, before anything is
+hashed.
+
+The other reading, that a failed block is dropped entirely, would make share
+validity depend on the transactions, which the share rules avoid on purpose.
+
+### Q51. The miner address is not checked (milestone 4)
+
+No share rule looks at the `miner` field. A share may name an address with an
+unknown scheme, or the treasury.
+
+Default: no rule. A payout to an address nobody can sign for is locked and
+then unspendable, at the cost of the miner who named it. The treasury address
+cannot sign either, and a miner who names it gives coins to the treasury.
+
+### Q52. Ties in fork choice (milestone 4)
+
+The specification orders chains by cumulative difficulty and does not say
+what happens between equals.
+
+Default: the block a node received first stays the best block, and between
+share chains of equal weight the share received first wins. This is local to
+a node and is not a consensus rule. Two nodes can disagree until the next
+block or share breaks the tie.
+
+### Q53. A fork of the main chain is a fork of the share chain (milestone 4)
+
+This is an observation about R19, not a change to it. Rule 6 ties each block
+to its parent block's share, so two blocks at the same height start two share
+chains. When one side wins, the shares mined on the other side after the fork
+are off the best share chain. Those within three heights can come back as
+uncles at 80%. The rest earn nothing.
+
+In the earlier design a share chain could span a main-chain fork, and those
+shares would have kept their weight. The cost of R19 is therefore that share
+miners on the losing side of a block race lose up to the length of the race,
+at about twelve shares for each block. Nothing is changed for this.
+
+### Q54. What a node keeps in memory at milestone 4 (milestone 4)
+
+Storage is milestone 5.
+
+Default: a node keeps every share and every block it has accepted in memory,
+and with each block the whole state after it. A reorganization then needs no
+replay: the best block's state is at hand. Nothing is pruned, so the seven-day
+share retention of R4 is not built yet. Milestone 5 replaces all of this, and
+the state after each block will have to be reachable some other way.
+
+Each block also keeps the RandomX key for its children. A child inherits its
+parent's key unless the key height changes, so finding the key does not walk
+the chain. A test compares the kept key with a plain walk for every block of
+a chain that crosses two key changes.
+
+### Q55. How consensus is tested without millions of hashes (milestone 4)
+
+The starting difficulties are constants: 5,000 for a share and 60,000 for a
+block. Two hundred blocks cost about twelve million RandomX hashes.
+
+Default: the share and block rules take the proof of work as an argument, the
+trait `ProofOfWork`. A node passes the real verifier. Consensus tests pass a
+stand-in whose hash depends only on the nonce, so a test decides how good
+each hash is. The stand-in is one file outside every crate, included by path
+from test code only. `ci/check-fake-pow.sh` fails if a library or a binary
+could reach it, or if anything but the real verifier implements the trait
+outside test code.
+
+Real RandomX is covered separately: the tests of milestone 3, and the miner
+tests of Q57.
+
+Tests need chains of thousands of blocks, so test builds are optimized
+(`opt-level = 2` for the `dev` profile). Overflow checks are switched on for
+release builds as well, as a second line of defence behind the checked
+arithmetic of the consensus code.
+
+### Q56. What "one node mines 200 blocks and every reward vector matches" means (milestone 4)
+
+The reward vectors of the specification are at heights 0, 1, 10,800, 21,600
+and 21,601, and for fees and maturity. A run of 200 blocks reaches only the
+first two, and no transaction can exist before height 5,760, because every
+coin until then is a locked reward.
+
+Default: the sentence is tested in three parts.
+
+- `one_node_mines_200_blocks_and_every_reward_matches` mines 200 blocks and
+  about 2,400 shares with three miners, and after every block compares every
+  balance and every bucket with a second statement of the reward rules that
+  the test keeps itself. That model does not read the chain.
+- `rewards_mature_after_eight_days_and_can_be_spent_in_that_block` runs the
+  same comparison for 5,765 blocks. Block 5,760 releases day 0, and a transfer
+  in that block spends from it and pays a fee.
+- The vectors at heights 10,800 and above stay as tests of the reward
+  functions, from milestone 2.
+
+Both runs use the stand-in of Q55 and a simulated clock that advances with the
+work done, at 500 hashes a second, so difficulties stay near their starting
+values.
+
+### Q57. The miner, and what `scarecrowd` does at this milestone (milestone 4)
+
+The workspace table puts the miner in `sc-node`. A node program needs
+storage and a network to be of use.
+
+Default: `sc-node` gains a library with the miner. `Miner::search` hashes in
+fast mode on several threads and returns the lowest nonce that meets the share
+difficulty, whatever the number of threads, so a run can be repeated.
+`mine_step` builds a template on the best chain, searches, and hands a block
+or a share to the chain, which checks it in light mode like anything it
+receives. The `scarecrowd` program itself still only prints its version. It
+is filled in when storage and networking exist.
+
+The miner is tested with real RandomX: the same nonce on one thread and on
+many, agreement with light mode, one block mined in CI, and a 200-block run
+by hand. In those tests the node's clock is simulated from the hash count, so
+they give the same blocks on any machine. No consensus code reads a clock.
+
+### Q58. Small defaults (milestone 4)
+
+- A share's version must be 1 and its chain ID must be the network's. The
+  specification gives the fields and no rule for them.
+- The cheap share rules run first, and the proof-of-work hash is computed
+  last and once. A block whose share is already known is not hashed again.
+- A share whose `prev_block` has no computable next difficulty is treated as
+  naming an unknown block. LWMA-1 fails only on timestamps before 1970 or
+  sums past 128 bits, so this cannot happen on a real chain.
+- A cumulative difficulty that would pass 128 bits makes a share or a block
+  invalid.
+- Uncles are chosen by the miner, not by consensus. The built-in miner takes
+  up to three, lowest height first and then in order of arrival.
+- A template's timestamp is the miner's clock, or one second after the median
+  if the clock is not later than it.

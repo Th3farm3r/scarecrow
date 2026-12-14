@@ -17,10 +17,24 @@ Exact versions of everything, including indirect dependencies, are in
 | Address text | `bech32` | 0.12.0 | MIT | `sc-crypto` | The Bech32m crate from the rust-bitcoin project. |
 | Proof of work | RandomX (C++), official repository, as a git submodule at `crates/sc-pow/vendor/RandomX` | v1.2.3, commit `12f2c2ff` | BSD-3-Clause | `sc-pow` | Named in the specification. Built from source by `sc-pow/build.rs` with one line changed, the Argon salt. Linked statically. See V1 to V3. |
 | RandomX build | `cmake` crate | 0.1.58 | MIT or Apache-2.0 | `sc-pow` build script | Drives RandomX's own build files, so no build logic is copied. Brings in `cc` 1.14.0, by the same authors. |
+| State commitment | `jmt` | exactly 0.12.0, default features off | Apache-2.0 | `sc-chain` | Named in the specification. See V5 and Q44. With default features off it brings no hash of its own and no storage: SHA3-256 is given to it from `sc-crypto`. Pinned exactly because the tree's shape is consensus. |
+| The error type of `jmt` | `anyhow` | 1.0.105 | MIT or Apache-2.0 | `sc-chain` | `jmt` reports storage errors as `anyhow::Error`, and a tree reader must name that type. Used for that one signature. |
 
 Milestone 2 added no library. `sc-runtime` depends only on `sc-primitives`,
 and `sc-chain` on `sc-primitives`, `sc-crypto` and `sc-runtime`. Milestone 3
 added RandomX and the `cmake` crate. `sc-pow` depends on `sc-primitives`.
+Milestone 4 added `jmt` and `anyhow`. `sc-sharechain` depends on
+`sc-primitives`, `sc-crypto` and `sc-pow`, `sc-chain` on those and
+`sc-runtime` and `sc-sharechain`, and `sc-node` on `sc-primitives`, `sc-pow`,
+`sc-sharechain` and `sc-chain`.
+
+`jmt` brings these libraries with it: `ahash`, `borsh`, `digest` 0.10,
+`hashbrown` 0.13, `hex`, `itertools`, `mirai-annotations`, `num-derive`,
+`num-traits`, `serde` and `tracing`, and what they need in turn. None of them
+is a hash function or reads the network or the clock. `ahash` and `hashbrown`
+are used by the crate's in-memory caches, never for a value that reaches a
+root. All are under MIT or Apache-2.0, and `cargo deny` checks that on every
+run.
 
 ## In use, tests only
 
@@ -29,7 +43,8 @@ These are never linked into a binary.
 | Need | Library | Version | Licence | Used by | Why |
 | --- | --- | --- | --- | --- | --- |
 | Signature cross-check | `ml-dsa` (RustCrypto) | exactly 0.1.3 | MIT or Apache-2.0 | `sc-crypto` tests | A second ML-DSA-44 implementation. Every known-answer vector runs through both. See V4. |
-| Property tests | `proptest` | 1.12.0 | MIT or Apache-2.0 | `sc-primitives`, `sc-crypto`, `sc-runtime` and `sc-chain` tests | The most widely used property-testing crate for Rust. Shrinks failing cases to small ones. |
+| Property tests | `proptest` | 1.12.0 | MIT or Apache-2.0 | `sc-primitives`, `sc-crypto`, `sc-runtime`, `sc-pow`, `sc-sharechain` and `sc-chain` tests | The most widely used property-testing crate for Rust. Shrinks failing cases to small ones. |
+| A stored tree to compare against | `jmt`, feature `mocks` | exactly 0.12.0 | Apache-2.0 | `sc-chain` tests | The crate's own in-memory store. A property test writes the same entries in several versions and random order, and requires the same root as the tree built from nothing. Brings `parking_lot`. |
 | Reading test vectors | `serde_json` | 1.0.157 | MIT or Apache-2.0 | `sc-crypto` tests | Reads the NIST and Wycheproof vector files, which are JSON. |
 
 ## Test vectors
@@ -46,6 +61,15 @@ there.
 | LWMA-1 reference function | Issue 3 of `zawy12/difficulty-algorithms` on GitHub, fetched 2026-12-14, unchanged | MIT |
 | LWMA-1 results | Written by a C++ program in the repository that compiles the reference unchanged | Ours |
 
+Vectors written by scripts in the repository, each from the specification's
+own words and with nothing shared with the Rust code:
+
+| Vectors | Script | Checks |
+| --- | --- | --- |
+| RFC 6962 roots with SHA3-256 | `crates/sc-crypto/tests/vectors/crypto_vectors.py` | `tx_root` |
+| Sparse Merkle tree roots | `crates/sc-chain/tests/vectors/state_tree_vectors.py` | The state root, without the `jmt` crate |
+| The genesis header and ID, and 216 payout divisions | `crates/sc-chain/tests/vectors/chain_vectors.py` | The genesis block and `divide_miner_pool` |
+
 ## Chosen, added at a later milestone
 
 Versions are the ones checked on 2026-12-14. The exact version is confirmed in
@@ -53,7 +77,6 @@ Versions are the ones checked on 2026-12-14. The exact version is confirmed in
 
 | Need | Library | Version | Licence | Used by | Milestone | Why |
 | --- | --- | --- | --- | --- | --- | --- |
-| State commitment | `jmt` | 0.12.0 | Apache-2.0 | `sc-chain` | 4 | Named in the specification. See V5. |
 | Storage | `redb` | 5.0.1 | MIT or Apache-2.0 | `sc-chain`, `sc-sharechain` | 5 | Preferred by the specification. Pure Rust, with atomic transactions. |
 | Networking | `libp2p` | 0.57.1 | MIT | `sc-net` | 6 | Named in the specification. Gossipsub, request-response, Noise, Yamux. |
 | Wallet key derivation | `argon2` (RustCrypto) | 0.6.0 | MIT or Apache-2.0 | `sc-wallet` | 7 | Argon2id, named in the specification. |

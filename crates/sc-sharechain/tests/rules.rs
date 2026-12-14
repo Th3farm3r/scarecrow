@@ -1,0 +1,547 @@
+//! Each share rule, with a test that breaks only that rule.
+//!
+//! Every test starts from a share that passes all the rules, changes one
+//! thing and shows which rule refuses it.
+
+mod common;
+
+use common::{BLOCK_DIFFICULTY, KEY, KNOWN_BLOCK_HEIGHT, START, World, id_of, miner, seal};
+use sc_primitives::constants::{CHAIN_ID_MAINNET, CHAIN_ID_TESTNET};
+use sc_primitives::{Hash256, Uncles};
+use sc_sharechain::ShareError;
+
+/// A world with a main chain of `length` shares on the genesis share, ten
+/// seconds apart. Returns the IDs with the genesis share first.
+fn world_with_chain(length: usize) -> (World, Vec<Hash256>) {
+    let mut world = World::new();
+    let mut ids = vec![world.genesis_id()];
+    ids.extend(world.extend_chain(&world.genesis_id(), length, miner(1)));
+    (world, ids)
+}
+
+#[test]
+fn a_share_that_follows_every_rule_is_accepted() {
+    let (mut world, ids) = world_with_chain(3);
+    let share = world.child_of(&ids[3], miner(2), START + 40);
+    let checked = world.check(&share).unwrap();
+    assert_eq!(*checked.id(), id_of(&share));
+    world.store.insert(checked);
+    assert!(world.store.contains(&id_of(&share)));
+}
+
+// --- Version and chain ID -----------------------------------------------------
+
+#[test]
+fn an_unknown_version_is_rejected() {
+    let (mut world, ids) = world_with_chain(1);
+    for version in [0u8, 2, 255] {
+        let mut share = world.child_of(&ids[1], miner(2), START + 20);
+        share.header.version = version;
+        assert_eq!(
+            world.check(&share),
+            Err(ShareError::UnknownVersion(version))
+        );
+    }
+}
+
+#[test]
+fn another_chain_id_is_rejected() {
+    let (mut world, ids) = world_with_chain(1);
+    let mut share = world.child_of(&ids[1], miner(2), START + 20);
+    share.header.chain_id = CHAIN_ID_MAINNET;
+    assert_eq!(
+        world.check(&share),
+        Err(ShareError::WrongChainId {
+            expected: CHAIN_ID_TESTNET,
+            actual: CHAIN_ID_MAINNET,
+        })
+    );
+}
+
+// --- Rule 1: the parent ---------------------------------------------------------
+
+#[test]
+fn a_share_with_an_unknown_parent_is_rejected() {
+    let (mut world, ids) = world_with_chain(1);
+    let mut share = world.child_of(&ids[1], miner(2), START + 20);
+    share.header.prev_share = Hash256([9; 32]);
+    assert_eq!(
+        world.check(&share),
+        Err(ShareError::ParentUnknown(Hash256([9; 32])))
+    );
+}
+
+#[test]
+fn a_height_that_is_not_the_parents_plus_one_is_rejected() {
+    let (mut world, ids) = world_with_chain(3);
+    for height in [0u64, 3, 5, u64::MAX] {
+        let mut share = world.child_of(&ids[3], miner(2), START + 40);
+        share.header.share_height = height;
+        assert_eq!(
+            world.check(&share),
+            Err(ShareError::HeightDoesNotFollowParent {
+                parent_height: 3,
+                height,
+            })
+        );
+    }
+}
+
+// --- Rule 5: the candidate ------------------------------------------------------
+
+#[test]
+fn a_commitment_to_another_candidate_is_rejected() {
+    let (mut world, ids) = world_with_chain(1);
+    // The candidate changes after the header committed to it.
+    let mut share = world.child_of(&ids[1], miner(2), START + 20);
+    share.candidate.tx_root = Hash256([1; 32]);
+    assert_eq!(
+        world.check(&share),
+        Err(ShareError::CommitmentDoesNotMatchCandidate)
+    );
+    // Committed again, the same candidate is accepted: no share rule reads
+    // its roots.
+    seal(&mut share);
+    assert!(world.check(&share).is_ok());
+}
+
+#[test]
+fn a_candidate_on_an_unknown_block_is_rejected() {
+    let (mut world, ids) = world_with_chain(1);
+    let mut share = world.child_of(&ids[1], miner(2), START + 20);
+    share.candidate.prev_block = Hash256([8; 32]);
+    seal(&mut share);
+    assert_eq!(
+        world.check(&share),
+        Err(ShareError::PrevBlockUnknown(Hash256([8; 32])))
+    );
+}
+
+#[test]
+fn a_candidate_height_that_is_not_the_blocks_plus_one_is_rejected() {
+    let (mut world, ids) = world_with_chain(1);
+    for height in [KNOWN_BLOCK_HEIGHT, KNOWN_BLOCK_HEIGHT + 2, 0] {
+        let mut share = world.child_of(&ids[1], miner(2), START + 20);
+        share.candidate.height = height;
+        seal(&mut share);
+        assert_eq!(
+            world.check(&share),
+            Err(ShareError::CandidateHeightDoesNotFollow {
+                prev_height: KNOWN_BLOCK_HEIGHT,
+                height,
+            })
+        );
+    }
+}
+
+#[test]
+fn a_wrong_block_difficulty_is_rejected() {
+    let (mut world, ids) = world_with_chain(1);
+    for difficulty in [BLOCK_DIFFICULTY - 1, BLOCK_DIFFICULTY + 1, 0, 1] {
+        let mut share = world.child_of(&ids[1], miner(2), START + 20);
+        share.candidate.block_difficulty = difficulty;
+        seal(&mut share);
+        assert_eq!(
+            world.check(&share),
+            Err(ShareError::WrongBlockDifficulty {
+                expected: BLOCK_DIFFICULTY,
+                actual: difficulty,
+            })
+        );
+    }
+}
+
+#[test]
+fn the_candidate_may_build_on_any_known_block() {
+    // A second known block, lower than the first. Nothing says it is the tip
+    // or on the best chain.
+    let (mut world, ids) = world_with_chain(1);
+    let other = Hash256([0xb2; 32]);
+    world.blocks.0.insert(
+        other,
+        sc_sharechain::PrevBlock {
+            height: 2,
+            next_block_difficulty: 777,
+            randomx_key: Hash256([0x4c; 32]),
+        },
+    );
+    let mut share = world.child_of(&ids[1], miner(2), START + 20);
+    share.candidate.prev_block = other;
+    share.candidate.height = 3;
+    share.candidate.block_difficulty = 777;
+    seal(&mut share);
+    assert!(world.check(&share).is_ok());
+    // The hash is computed under the key of the block the candidate names.
+    assert_eq!(world.pow.last_key, Some(Hash256([0x4c; 32])));
+}
+
+// --- Rule 2: difficulty and proof of work ------------------------------------------
+
+#[test]
+fn a_share_difficulty_that_is_not_the_lwma_result_is_rejected() {
+    let (mut world, ids) = world_with_chain(1);
+    for difficulty in [4_999u128, 5_001, 1, 0] {
+        let mut share = world.child_of(&ids[1], miner(2), START + 20);
+        share.header.share_difficulty = difficulty;
+        // A nonce that would meet the claimed difficulty.
+        share.header.nonce = 1_000_000;
+        assert_eq!(
+            world.check(&share),
+            Err(ShareError::WrongShareDifficulty {
+                expected: 5_000,
+                actual: difficulty,
+            })
+        );
+    }
+}
+
+#[test]
+fn a_hash_that_does_not_meet_the_share_difficulty_is_rejected() {
+    let (mut world, ids) = world_with_chain(1);
+    let mut share = world.child_of(&ids[1], miner(2), START + 20);
+    // With the stand-in, a nonce of q meets a difficulty of at most q.
+    share.header.nonce = 4_999;
+    assert_eq!(world.check(&share), Err(ShareError::ProofOfWorkTooWeak));
+    share.header.nonce = 5_000;
+    assert!(world.check(&share).is_ok());
+}
+
+#[test]
+fn the_hash_is_computed_under_the_key_of_the_candidates_chain() {
+    let (mut world, ids) = world_with_chain(1);
+    let share = world.child_of(&ids[1], miner(2), START + 20);
+    let before = world.pow.hashes;
+    world.check(&share).unwrap();
+    assert_eq!(world.pow.last_key, Some(KEY));
+    // One hash for one share.
+    assert_eq!(world.pow.hashes, before + 1);
+}
+
+#[test]
+fn a_share_that_breaks_a_cheap_rule_costs_no_hash() {
+    let (mut world, ids) = world_with_chain(4);
+    let before = world.pow.hashes;
+
+    let mut wrong_height = world.child_of(&ids[4], miner(2), START + 50);
+    wrong_height.header.share_height = 9;
+    let mut wrong_difficulty = world.child_of(&ids[4], miner(2), START + 50);
+    wrong_difficulty.header.share_difficulty = 1;
+    let mut old = world.child_of(&ids[4], miner(2), START + 50);
+    old.header.timestamp = START;
+    let mut bad_uncle = world.child_of(&ids[4], miner(2), START + 50);
+    bad_uncle.header.uncles = Uncles::new(vec![ids[2]]).unwrap();
+
+    for share in [wrong_height, wrong_difficulty, old, bad_uncle] {
+        assert!(world.check(&share).is_err());
+    }
+    assert_eq!(world.pow.hashes, before);
+}
+
+// --- Rule 3: the timestamp ---------------------------------------------------------
+
+#[test]
+fn a_timestamp_that_is_not_after_the_median_is_rejected() {
+    // Shares 0 to 11 are ten seconds apart. The last 11 are shares 1 to 11,
+    // and their median is the timestamp of share 6.
+    let (mut world, ids) = world_with_chain(11);
+    let median = START + 60;
+
+    let at_median = world.child_of(&ids[11], miner(2), median);
+    assert_eq!(
+        world.check(&at_median),
+        Err(ShareError::TimestampNotAfterMedian {
+            median,
+            timestamp: median,
+        })
+    );
+    let before_median = world.child_of(&ids[11], miner(2), median - 1);
+    assert!(world.check(&before_median).is_err());
+
+    // One second later is enough, although it is earlier than the parent.
+    let after_median = world.child_of(&ids[11], miner(2), median + 1);
+    assert!(world.check(&after_median).is_ok());
+}
+
+#[test]
+fn the_median_of_a_young_chain_covers_the_shares_there_are() {
+    // Only the genesis share: the median is its timestamp.
+    let mut world = World::new();
+    let genesis = world.genesis_id();
+    let at_genesis = world.child_of(&genesis, miner(1), START);
+    assert_eq!(
+        world.check(&at_genesis),
+        Err(ShareError::TimestampNotAfterMedian {
+            median: START,
+            timestamp: START,
+        })
+    );
+    let later = world.child_of(&genesis, miner(1), START + 1);
+    assert!(world.check(&later).is_ok());
+}
+
+#[test]
+fn a_timestamp_more_than_60_seconds_ahead_of_the_clock_is_rejected() {
+    let (mut world, ids) = world_with_chain(1);
+    world.now = START + 1_000;
+
+    let at_limit = world.child_of(&ids[1], miner(2), START + 1_060);
+    assert!(world.check(&at_limit).is_ok());
+
+    let ahead = world.child_of(&ids[1], miner(2), START + 1_061);
+    assert_eq!(
+        world.check(&ahead),
+        Err(ShareError::TimestampTooFarAhead {
+            limit: START + 1_060,
+            timestamp: START + 1_061,
+        })
+    );
+
+    // The same share is accepted once the clock has moved on.
+    world.now = START + 1_001;
+    assert!(world.check(&ahead).is_ok());
+}
+
+#[test]
+fn a_clock_at_the_64_bit_limit_does_not_wrap() {
+    let (mut world, ids) = world_with_chain(1);
+    world.now = u64::MAX;
+    let share = world.child_of(&ids[1], miner(2), u64::MAX);
+    assert!(world.check(&share).is_ok());
+}
+
+// --- Rule 4: the uncles --------------------------------------------------------------
+
+/// A main chain of six shares with one extra child on each of the first
+/// five shares:
+///
+/// ```text
+/// height   0    1    2    3    4    5    6
+/// main     g -- a1 - a2 - a3 - a4 - a5 - a6
+/// side          b1   b2   b3   b4   b5        (b_n is a child of a_(n-1))
+/// ```
+struct Forks {
+    world: World,
+    /// The main chain, the genesis share first.
+    main: Vec<Hash256>,
+    /// The side shares. `side[n]` has height n, and `side[0]` is unused.
+    side: Vec<Hash256>,
+}
+
+fn forks() -> Forks {
+    let (mut world, main) = world_with_chain(6);
+    let mut side = vec![Hash256::ZERO];
+    for height in 1..=5 {
+        side.push(world.extend(&main[height - 1], miner(7)));
+    }
+    Forks { world, main, side }
+}
+
+#[test]
+fn uncles_one_two_and_three_below_are_accepted() {
+    let mut forks = forks();
+    // A child of a6 has height 7. b6 does not exist, so use heights 4 to 6:
+    // add a side share at height 6 too.
+    let b6 = forks.world.extend(&forks.main[5], miner(7));
+    let share = forks.world.child_with_uncles(
+        &forks.main[6],
+        miner(2),
+        START + 100,
+        vec![b6, forks.side[5], forks.side[4]],
+    );
+    assert!(forks.world.check(&share).is_ok());
+}
+
+#[test]
+fn an_unknown_uncle_is_rejected() {
+    let mut forks = forks();
+    let share = forks.world.child_with_uncles(
+        &forks.main[6],
+        miner(2),
+        START + 100,
+        vec![Hash256([5; 32])],
+    );
+    assert_eq!(
+        forks.world.check(&share),
+        Err(ShareError::UncleUnknown(Hash256([5; 32])))
+    );
+}
+
+#[test]
+fn an_uncle_listed_twice_is_rejected() {
+    let mut forks = forks();
+    let uncle = forks.side[5];
+    let share =
+        forks
+            .world
+            .child_with_uncles(&forks.main[6], miner(2), START + 100, vec![uncle, uncle]);
+    assert_eq!(
+        forks.world.check(&share),
+        Err(ShareError::UncleRepeated(uncle))
+    );
+}
+
+#[test]
+fn an_uncle_four_below_is_rejected() {
+    let mut forks = forks();
+    // A child of a6 has height 7, and b3 has height 3.
+    let share =
+        forks
+            .world
+            .child_with_uncles(&forks.main[6], miner(2), START + 100, vec![forks.side[3]]);
+    assert_eq!(
+        forks.world.check(&share),
+        Err(ShareError::UncleHeightOutOfRange {
+            uncle_height: 3,
+            share_height: 7,
+        })
+    );
+    // One higher is in range.
+    let share =
+        forks
+            .world
+            .child_with_uncles(&forks.main[6], miner(2), START + 100, vec![forks.side[4]]);
+    assert!(forks.world.check(&share).is_ok());
+}
+
+#[test]
+fn an_uncle_at_the_shares_own_height_or_above_is_rejected() {
+    let mut forks = forks();
+    // A child of a4 has height 5. b5 has height 5 and a6 has height 6.
+    for (uncle, uncle_height) in [(forks.side[5], 5), (forks.main[6], 6)] {
+        let share =
+            forks
+                .world
+                .child_with_uncles(&forks.main[4], miner(2), START + 100, vec![uncle]);
+        assert_eq!(
+            forks.world.check(&share),
+            Err(ShareError::UncleHeightOutOfRange {
+                uncle_height,
+                share_height: 5,
+            })
+        );
+    }
+}
+
+#[test]
+fn an_ancestor_as_an_uncle_is_rejected() {
+    let mut forks = forks();
+    // The parent, the grandparent and the one before, all in height range.
+    for ancestor in [forks.main[6], forks.main[5], forks.main[4]] {
+        let share =
+            forks
+                .world
+                .child_with_uncles(&forks.main[6], miner(2), START + 100, vec![ancestor]);
+        assert_eq!(
+            forks.world.check(&share),
+            Err(ShareError::UncleIsAnAncestor(ancestor))
+        );
+    }
+}
+
+#[test]
+fn an_uncle_that_the_parent_already_included_is_rejected() {
+    let mut forks = forks();
+    let uncle = forks.side[5];
+    let a7 = forks
+        .world
+        .extend_with_uncles(&forks.main[6], miner(1), vec![uncle]);
+    let share = forks
+        .world
+        .child_with_uncles(&a7, miner(2), START + 200, vec![uncle]);
+    assert_eq!(
+        forks.world.check(&share),
+        Err(ShareError::UncleAlreadyIncluded(uncle))
+    );
+}
+
+#[test]
+fn an_uncle_that_the_grandparent_already_included_is_rejected() {
+    let mut forks = forks();
+    // b5 has height 5. a6's child a7 includes it, a8 does not, and a child of
+    // a8 at height 9 is out of range. So include it at a6's own level: build
+    // a7 with the uncle b6 at height 6, then a8, then a child of a8.
+    let b6 = forks.world.extend(&forks.main[5], miner(7));
+    let a7 = forks
+        .world
+        .extend_with_uncles(&forks.main[6], miner(1), vec![b6]);
+    let a8 = forks.world.extend(&a7, miner(1));
+    let share = forks
+        .world
+        .child_with_uncles(&a8, miner(2), START + 200, vec![b6]);
+    assert_eq!(share.header.share_height, 9);
+    assert_eq!(
+        forks.world.check(&share),
+        Err(ShareError::UncleAlreadyIncluded(b6))
+    );
+}
+
+#[test]
+fn an_uncle_included_on_another_fork_can_be_included_again() {
+    let mut forks = forks();
+    let uncle = forks.side[5];
+    // Two children of a6. The first includes the uncle.
+    let _first = forks
+        .world
+        .extend_with_uncles(&forks.main[6], miner(1), vec![uncle]);
+    // The second is not a descendant of the first, so the uncle is not yet an
+    // uncle in its chain.
+    let second = forks
+        .world
+        .child_with_uncles(&forks.main[6], miner(2), START + 100, vec![uncle]);
+    assert!(forks.world.check(&second).is_ok());
+}
+
+#[test]
+fn an_uncle_need_not_be_a_child_of_an_ancestor() {
+    // The rule asks only for a valid share at the right height that is not
+    // an ancestor or an uncle already. A share two steps down a side chain
+    // qualifies.
+    let mut forks = forks();
+    let c5 = forks.world.extend(&forks.side[4], miner(8));
+    assert_eq!(forks.world.store.get(&c5).unwrap().height(), 5);
+    let share = forks
+        .world
+        .child_with_uncles(&forks.main[6], miner(2), START + 100, vec![c5]);
+    assert!(forks.world.check(&share).is_ok());
+}
+
+#[test]
+fn each_uncle_adds_its_full_difficulty_to_the_chain() {
+    let mut forks = forks();
+    let a6 = forks.world.store.get(&forks.main[6]).unwrap();
+    assert_eq!(a6.cumulative_difficulty(), 6 * 5_000);
+
+    let plain = forks.world.extend(&forks.main[6], miner(1));
+    assert_eq!(
+        forks
+            .world
+            .store
+            .get(&plain)
+            .unwrap()
+            .cumulative_difficulty(),
+        7 * 5_000
+    );
+    let with_two = forks.world.extend_with_uncles(
+        &forks.main[6],
+        miner(2),
+        vec![forks.side[5], forks.side[4]],
+    );
+    assert_eq!(
+        forks
+            .world
+            .store
+            .get(&with_two)
+            .unwrap()
+            .cumulative_difficulty(),
+        9 * 5_000
+    );
+}
+
+#[test]
+fn the_genesis_share_adds_nothing_to_the_chain() {
+    let world = World::new();
+    let genesis = world.store.get(world.store.genesis_id()).unwrap();
+    assert_eq!(genesis.cumulative_difficulty(), 0);
+    assert_eq!(genesis.pow_hash(), None);
+    assert_eq!(genesis.header().share_difficulty, 0);
+}

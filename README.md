@@ -8,7 +8,7 @@ The coin is called straw. One straw divides into 100,000,000 wisps.
 
 ## Status
 
-Milestone 3 of 7 is complete. Built and tested so far:
+Milestone 4 of 7 is complete. Built and tested so far:
 
 - the types, encoding, hashing, signatures and addresses;
 - the state transition: the runtime decides whether a transfer is acceptable
@@ -16,20 +16,25 @@ Milestone 3 of 7 is complete. Built and tested so far:
   exact effect of those changes, and keeps the nonces, the stored keys and the
   reward lock;
 - proof of work: the RandomX binding with the Scarecrow salt, the key
-  schedule, the difficulty target and the LWMA-1 difficulty algorithm.
+  schedule, the difficulty target and the LWMA-1 difficulty algorithm;
+- both chains on one node: the share rules, uncles and the payout window, the
+  block rules, the state root, the genesis block, fork choice for blocks and
+  shares, and a miner.
 
-There is no working node yet.
+A node keeps everything in memory and talks to nobody yet. Storage and
+networking are the next two milestones, and the `scarecrowd` program does
+nothing until they exist.
 
 ## Layout
 
 | Crate | Holds |
 | --- | --- |
 | `sc-primitives` | Types, constants, encoding |
-| `sc-crypto` | Hashing, the signature wrapper, address derivation |
+| `sc-crypto` | Hashing, the transaction tree, the signature wrapper, address derivation |
 | `sc-pow` | The RandomX binding, key handling, the difficulty target and LWMA-1 |
 | `sc-runtime` | The pure transaction function and its rules: amount, fee, recipient and balance |
-| `sc-sharechain` | Share validation, the payout window, share storage |
-| `sc-chain` | Host rules and host state, rewards and the lock schedule, block validation, fork choice, storage |
+| `sc-sharechain` | Share validation, uncles, the payout window, the shares a node knows |
+| `sc-chain` | Host rules and host state, rewards and the lock schedule, the state root, the genesis block, block validation, fork choice, block templates |
 | `sc-net` | Peer-to-peer networking and sync |
 | `sc-node` | The `scarecrowd` binary, miner and RPC |
 | `sc-wallet` | The `scarecrow-cli` binary |
@@ -55,5 +60,14 @@ ci/check.sh
 ```
 
 The script needs `cargo-deny` and `cargo-audit`, installed with
-`cargo install --locked cargo-deny cargo-audit`. One step builds the RandomX
-dataset and needs 2 GB of free memory.
+`cargo install --locked cargo-deny cargo-audit`. Two steps build the RandomX
+dataset and need 2 GB of free memory.
+
+Consensus tests build chains of thousands of blocks with a stand-in for
+RandomX, kept in `testing/` and reachable from test code only. The miner is
+tested with real RandomX. One test mines 200 blocks that way and takes about
+two hours, so it is run by hand:
+
+```
+cargo test -p sc-node --test miner -- --ignored --nocapture one_node_mines_200_blocks
+```

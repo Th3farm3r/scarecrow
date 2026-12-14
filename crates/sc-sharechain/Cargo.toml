@@ -1,11 +1,19 @@
 [package]
 name = "sc-sharechain"
-description = "Scarecrow share validation, payout window and share storage"
+description = "Scarecrow share validation, uncles, payout window and the shares a node knows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+sc-primitives.workspace = true
+sc-crypto.workspace = true
+sc-pow.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

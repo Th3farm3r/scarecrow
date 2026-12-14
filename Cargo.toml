@@ -24,11 +24,16 @@ publish = false
 sc-primitives = { path = "crates/sc-primitives" }
 sc-crypto = { path = "crates/sc-crypto" }
 sc-runtime = { path = "crates/sc-runtime" }
+sc-pow = { path = "crates/sc-pow" }
+sc-sharechain = { path = "crates/sc-sharechain" }
+sc-chain = { path = "crates/sc-chain" }
 
+anyhow = "1.0.105"
 aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "unstable"] }
 bech32 = "0.12.0"
 borsh = { version = "1.9.0", features = ["derive"] }
 cmake = "0.1.58"
+jmt = { version = "=0.12.0", default-features = false }
 sha3 = "0.12.0"
 
 # Test-only.
@@ -44,3 +49,13 @@ missing_docs = "warn"
 # Consensus math is integer only (see DECISIONS.md, rule "Deterministic consensus").
 float_arithmetic = "deny"
 float_cmp = "deny"
+
+# The consensus tests build chains of thousands of blocks, so test builds are
+# optimized. Overflow checks stay on in both profiles: arithmetic that would
+# wrap stops the program instead. Consensus code also checks its own
+# arithmetic and returns an error, so this is a second line of defence.
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+overflow-checks = true

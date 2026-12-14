@@ -72,3 +72,19 @@ print("KEY_SEED", first["seed"].lower())
 print("KEY_ADDRESS_BYTES", address.hex())
 print("KEY_ADDRESS_TESTNET", bech32m("tscrw", address))
 print("KEY_ADDRESS_MAINNET", bech32m("scrw", address))
+
+# --- Merkle roots, after RFC 6962 section 2.1, with SHA3-256 ------------------
+def merkle_root(entries):
+    if len(entries) == 0:
+        return sha3(b"")
+    if len(entries) == 1:
+        return sha3(b"\x00" + entries[0])
+    k = 1
+    while k * 2 < len(entries):
+        k *= 2
+    return sha3(b"\x01" + merkle_root(entries[:k]) + merkle_root(entries[k:]))
+
+# Entry i is the hash of the one byte i.
+for count in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 100]:
+    entries = [sha3(bytes([i])) for i in range(count)]
+    print("MERKLE_ROOT_%d" % count, merkle_root(entries).hex())

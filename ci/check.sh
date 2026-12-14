@@ -17,6 +17,12 @@ cargo test --workspace --locked
 step "Fast mode of RandomX (needs 2 GB of memory)"
 cargo test --locked --package sc-pow --test randomx -- --ignored
 
+step "The miner with real RandomX: one share on 1 thread and on many, and one block"
+cargo test --locked --package sc-node --test miner -- --ignored the_search_finds one_node_mines_a_block
+
+step "The stand-in for RandomX is used by test code only"
+ci/check-fake-pow.sh
+
 step "RandomX: the pinned source, its reference tests, the vectors and the self-test"
 ci/check-randomx.sh
 

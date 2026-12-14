@@ -6,6 +6,23 @@ use sc_primitives::{Hash256, ShareHeader, encode};
 
 use crate::randomx::{Cache, LightVm, RandomxError};
 
+/// Something that computes the proof-of-work hash of a share header.
+///
+/// Consensus code takes this as an argument, so the rules that surround the
+/// hash can be tested without computing millions of RandomX hashes. A node
+/// passes a [`Verifier`], and nothing else in this workspace outside test
+/// code implements the trait.
+pub trait ProofOfWork {
+    /// The proof-of-work hash of a share header under the key `key`.
+    fn pow_hash(&mut self, key: &Hash256, header: &ShareHeader) -> Result<Hash256, RandomxError>;
+}
+
+impl ProofOfWork for Verifier {
+    fn pow_hash(&mut self, key: &Hash256, header: &ShareHeader) -> Result<Hash256, RandomxError> {
+        Verifier::pow_hash(self, key, header)
+    }
+}
+
 /// How many keys a verifier keeps ready. Two cover the change from one key to
 /// the next, when shares under both arrive. Each costs 256 MB.
 pub const MAX_READY_KEYS: usize = 2;
