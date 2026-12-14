@@ -8,7 +8,8 @@ Entries are dated. All dates are UTC.
 
 - [Part 1. Items verified before coding](#part-1-items-verified-before-coding)
 - [Part 2. Decisions taken](#part-2-decisions-taken)
-- [Part 3. Open questions on the specification](#part-3-open-questions-on-the-specification)
+- [Part 3. Rulings from revision 2 of the specification](#part-3-rulings-from-revision-2-of-the-specification)
+- [Part 4. Open questions](#part-4-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -79,8 +80,8 @@ the salt line, and fails the build if the expected original line is not found.
 The FFI surface is about ten functions. A startup self-test hashes a fixed input
 and compares it with the recorded vector, so a wrong salt cannot go unnoticed.
 
-This departs from "use an existing Rust binding if one is maintained". The
-alternative is a fork of `randomx-rs` carrying the same patch.
+Revision 2 of the specification approves this and names the thin FFI layer as
+the choice.
 
 ### V4. ML-DSA-44 library: aws-lc-rs, with a pure-Rust cross-check
 
@@ -151,7 +152,8 @@ rate jumps, out-of-order timestamps, the six-target clamp and the lower bound
 on the weighted sum. The generator and its output are committed, and the Rust
 code must match every vector exactly.
 
-Details the reference leaves to the implementer are listed as Q5 below.
+Revision 2 of the specification approves this. Details the reference leaves to
+the implementer are in R5 below.
 
 ### V7. Light-mode verification time: sync is practical
 
@@ -185,7 +187,7 @@ Notes:
   share proofs. Finality checkpoints in phase 2 are the natural place.
 - Verification needs the JIT compiler. The interpreter is 18 times slower, which
   is 32 minutes for each day of chain.
-- Sync also depends on old shares being available at all. See Q2.
+- Sync also depends on old shares being available at all. See R4.
 
 ## Part 2. Decisions taken
 
@@ -208,16 +210,16 @@ allow the lint at the one place it is needed.
 
 ### D4. Continuous integration
 
-The specification does not name a CI service, and the repository has no remote
-yet. All checks live in `ci/check.sh`, which any service can run. A GitHub
-Actions workflow that calls the script is included as the default. Until a
-remote exists, "CI passes" means the script passes locally.
+The specification names no CI service, and revision 2 rules that the repository
+stays local. All checks live in `ci/check.sh`, which is what the specification
+now means by passing tests. A GitHub Actions workflow that calls the script is
+kept ready for the day a host is named.
 
 ### D5. Commit identity
 
 Commits use the alias already configured in git on the build machine, and UTC
-timestamps. The coding agent's usual commit trailers are left out, because they
-add an email address and a link to a private session. `ci/check.sh` checks that
+timestamps. Co-author and session-link trailers are left off every commit, as
+revision 2 of the specification now requires. `ci/check.sh` checks that
 tracked files hold no home directory paths or email addresses, and that every
 commit carries the alias domain and a UTC timestamp.
 
@@ -234,107 +236,164 @@ stable in 1.100.1. Release builds will go through a script that passes
 `--remap-path-prefix` and `-ffile-prefix-map`, and CI will search the binaries
 for paths. This is built at milestone 7, before any binary is published.
 
-## Part 3. Open questions on the specification
+## Part 3. Rulings from revision 2 of the specification
 
-Each question states the default in force. Defaults marked **needs an answer**
-change the specification and are not coded until confirmed.
+Revision 2 of the specification, dated 2026-12-14, answers the milestone 0
+report. Everything in this part is settled and is now written into the
+specification itself. It is kept here so the reasoning stays next to the
+evidence.
 
-### Q1. Share timestamp limit (milestone 4)
+### R1. RandomX release and binding
 
-The specification allows share timestamps up to 360 seconds ahead of the clock.
-The LWMA-1 reference recommends a limit of window times target divided by 20.
-That is 360 seconds for blocks, matching the specification, but 60 seconds for
-shares. A share is also a block's timestamp, so the two limits interact.
+v1.2.3 at commit `12f2c2ff`, through a thin FFI layer in `sc-pow`. The build
+patches the salt and fails if it cannot, and the node checks a known hash at
+startup. Version 2 waits until it is audited and Monero runs it.
 
-Default: 360 seconds for both, as specified. The reference clamps each solve
-time to six targets, which bounds the effect of one forward-dated share to
-about 8% of share difficulty.
+### R2. ML-DSA library
 
-### Q2. Share retention and sync from genesis (milestone 5). Needs an answer.
+`aws-lc-rs` pinned to exactly 1.20.0, with RustCrypto `ml-dsa` as a test-only
+cross-check.
 
-The sync procedure fetches the shares in every block's payout window, and a
-block's own share can only be validated with its ancestors. The specification
-also says nodes keep 7 days of shares. Once the chain is older than 7 days, no
-peer could serve the shares a new node needs, and sync from genesis would fail.
-The acceptance test runs for exactly 7 days, so it sits on that edge.
+### R3. LWMA-1 test cases
 
-Proposed default: never prune a share that is an ancestor or an uncle of a
-share belonging to a block on the best main chain. The 7-day limit applies only
-to shares outside that set. The cost is about 3 MB of disk a day.
+A small generator compiles the reference C++ unchanged. Its vectors for both
+chains are committed, and the Rust code must match them exactly.
 
-### Q3. Which `prev_block` a share may name (milestone 4)
+### R4. Share retention
 
-Share rule 5 says the candidate names "a known main-chain block". If that meant
-the current best chain, a share's validity would change with each node's view
-and with every reorganization.
+A node never prunes a share that a best-chain block's payout depends on. All
+other shares are pruned after 7 days. A new node can therefore always sync from
+genesis, at a cost of about 3 MB of disk a day.
 
-Default: `prev_block` must be a known valid block, with the height and
-difficulty that follow from it. It need not be the tip or on the best chain. A
-share built on a stale block stays a valid share and keeps its weight. This is
-the same exposure as the known block-withholding limitation.
+### R5. LWMA-1 details
 
-### Q4. Uncle depth (milestone 4)
+- The starting difficulty (60,000 for blocks, 5,000 for shares) applies until
+  the window is full.
+- Uncles are not part of either difficulty window.
+- For fork choice, each uncle adds its full difficulty to the chain that
+  includes it.
 
-The constants say uncles come "from the last 3 levels". Share rule 4 says an
-uncle's parent "is one of the last 3 ancestors". Read literally, the second
-allows a sibling at the including share's own height and reaches only two
-levels back.
+Two details stay as defaults of this project, because the specification does
+not mention them:
 
-Default: an uncle of a share at height n has height n-1, n-2 or n-3. Its parent
-is then the including share's ancestor at height n-2, n-3 or n-4.
-
-### Q5. LWMA-1 details (milestone 3)
-
-Defaults:
-
-- The arithmetic follows the reference line by line, including its
-  overflow branch and threshold, widened from 64-bit to 128-bit integers.
-  Results equal the reference for every input the reference can represent.
+- The arithmetic follows the reference line by line, including its overflow
+  branch and threshold, widened from 64-bit to 128-bit integers.
 - The reference's optional step that zeroes low digits for readability is left
-  out.
-- The starting difficulty (60,000 for blocks, 5,000 for shares) applies while
-  the parent's height is below the window size. LWMA-1 applies from then on.
-- On the share chain, the window is the share's direct ancestors. Uncles do not
-  enter the difficulty calculation.
-- For fork choice, an uncle adds its full difficulty to the chain that includes
-  it. The 80% and 20% split decides who is paid, not how much work is counted.
+  out, in the generator as well as in the Rust code.
 
-### Q6. Where the reward lock lives (milestone 2)
+### R6. Timestamp limit: 60 seconds
 
-The build order puts the reward lock in the runtime milestone. The host
-boundary says the reward lock lives outside `sc-runtime`.
+A share header may be at most 60 seconds ahead of the node's clock, and must be
+later than the median of the last 11 shares. Every block is a share, so this
+one rule covers both chains. The earlier default of 360 seconds is withdrawn.
 
-Default: the host decides the bucket day and the height at which buckets
-mature, using constants from `sc-primitives`, and passes both to the runtime.
-The runtime stores the buckets and sweeps them when told the current height. It
-holds no lock arithmetic of its own. Sweeping on a read changes only the value
-returned. Stored state changes only when a block writes the account, so the
-state root stays deterministic.
+### R7. The reward lock lives in the host
 
-### Q7. Uncles and the payout window (milestone 4)
+Locked rewards are held in a lock ledger that only the host can write. It maps
+an address and a day to a count of wisps. It lives in the same state tree as
+the accounts, under its own key namespace, so `state_root` commits to both.
 
-Default: the window is the 2,160 direct ancestors ending at the parent of the
-block's own share. Uncles included by those shares are paid on top and do not
-count toward the 2,160.
+At height (D + 8) times 720 the host removes every bucket for day D and tells
+the runtime to credit each amount. The runtime's interface is: apply a
+transaction, credit an account, read an account. It never stores, reads or
+releases a locked reward, and `Account` has no `locked` field. The earlier
+default, in which the runtime stored and swept buckets, is withdrawn.
 
-### Q8. The genesis share (milestone 4)
+### R8. Shares, uncles and the payout window
 
-Default: the genesis block's share header is the share at height 0 and the root
-of the share chain. It carries no proof of work. Its parent and uncle fields
-are empty, and its miner is the treasury address, which earns nothing because
-the genesis reward is zero.
+- A share's `prev_block` may be any known valid block. It need not be the tip
+  or on the best chain.
+- An uncle of a share at height n has height n-1, n-2 or n-3.
+- The payout window is 2,160 direct ancestors. Their uncles are paid on top.
+- The genesis share has share height 0, no proof of work and the treasury
+  address as its miner. It carries no weight in any payout window.
 
-### Q9. Encoding of keys and signatures (milestone 1)
+### R9. Encoding of keys and signatures
 
-Default: `public_key` is a Borsh optional byte vector and `signature` is a
-Borsh byte vector. Lengths are checked against the scheme table (1,312 and
-2,420 bytes for scheme 0x01). A later scheme with other sizes then needs no
-change of format. The signed message is the Borsh encoding of the fields from
-`version` to `public_key`. The transaction ID is the hash of the full encoding,
-signature included.
+Keys and signatures are Borsh byte vectors, with lengths checked against the
+scheme table.
 
-### Q10. Where the repository is hosted (milestone 0)
+### R10. Platform, network and hosting
 
-No remote is configured, so nothing has been pushed. The choice of host affects
-the anonymity rule, because a hosting account is an identity. Default: local
-only until a host is named.
+- x86-64 Linux is the one supported platform.
+- One binary serves one network. `--network testnet` is the only value phase 1
+  accepts.
+- The repository is pushed nowhere until a host is named.
+
+## Part 4. Open questions
+
+Each question states the default in force and the milestone it affects. None of
+these changes a number or a rule that the specification states.
+
+### Q11. What decoding rejects (milestone 1)
+
+The specification says malformed bytes are rejected, without listing what
+counts as malformed.
+
+Default: decoding a structure fails on trailing bytes, on a truncated input, on
+an uncle list longer than 3, and on a transaction longer than 8,192 bytes.
+Borsh itself rejects an option tag other than 0 or 1. Rules about values, such
+as an unknown version or a wrong chain ID, are separate named rule functions
+and are not part of decoding.
+
+### Q12. Source of the ML-DSA known-answer tests (milestone 1)
+
+`aws-lc-rs` ships no test vectors with its crate. Default: the tests use the
+NIST ACVP vectors for ML-DSA-44 key generation and signature verification, and
+the Project Wycheproof ML-DSA-44 verification vectors. Both sets run through
+both libraries, and the two must agree on every vector. The files are listed in
+`DEPENDENCIES.md`.
+
+### Q13. Signing randomness (milestone 1)
+
+ML-DSA signing may be randomized or deterministic. Default: the library's
+default, which is randomized. A transaction ID covers the signature, so signing
+the same transfer twice gives two IDs. Only one can be included, because both
+use the same nonce.
+
+### Q14. Order of operations inside a block (milestone 2)
+
+The specification does not say whether matured buckets are released before or
+after the block's transactions.
+
+Default: the host releases matured buckets first, then applies the transactions
+in order, then credits the treasury and the lock ledger. A reward that matures
+at height 5,760 can therefore be spent in block 5,760.
+
+### Q15. Who checks the key and the signature (milestone 2)
+
+A transaction is valid when its key hashes to the sender address and its
+signature verifies. The host boundary puts signature checks outside the
+runtime.
+
+Default: the host checks both, using the key in the transaction or the one the
+runtime returns from "read an account". The runtime checks the nonce, the
+balance, the fee and the recipient. It then depends only on `sc-primitives` and
+links no cryptography, which keeps it compiling to WASM.
+
+### Q16. Block timestamps along the main chain (milestone 3)
+
+The timestamp rule now constrains a share against its own share ancestors.
+Because a share may name any known valid block as `prev_block`, a block's
+timestamp can be earlier than its parent block's.
+
+Default: no extra block rule. The LWMA-1 reference already handles
+out-of-order timestamps by treating such a block as one second after the
+previous one.
+
+### Q17. How `tx_root` is built (milestone 4)
+
+The specification names a Merkle root of the transaction IDs without defining
+the tree.
+
+Default: the tree of RFC 6962 with SHA3-256, including its 0x00 leaf prefix and
+0x01 node prefix. It needs no duplicated leaves, which avoids a known way to
+forge two transaction lists with one root. An empty list gives the hash of the
+empty input.
+
+### Q18. Where the genesis note is stored (milestone 4)
+
+The genesis block has "a short text note", but no structure has a field for it.
+
+Default: the genesis candidate's `prev_block` is the SHA3-256 hash of the note.
+Its `prev_share` is 32 zero bytes.
