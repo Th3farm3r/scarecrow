@@ -89,6 +89,8 @@ pub enum ShareError {
     },
     /// An uncle is an ancestor of the share.
     UncleIsAnAncestor(Hash256),
+    /// An uncle's parent is not an ancestor of the share that lists it.
+    UncleParentNotAnAncestor(Hash256),
     /// An uncle is already an uncle of an ancestor of the share.
     UncleAlreadyIncluded(Hash256),
     /// The chain's cumulative difficulty would pass the 128-bit limit.
@@ -153,6 +155,9 @@ impl fmt::Display for ShareError {
                 "uncle at height {uncle_height} is out of range for a share at height {share_height}"
             ),
             ShareError::UncleIsAnAncestor(id) => write!(f, "uncle {id} is an ancestor"),
+            ShareError::UncleParentNotAnAncestor(id) => {
+                write!(f, "the parent of uncle {id} is not an ancestor")
+            }
             ShareError::UncleAlreadyIncluded(id) => {
                 write!(f, "uncle {id} is already an uncle in this chain")
             }

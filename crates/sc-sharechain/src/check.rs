@@ -108,6 +108,7 @@ pub fn check_share(
     rules::uncles_are_not_repeated(header)?;
     rules::uncle_heights_are_in_range(header, &uncles)?;
     rules::uncles_are_not_ancestors(store, header, &uncles)?;
+    rules::uncle_parents_are_ancestors(store, header, &uncles)?;
     rules::uncles_are_not_already_included(store, header, &uncles)?;
 
     // Each uncle adds its full difficulty to the chain.

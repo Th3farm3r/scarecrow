@@ -295,6 +295,21 @@ fn at_most_three_uncles_are_chosen_and_none_twice() {
     assert_eq!(second, sides[3..]);
 }
 
+#[test]
+fn a_share_whose_parent_is_not_an_ancestor_is_not_chosen() {
+    let mut world = World::new();
+    let genesis = world.genesis_id();
+    let main = world.extend_chain(&genesis, 5, miner(1));
+    // side_3 is a child of main[1], at height 3. off_4 is its child: the
+    // right height for a child of main[4], but its parent is off the chain.
+    let side_3 = world.extend(&main[1], miner(7));
+    let off_4 = world.extend(&side_3, miner(8));
+    let tip = world.store.get(&main[4]).unwrap();
+    let chosen = choose_uncles(&world.store, tip).ids().to_vec();
+    assert_eq!(chosen, vec![side_3]);
+    assert!(!chosen.contains(&off_4));
+}
+
 proptest! {
     /// Whatever the shape of the forks, a share that includes the chosen
     /// uncles passes every share rule.

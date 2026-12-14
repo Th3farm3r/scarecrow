@@ -8,8 +8,9 @@ use crate::store::{ShareStore, StoredShare};
 /// The uncles a child of `parent` should include: up to 3 shares that the
 /// uncle rule allows.
 ///
-/// A share one, two or three below the child is allowed when it is neither
-/// an ancestor of the child nor already an uncle of one. The lowest shares
+/// A share one, two or three below the child is allowed when its parent is
+/// an ancestor of the child, and it is neither an ancestor of the child nor
+/// already an uncle of one. The lowest shares
 /// come first, because they are the nearest to falling out of range, and
 /// within a height the one this node received first.
 ///
@@ -25,11 +26,14 @@ pub fn choose_uncles(store: &ShareStore, parent: &StoredShare) -> Uncles {
                 break;
             }
             let is_ancestor = store.is_on_chain_of(id, parent.id());
+            let parent_is_ancestor = store
+                .get(id)
+                .is_some_and(|share| store.is_on_chain_of(&share.header().prev_share, parent.id()));
             let already_included = store
                 .chain_from(parent.id())
                 .take_while(|ancestor| ancestor.height() > height)
                 .any(|ancestor| ancestor.header().uncles.ids().contains(id));
-            if !is_ancestor && !already_included {
+            if parent_is_ancestor && !is_ancestor && !already_included {
                 chosen.push(*id);
             }
         }

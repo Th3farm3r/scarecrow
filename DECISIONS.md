@@ -14,7 +14,9 @@ Entries are dated. All dates are UTC.
 - [Part 6. Questions settled by revision 4](#part-6-questions-settled-by-revision-4)
 - [Part 7. Rulings from revision 5 of the specification](#part-7-rulings-from-revision-5-of-the-specification)
 - [Part 8. Questions settled by revision 5](#part-8-questions-settled-by-revision-5)
-- [Part 9. Open questions](#part-9-open-questions)
+- [Part 9. Rulings from revision 6 of the specification](#part-9-rulings-from-revision-6-of-the-specification)
+- [Part 10. Questions settled by revision 6](#part-10-questions-settled-by-revision-6)
+- [Part 11. Open questions](#part-11-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -757,11 +759,76 @@ repository and a clone needs `git submodule update --init`, which fetches from
 GitHub. The build fails with that instruction if the source is missing. The
 alternative is to copy the source into the repository.
 
-## Part 9. Open questions
+## Part 9. Rulings from revision 6 of the specification
 
-Each question states the default in force. All were logged at milestone 4,
-on 2026-12-14. Q44 to Q50 decide what a valid chain is or what a block pays,
-so they are the ones to rule on before storage and networking build on them.
+Revision 6 of the specification, dated 2026-12-14, answers the milestone 4
+report. Everything in this part is settled and is now written into the
+specification itself.
+
+### R20. An uncle must be the child of an ancestor
+
+Q47 read share rule 4 as written, which let a share from any old fork be an
+uncle. Checking such a share needs the whole fork behind it, so a node that
+syncs later, or one that has pruned, could not verify the block. The rule is
+tightened so that an uncle depends only on the best share chain.
+
+- An uncle of a share at height n has height n-1, n-2 or n-3, and its parent
+  is an ancestor of that share.
+- One share may not list an uncle twice, and an uncle's own uncles are not
+  counted. Both stand from the default of Q47.
+- After a block race, the losing block's own share can still return as an
+  uncle. Shares built on top of it cannot. This raises the cost recorded under
+  Q53 slightly, and it is accepted.
+
+This is a consensus change. In the code it is the rule
+`uncle_parents_are_ancestors` in `sc-sharechain`, run after
+`uncles_are_not_ancestors`, with the error `UncleParentNotAnAncestor`. The
+miner's choice of uncles, `choose_uncles`, takes only shares that pass it. The
+tests:
+
+- `an_uncle_whose_parent_is_not_an_ancestor_is_rejected` replaces the test
+  `an_uncle_need_not_be_a_child_of_an_ancestor`, which stated the old reading.
+- `an_uncle_on_a_fork_that_split_long_ago_is_rejected` and
+  `an_uncle_whose_parent_is_any_ancestor_in_range_is_accepted` cover the two
+  sides of the rule.
+- `a_share_whose_parent_is_not_an_ancestor_is_not_chosen` covers the miner.
+- `after_a_block_race_the_losing_share_returns_as_an_uncle_and_its_children_do_not`
+  in `sc-chain` builds the race the ruling describes.
+
+### R21. The other fourteen defaults of milestone 4 stand
+
+Q44 to Q46 and Q48 to Q58 stand as taken. They are kept in Part 10 as the
+record of what was decided and why. Revision 6 writes several of them into the
+specification:
+
+- The state root of Q44 is now part of the data model.
+- The `tx_root` tree of Q45 is allowed: a standard construction built only
+  from library calls, and checked against independent vectors, is not
+  hand-written cryptography. The rules for the coding agent now say so.
+- The genesis constants of Q46 stand for development. The public test network
+  gets a new genesis at milestone 7, whose timestamp is the announced start and
+  whose note includes the ID of a recent Bitcoin block.
+- Q51 stands with no consensus rule. At milestone 7 the node refuses to mine
+  to an address it cannot sign for.
+- Q54 stands until storage replaces it.
+
+### R22. Direction for storage
+
+Milestone 5 follows these:
+
+- The stored state tree keeps one version per block, and the state of each of
+  the last 720 blocks stays reachable.
+- A reorganization deeper than 720 blocks replays stored blocks from genesis,
+  without repeating proof-of-work checks.
+- After every block, the stored tree's root must equal the root of a tree
+  built from nothing.
+- Shares on the best share chain, and their uncles, are kept for good. Every
+  other share is pruned after 7 days.
+
+## Part 10. Questions settled by revision 6
+
+Each of these was logged at milestone 4 with the default below. Revision 6
+rules that all of them stand except Q47, which R20 changes.
 
 ### Q44. What the state root is (milestone 4)
 
@@ -853,6 +920,9 @@ Default: the rule is read as written, and nothing is added.
 
 A stricter reading would require an uncle's parent to be an ancestor. That is
 a consensus change, so it is not taken without a ruling.
+
+Ruled in R20: the stricter reading is taken. An uncle's parent must be an
+ancestor of the share that lists it. The other three points stand.
 
 ### Q48. The timestamp rule on a young chain, and a timestamp ahead of the clock (milestone 4)
 
@@ -1023,3 +1093,8 @@ they give the same blocks on any machine. No consensus code reads a clock.
   up to three, lowest height first and then in order of arrival.
 - A template's timestamp is the miner's clock, or one second after the median
   if the clock is not later than it.
+
+## Part 11. Open questions
+
+Each question states the default in force. Questions logged at milestone 5
+are added here.

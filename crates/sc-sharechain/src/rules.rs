@@ -198,7 +198,23 @@ pub fn uncles_are_not_ancestors(
     Ok(())
 }
 
-/// Share rule 4, fifth part: no uncle is already an uncle of an ancestor of
+/// Share rule 4, fifth part: each uncle's parent is an ancestor of the
+/// share. An uncle is then a child of the share's own chain, so checking it
+/// needs only that chain and never an old fork behind it.
+pub fn uncle_parents_are_ancestors(
+    store: &ShareStore,
+    header: &ShareHeader,
+    uncles: &[&StoredShare],
+) -> Result<(), ShareError> {
+    for uncle in uncles {
+        if !store.is_on_chain_of(&uncle.header().prev_share, &header.prev_share) {
+            return Err(ShareError::UncleParentNotAnAncestor(*uncle.id()));
+        }
+    }
+    Ok(())
+}
+
+/// Share rule 4, sixth part: no uncle is already an uncle of an ancestor of
 /// the share. Only an ancestor above the uncle's height can have included
 /// it.
 pub fn uncles_are_not_already_included(

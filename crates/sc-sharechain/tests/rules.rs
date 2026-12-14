@@ -492,17 +492,53 @@ fn an_uncle_included_on_another_fork_can_be_included_again() {
 }
 
 #[test]
-fn an_uncle_need_not_be_a_child_of_an_ancestor() {
-    // The rule asks only for a valid share at the right height that is not
-    // an ancestor or an uncle already. A share two steps down a side chain
-    // qualifies.
+fn an_uncle_whose_parent_is_not_an_ancestor_is_rejected() {
+    // c5 has the right height and is neither an ancestor nor an uncle yet,
+    // but its parent b4 is on a side chain, not on the chain of a7.
     let mut forks = forks();
     let c5 = forks.world.extend(&forks.side[4], miner(8));
     assert_eq!(forks.world.store.get(&c5).unwrap().height(), 5);
     let share = forks
         .world
         .child_with_uncles(&forks.main[6], miner(2), START + 100, vec![c5]);
-    assert!(forks.world.check(&share).is_ok());
+    assert_eq!(
+        forks.world.check(&share),
+        Err(ShareError::UncleParentNotAnAncestor(c5))
+    );
+}
+
+#[test]
+fn an_uncle_whose_parent_is_any_ancestor_in_range_is_accepted() {
+    // b4, b5 and b6 have the parents a3, a4 and a5: the grandparent and two
+    // shares above it, all ancestors of a child of a6.
+    let mut forks = forks();
+    let b6 = forks.world.extend(&forks.main[5], miner(7));
+    for uncle in [forks.side[4], forks.side[5], b6] {
+        let share =
+            forks
+                .world
+                .child_with_uncles(&forks.main[6], miner(2), START + 100, vec![uncle]);
+        assert!(forks.world.check(&share).is_ok());
+    }
+}
+
+#[test]
+fn an_uncle_on_a_fork_that_split_long_ago_is_rejected() {
+    // A side chain that left the main chain at a1 reaches height 5. Its tip
+    // is in range for a child of a6, but its parent is not an ancestor.
+    let mut forks = forks();
+    let mut tip = forks.side[2];
+    for _ in 3..=5 {
+        tip = forks.world.extend(&tip, miner(9));
+    }
+    assert_eq!(forks.world.store.get(&tip).unwrap().height(), 5);
+    let share = forks
+        .world
+        .child_with_uncles(&forks.main[6], miner(2), START + 100, vec![tip]);
+    assert_eq!(
+        forks.world.check(&share),
+        Err(ShareError::UncleParentNotAnAncestor(tip))
+    );
 }
 
 #[test]

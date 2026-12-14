@@ -6,7 +6,8 @@ use common::sim::Sim;
 use common::{alice, bob, carol};
 use sc_chain::genesis::genesis_id;
 use sc_chain::state_root::state_root;
-use sc_primitives::Hash256;
+use sc_primitives::{Hash256, Uncles};
+use sc_sharechain::ShareError;
 
 #[test]
 fn before_any_block_the_best_share_is_the_heaviest_share() {
@@ -254,4 +255,41 @@ fn the_blocks_of_the_best_chain_all_lie_on_the_best_share_chain() {
     for block in sim.chain.blocks().chain_from(&sim.best_block()) {
         assert!(sim.chain.shares().is_on_chain_of(block.id(), &best_share));
     }
+}
+
+#[test]
+fn after_a_block_race_the_losing_share_returns_as_an_uncle_and_its_children_do_not() {
+    let mut sim = Sim::new();
+    let genesis = genesis_id();
+    sim.mine_share(carol().address);
+    let fork_share = sim.best_share();
+
+    // Two blocks at height 1 on the same share. The left one arrives first.
+    let left = sim.make_block(&fork_share, &genesis, alice().address, Vec::new());
+    let left = sim.add_block(&left).unwrap();
+    let right = sim.make_block(&fork_share, &genesis, bob().address, Vec::new());
+    let right = sim.add_block(&right).unwrap();
+    // A share is built on the losing block.
+    let mut on_right = sim.make_share(&right, &right, bob().address);
+    on_right.header.uncles = Default::default();
+    let on_right = sim.add_share(&on_right).unwrap();
+    assert_eq!(sim.best_block(), left);
+
+    // The next share on the left includes the losing block's share: its
+    // parent is the share both blocks were built on, an ancestor.
+    let next = sim.make_share(&left, &left, carol().address);
+    assert_eq!(next.header.uncles.ids(), &[right]);
+    let next = sim.add_share(&next).unwrap();
+
+    // The share built on the losing block is at a height the share after
+    // that could include, but its parent is the losing block, which is not
+    // an ancestor. The miner does not choose it, and a share that lists it
+    // anyway is rejected.
+    let mut after = sim.make_share(&next, &left, carol().address);
+    assert!(after.header.uncles.ids().is_empty());
+    after.header.uncles = Uncles::new(vec![on_right]).unwrap();
+    assert_eq!(
+        sim.add_share(&after),
+        Err(ShareError::UncleParentNotAnAncestor(on_right))
+    );
 }
