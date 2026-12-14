@@ -16,7 +16,9 @@ Entries are dated. All dates are UTC.
 - [Part 8. Questions settled by revision 5](#part-8-questions-settled-by-revision-5)
 - [Part 9. Rulings from revision 6 of the specification](#part-9-rulings-from-revision-6-of-the-specification)
 - [Part 10. Questions settled by revision 6](#part-10-questions-settled-by-revision-6)
-- [Part 11. Open questions](#part-11-open-questions)
+- [Part 11. Rulings from revision 7 of the specification](#part-11-rulings-from-revision-7-of-the-specification)
+- [Part 12. Questions settled by revision 7](#part-12-questions-settled-by-revision-7)
+- [Part 13. Open questions](#part-13-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -1094,10 +1096,65 @@ they give the same blocks on any machine. No consensus code reads a clock.
 - A template's timestamp is the miner's clock, or one second after the median
   if the clock is not later than it.
 
-## Part 11. Open questions
+## Part 11. Rulings from revision 7 of the specification
 
-Each question states the default in force. Questions logged at milestone 5
-are added here.
+Revision 7 of the specification, dated 2026-12-14, answers the milestone 5
+report. Everything in this part is settled and is now written into the
+specification itself.
+
+### R23. The nine defaults of milestone 5 stand
+
+Q59 to Q67 stand as taken, and no code changes. They are kept in Part 12.
+Three limits that the milestone 5 report named are accepted for phase 1, each
+with its answer in phase 2:
+
+- Kept shares grow by about 8,640 a day, in memory and on disk. On the main
+  network a new node starts from a finalized checkpoint, and only archive
+  nodes keep the shares behind it.
+- A reorganization deeper than 720 blocks replays the chain. On the main
+  network, finality stops reorganizations at the last checkpoint.
+- Each block computes its state root twice. This costs little at phase 1
+  sizes.
+
+### R24. Checking proof of work is not cheap
+
+The networking section used to say that a flood of bad shares costs the
+sender more than the receiver. That is false for RandomX: checking one share
+takes about 12 ms, and a share with a made-up hash costs nothing to send.
+Networking follows these rules:
+
+- Every cheap check runs before the hash: version, chain ID, known parent,
+  height, difficulty field and timestamp.
+- A peer that sends a share or block whose proof of work fails is
+  disconnected at once and banned for 24 hours. An honest peer never sends
+  one, because it checks before forwarding.
+- Unsolicited shares are taken only within 64 heights of the node's best
+  share. Older shares are taken only as answers to the node's own sync
+  requests.
+- Each peer has a budget of 30 proof-of-work checks a minute for unsolicited
+  shares, five times the normal rate. Shares past the budget are dropped
+  unchecked, and the peer is not penalized for them.
+
+### R25. Direction for networking
+
+Milestone 6 follows these:
+
+- The repository carries no real seed addresses. Tests use local addresses
+  only, and the public seed list is added at milestone 7. This is now also a
+  rule for the coding agent.
+- The node identifies itself to peers as `scarecrowd/` plus its version and
+  nothing else.
+- The node never sets its clock from peers. It logs a warning when most
+  shares from peers arrive more than 30 seconds ahead of its own clock.
+- The transaction pool is capped at 16 MB. Each transaction is checked
+  against the current state before it enters, and the lowest fee per byte is
+  evicted first.
+- A node keeps at most 8 outbound and 64 inbound connections.
+
+## Part 12. Questions settled by revision 7
+
+Each of these was logged at milestone 5 with the default below. Revision 7
+rules that all of them stand.
 
 ### Q59. The database (milestone 5, 2026-12-14)
 
@@ -1223,3 +1280,8 @@ checkpoint table exists, keyed by block ID, and nothing writes it, as the
 seam asks. `scarecrowd` still prints its version. `Chain::open(data_dir)` is
 what its `--data-dir` option will call when networking gives the program
 something to run.
+
+## Part 13. Open questions
+
+Each question states the default in force. Questions logged at milestone 6
+are added here.
