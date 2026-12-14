@@ -1,0 +1,310 @@
+//! The transaction pool: valid transactions waiting for a block.
+//!
+//! Each transaction is checked against the state after the best block before
+//! it enters, with the sender's earlier transactions in the pool applied
+//! first, so a sender can queue several in nonce order. The pool holds at
+//! most 16 MB of encoded transactions. When it is full, the transaction with
+//! the lowest fee per byte is evicted first, together with any later
+//! transactions of the same sender, which depend on it.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fmt;
+
+use sc_chain::{Runtime, State, TransactionError, apply_transaction, host_settings};
+use sc_crypto::transaction_id;
+use sc_primitives::{Address, Hash256, Network, Transaction};
+
+/// The most bytes of encoded transactions the pool holds.
+pub const POOL_CAPACITY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Why a transaction did not enter the pool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PoolError {
+    /// The pool already holds it.
+    AlreadyKnown,
+    /// Its nonce is not the next one after the sender's state and its
+    /// transactions already in the pool.
+    NonceNotNext {
+        /// The nonce the pool expects next.
+        expected: u64,
+        /// The nonce of the transaction.
+        actual: u64,
+    },
+    /// It is invalid against the current state.
+    Invalid(TransactionError),
+    /// The pool is full, and its fee per byte is not above the lowest.
+    Full,
+}
+
+impl fmt::Display for PoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PoolError::AlreadyKnown => write!(f, "the transaction is already in the pool"),
+            PoolError::NonceNotNext { expected, actual } => {
+                write!(f, "nonce is {actual}, the pool expects {expected}")
+            }
+            PoolError::Invalid(error) => write!(f, "invalid transaction: {error}"),
+            PoolError::Full => write!(f, "the pool is full and the fee per byte is too low"),
+        }
+    }
+}
+
+impl std::error::Error for PoolError {}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    transaction: Transaction,
+    size: usize,
+}
+
+impl Entry {
+    fn fee(&self) -> u64 {
+        self.transaction.body.fee
+    }
+}
+
+/// Orders two entries by fee per byte, comparing `fee_a * size_b` with
+/// `fee_b * size_a` so that no division rounds.
+fn compare_fee_rate(a: &Entry, b: &Entry) -> Ordering {
+    let left = u128::from(a.fee()) * b.size as u128;
+    let right = u128::from(b.fee()) * a.size as u128;
+    left.cmp(&right)
+}
+
+/// The transaction pool.
+#[derive(Clone, Debug)]
+pub struct TxPool {
+    entries: BTreeMap<Hash256, Entry>,
+    /// Each sender's transactions by nonce.
+    by_sender: BTreeMap<Address, BTreeMap<u64, Hash256>>,
+    bytes: usize,
+    capacity: usize,
+}
+
+impl Default for TxPool {
+    fn default() -> TxPool {
+        TxPool::with_capacity(POOL_CAPACITY_BYTES)
+    }
+}
+
+impl TxPool {
+    /// An empty pool of [`POOL_CAPACITY_BYTES`].
+    pub fn new() -> TxPool {
+        TxPool::default()
+    }
+
+    /// An empty pool that holds at most `capacity` bytes. Tests use a small
+    /// one.
+    pub fn with_capacity(capacity: usize) -> TxPool {
+        TxPool {
+            entries: BTreeMap::new(),
+            by_sender: BTreeMap::new(),
+            bytes: 0,
+            capacity,
+        }
+    }
+
+    /// How many transactions the pool holds.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the pool is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The encoded size of everything in the pool.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Whether the pool holds the transaction with this ID.
+    pub fn contains(&self, id: &Hash256) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    /// The state with the sender's pooled transactions applied, and the
+    /// nonce the sender's next transaction must carry.
+    fn state_for_sender(
+        &self,
+        state: &State,
+        runtime: &dyn Runtime,
+        network: Network,
+        sender: &Address,
+    ) -> (State, u64) {
+        let mut scratch = state.clone();
+        let settings = host_settings();
+        if let Some(queued) = self.by_sender.get(sender) {
+            for id in queued.values() {
+                let transaction = &self.entries[id].transaction;
+                // Pooled transactions were valid on entry and are checked
+                // again after every block, so this does not fail.
+                let _ = apply_transaction(&mut scratch, runtime, &settings, network, transaction);
+            }
+        }
+        let next = scratch.nonce(sender);
+        (scratch, next)
+    }
+
+    /// Checks a transaction against `state`, the state after the best
+    /// block, and adds it if it is valid. Returns its ID.
+    pub fn insert(
+        &mut self,
+        transaction: Transaction,
+        state: &State,
+        runtime: &dyn Runtime,
+        network: Network,
+    ) -> Result<Hash256, PoolError> {
+        let id = transaction_id(&transaction);
+        if self.entries.contains_key(&id) {
+            return Err(PoolError::AlreadyKnown);
+        }
+        let sender = transaction.body.sender;
+        let (mut scratch, expected) = self.state_for_sender(state, runtime, network, &sender);
+        if transaction.body.nonce != expected {
+            return Err(PoolError::NonceNotNext {
+                expected,
+                actual: transaction.body.nonce,
+            });
+        }
+        apply_transaction(
+            &mut scratch,
+            runtime,
+            &host_settings(),
+            network,
+            &transaction,
+        )
+        .map_err(PoolError::Invalid)?;
+
+        let nonce = transaction.body.nonce;
+        let size = transaction.encoded_len();
+        self.entries.insert(id, Entry { transaction, size });
+        self.by_sender.entry(sender).or_default().insert(nonce, id);
+        self.bytes += size;
+
+        while self.bytes > self.capacity {
+            let lowest = *self
+                .entries
+                .iter()
+                .min_by(|(a_id, a), (b_id, b)| {
+                    // Between equal rates, the newest entry goes first.
+                    compare_fee_rate(a, b).then_with(|| {
+                        let a_new = **a_id == id;
+                        let b_new = **b_id == id;
+                        b_new.cmp(&a_new)
+                    })
+                })
+                .map(|(lowest, _)| lowest)
+                .expect("a pool over its capacity is not empty");
+            self.evict_with_successors(&lowest);
+            if !self.entries.contains_key(&id) {
+                return Err(PoolError::Full);
+            }
+        }
+        Ok(id)
+    }
+
+    /// Removes a transaction and every later one of the same sender.
+    fn evict_with_successors(&mut self, id: &Hash256) {
+        let Some(entry) = self.entries.get(id) else {
+            return;
+        };
+        let sender = entry.transaction.body.sender;
+        let nonce = entry.transaction.body.nonce;
+        let Some(queued) = self.by_sender.get_mut(&sender) else {
+            return;
+        };
+        let later: Vec<u64> = queued.range(nonce..).map(|(n, _)| *n).collect();
+        for n in later {
+            if let Some(removed) = queued.remove(&n)
+                && let Some(entry) = self.entries.remove(&removed)
+            {
+                self.bytes -= entry.size;
+            }
+        }
+        if queued.is_empty() {
+            self.by_sender.remove(&sender);
+        }
+    }
+
+    /// Checks every transaction again against the state after a new best
+    /// block, and drops those that are no longer valid: those the block
+    /// included, and any that depend on them.
+    pub fn revalidate(&mut self, state: &State, runtime: &dyn Runtime, network: Network) {
+        let settings = host_settings();
+        let mut scratch = state.clone();
+        let mut invalid = Vec::new();
+        for queued in self.by_sender.values() {
+            for id in queued.values() {
+                let transaction = &self.entries[id].transaction;
+                if apply_transaction(&mut scratch, runtime, &settings, network, transaction)
+                    .is_err()
+                {
+                    invalid.push(*id);
+                    break;
+                }
+            }
+        }
+        for id in invalid {
+            self.evict_with_successors(&id);
+        }
+    }
+
+    /// Transactions for a block, up to `max_bytes` of them: the highest fee
+    /// per byte first, keeping each sender's transactions in nonce order.
+    pub fn select(
+        &self,
+        state: &State,
+        runtime: &dyn Runtime,
+        network: Network,
+        max_bytes: usize,
+    ) -> Vec<Transaction> {
+        let settings = host_settings();
+        let mut scratch = state.clone();
+        // The next transaction of each sender.
+        let mut heads: BTreeMap<Address, u64> = self
+            .by_sender
+            .iter()
+            .filter_map(|(sender, queued)| queued.keys().next().map(|nonce| (*sender, *nonce)))
+            .collect();
+        let mut chosen = Vec::new();
+        let mut used = 0;
+        loop {
+            let best = heads
+                .iter()
+                .map(|(sender, nonce)| &self.entries[&self.by_sender[sender][nonce]])
+                .filter(|entry| used + entry.size <= max_bytes)
+                .max_by(|a, b| compare_fee_rate(a, b));
+            let Some(entry) = best else {
+                break;
+            };
+            let sender = entry.transaction.body.sender;
+            let nonce = entry.transaction.body.nonce;
+            if apply_transaction(
+                &mut scratch,
+                runtime,
+                &settings,
+                network,
+                &entry.transaction,
+            )
+            .is_ok()
+            {
+                used += entry.size;
+                chosen.push(entry.transaction.clone());
+                match self.by_sender[&sender].range(nonce + 1..).next() {
+                    Some((next, _)) => {
+                        heads.insert(sender, *next);
+                    }
+                    None => {
+                        heads.remove(&sender);
+                    }
+                }
+            } else {
+                heads.remove(&sender);
+            }
+        }
+        chosen
+    }
+}

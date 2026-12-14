@@ -1,0 +1,237 @@
+//! The transaction pool: entry against the current state, nonce order,
+//! eviction by fee per byte, and selection for a block.
+
+use std::sync::LazyLock;
+
+use sc_chain::{
+    NativeRuntime, State, apply_transaction, credit_rewards, host_settings, release_matured_buckets,
+};
+use sc_crypto::address_from_public_key;
+use sc_crypto::ml_dsa_44::SigningKey;
+use sc_net::{PoolError, TxPool};
+use sc_primitives::constants::{
+    CHAIN_ID_TESTNET, SCHEME_ID_ML_DSA_44, TRANSACTION_SIGNATURE_CONTEXT, TRANSACTION_VERSION,
+};
+use sc_primitives::{Address, Network, Transaction, TransactionBody, Wisps};
+
+const NETWORK: Network = Network::Testnet;
+
+struct Wallet {
+    key: SigningKey,
+    public_key: Vec<u8>,
+    address: Address,
+}
+
+fn wallet(fill: u8) -> Wallet {
+    let key = SigningKey::from_seed(&[fill; 32]).unwrap();
+    let public_key = key.public_key();
+    let address = address_from_public_key(SCHEME_ID_ML_DSA_44, &public_key);
+    Wallet {
+        key,
+        public_key,
+        address,
+    }
+}
+
+static WALLETS: LazyLock<Vec<Wallet>> = LazyLock::new(|| (1u8..=4).map(wallet).collect());
+
+/// A state in which the first three wallets hold 300,000,000 wisps each,
+/// paid as mining rewards and released, as on a chain.
+fn funded() -> State {
+    let mut state = State::new();
+    let payouts: Vec<(Address, Wisps)> = WALLETS[..3]
+        .iter()
+        .map(|w| (w.address, 300_000_000))
+        .collect();
+    credit_rewards(&mut state, 21_600, 0, &payouts).unwrap();
+    release_matured_buckets(&mut state, 27_360).unwrap();
+    state
+}
+
+/// A transfer of `amount` from wallet `from`, with nonce `nonce` and fee
+/// `fee`. It carries the key when the sender has none stored.
+fn transfer(state: &State, from: usize, nonce: u64, amount: Wisps, fee: Wisps) -> Transaction {
+    let sender = &WALLETS[from];
+    let body = TransactionBody {
+        version: TRANSACTION_VERSION,
+        chain_id: CHAIN_ID_TESTNET,
+        scheme_id: SCHEME_ID_ML_DSA_44,
+        sender: sender.address,
+        nonce,
+        recipient: WALLETS[3].address,
+        amount,
+        fee,
+        public_key: state
+            .stored_key(&sender.address)
+            .is_none()
+            .then(|| sender.public_key.clone()),
+    };
+    let mut transaction = Transaction {
+        body,
+        signature: Vec::new(),
+    };
+    transaction.signature = sender
+        .key
+        .sign(&transaction.signing_bytes(), TRANSACTION_SIGNATURE_CONTEXT)
+        .unwrap();
+    transaction
+}
+
+/// A fee that pays `rate` wisps a byte for a transfer that carries a key.
+fn fee_at(rate: u64) -> Wisps {
+    4_000 * rate
+}
+
+#[test]
+fn a_valid_transaction_enters_and_the_next_of_its_sender_may_follow() {
+    let state = funded();
+    let mut pool = TxPool::new();
+    let first = transfer(&state, 0, 0, 1_000, fee_at(100));
+    pool.insert(first.clone(), &state, &NativeRuntime, NETWORK)
+        .unwrap();
+    // The second spends with the key the first stores, so it carries none.
+    let mut after = state.clone();
+    apply_transaction(
+        &mut after,
+        &NativeRuntime,
+        &host_settings(),
+        NETWORK,
+        &first,
+    )
+    .unwrap();
+    let second = transfer(&after, 0, 1, 1_000, 300_000);
+    pool.insert(second, &state, &NativeRuntime, NETWORK)
+        .unwrap();
+    assert_eq!(pool.len(), 2);
+    assert_eq!(
+        pool.insert(first, &state, &NativeRuntime, NETWORK),
+        Err(PoolError::AlreadyKnown)
+    );
+}
+
+#[test]
+fn a_transaction_whose_nonce_is_not_next_is_refused() {
+    let state = funded();
+    let mut pool = TxPool::new();
+    let skipped = transfer(&state, 0, 1, 1_000, fee_at(100));
+    assert_eq!(
+        pool.insert(skipped, &state, &NativeRuntime, NETWORK),
+        Err(PoolError::NonceNotNext {
+            expected: 0,
+            actual: 1
+        })
+    );
+}
+
+#[test]
+fn a_transaction_invalid_against_the_current_state_is_refused() {
+    let state = funded();
+    let mut pool = TxPool::new();
+    let too_much = transfer(&state, 0, 0, 300_000_000, fee_at(100));
+    assert!(matches!(
+        pool.insert(too_much, &state, &NativeRuntime, NETWORK),
+        Err(PoolError::Invalid(_))
+    ));
+    // An unfunded sender cannot pay a fee.
+    let unfunded = transfer(&state, 3, 0, 1, fee_at(100));
+    assert!(matches!(
+        pool.insert(unfunded, &state, &NativeRuntime, NETWORK),
+        Err(PoolError::Invalid(_))
+    ));
+    assert!(pool.is_empty());
+}
+
+#[test]
+fn when_full_the_lowest_fee_per_byte_is_evicted_first() {
+    let state = funded();
+    let low = transfer(&state, 0, 0, 1_000, fee_at(100));
+    let middle = transfer(&state, 1, 0, 1_000, fee_at(200));
+    let high = transfer(&state, 2, 0, 1_000, fee_at(300));
+    // Room for two.
+    let mut pool = TxPool::with_capacity(low.encoded_len() * 2 + 10);
+    let low_id = pool
+        .insert(low.clone(), &state, &NativeRuntime, NETWORK)
+        .unwrap();
+    let middle_id = pool
+        .insert(middle, &state, &NativeRuntime, NETWORK)
+        .unwrap();
+    let high_id = pool.insert(high, &state, &NativeRuntime, NETWORK).unwrap();
+    assert!(!pool.contains(&low_id));
+    assert!(pool.contains(&middle_id) && pool.contains(&high_id));
+    // The evicted one cannot come back while the others pay more.
+    assert_eq!(
+        pool.insert(low, &state, &NativeRuntime, NETWORK),
+        Err(PoolError::Full)
+    );
+}
+
+#[test]
+fn evicting_a_transaction_evicts_the_later_ones_of_its_sender() {
+    let state = funded();
+    let first = transfer(&state, 0, 0, 1_000, fee_at(100));
+    let mut after = state.clone();
+    apply_transaction(
+        &mut after,
+        &NativeRuntime,
+        &host_settings(),
+        NETWORK,
+        &first,
+    )
+    .unwrap();
+    let second = transfer(&after, 0, 1, 1_000, 1_000_000);
+    let other = transfer(&state, 1, 0, 1_000, fee_at(200));
+    let mut pool = TxPool::with_capacity(first.encoded_len() + second.encoded_len() + 10);
+    pool.insert(first, &state, &NativeRuntime, NETWORK).unwrap();
+    pool.insert(second, &state, &NativeRuntime, NETWORK)
+        .unwrap();
+    pool.insert(other.clone(), &state, &NativeRuntime, NETWORK)
+        .unwrap();
+    // The first had the lowest rate. The second depends on it and goes too.
+    assert_eq!(pool.len(), 1);
+    assert!(pool.contains(&sc_crypto::transaction_id(&other)));
+}
+
+#[test]
+fn after_a_block_the_transactions_it_included_leave_the_pool() {
+    let state = funded();
+    let mut pool = TxPool::new();
+    let included = transfer(&state, 0, 0, 1_000, fee_at(100));
+    let waiting = transfer(&state, 1, 0, 1_000, fee_at(100));
+    pool.insert(included.clone(), &state, &NativeRuntime, NETWORK)
+        .unwrap();
+    pool.insert(waiting.clone(), &state, &NativeRuntime, NETWORK)
+        .unwrap();
+    let mut next = state.clone();
+    apply_transaction(
+        &mut next,
+        &NativeRuntime,
+        &host_settings(),
+        NETWORK,
+        &included,
+    )
+    .unwrap();
+    pool.revalidate(&next, &NativeRuntime, NETWORK);
+    assert_eq!(pool.len(), 1);
+    assert!(pool.contains(&sc_crypto::transaction_id(&waiting)));
+}
+
+#[test]
+fn a_block_takes_the_highest_fee_per_byte_first_and_each_sender_in_nonce_order() {
+    let state = funded();
+    let mut pool = TxPool::new();
+    let a0 = transfer(&state, 0, 0, 1_000, fee_at(100));
+    let mut after = state.clone();
+    apply_transaction(&mut after, &NativeRuntime, &host_settings(), NETWORK, &a0).unwrap();
+    // A high fee behind a low one.
+    let a1 = transfer(&after, 0, 1, 1_000, 5_000_000);
+    let b0 = transfer(&state, 1, 0, 1_000, fee_at(200));
+    for transaction in [&a0, &a1, &b0] {
+        pool.insert(transaction.clone(), &state, &NativeRuntime, NETWORK)
+            .unwrap();
+    }
+    let chosen = pool.select(&state, &NativeRuntime, NETWORK, 1_000_000);
+    assert_eq!(chosen, vec![b0.clone(), a0.clone(), a1.clone()]);
+    // With room for one, the best rate among the next of each sender.
+    let chosen = pool.select(&state, &NativeRuntime, NETWORK, b0.encoded_len());
+    assert_eq!(chosen, vec![b0]);
+}

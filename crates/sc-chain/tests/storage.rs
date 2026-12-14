@@ -14,7 +14,7 @@ use redb::{Database, TableDefinition};
 use sc_chain::State;
 use sc_chain::genesis::genesis_id;
 use sc_chain::state_root::state_root;
-use sc_chain::storage::{DATABASE_FILE, REACHABLE_BLOCKS};
+use sc_chain::storage::{DATABASE_FILE, REACHABLE_BLOCKS, STORAGE_FORMAT};
 use sc_chain::{Chain, NativeRuntime, StorageError};
 use sc_crypto::block_id;
 use sc_primitives::constants::SHARE_PRUNE_AFTER_SECS;
@@ -194,7 +194,7 @@ fn a_data_directory_of_another_storage_format_is_refused() {
         let txn = db.begin_write().unwrap();
         txn.open_table(META)
             .unwrap()
-            .insert("format", 2u32.to_be_bytes().as_slice())
+            .insert("format", (STORAGE_FORMAT + 1).to_be_bytes().as_slice())
             .unwrap();
         txn.commit().unwrap();
     }

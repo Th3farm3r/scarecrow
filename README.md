@@ -8,7 +8,7 @@ The coin is called straw. One straw divides into 100,000,000 wisps.
 
 ## Status
 
-Milestone 5 of 7 is complete. Built and tested so far:
+Milestone 6 of 7 is complete. Built and tested so far:
 
 - the types, encoding, hashing, signatures and addresses;
 - the state transition: the runtime decides whether a transfer is acceptable
@@ -21,10 +21,26 @@ Milestone 5 of 7 is complete. Built and tested so far:
   block rules, the state root, the genesis block, fork choice for blocks and
   shares, and a miner;
 - storage: blocks, shares and a state tree with one version per block of the
-  best chain, written in one transaction per block, with share pruning.
+  best chain, written in one transaction per block, with share pruning;
+- networking: the handshake, gossip of shares, blocks and transactions, sync
+  from genesis, the transaction pool, peer scoring and bans, the stored peer
+  list, and the `scarecrowd` options for the network, the data directory and
+  seed peers.
 
-A node talks to nobody yet. Networking is the next milestone, and the
-`scarecrowd` program does nothing until it exists.
+`scarecrowd` joins the network, syncs and relays, but does not mine or serve
+RPC yet: those are the last milestone. The repository names no public seed
+peers until then.
+
+## Running a node
+
+```
+scarecrowd --network testnet --data-dir <path> --seed /ip4/<address>/tcp/28280
+```
+
+`--network testnet` is the only network. `--data-dir` defaults to
+`.scarecrow/testnet` in the home directory. `--seed` may be given more than
+once. The node listens for peers on TCP port 28280, keeps at most 8 outbound
+and 64 inbound connections, and logs to standard error.
 
 ## Layout
 
@@ -36,7 +52,7 @@ A node talks to nobody yet. Networking is the next milestone, and the
 | `sc-runtime` | The pure transaction function and its rules: amount, fee, recipient and balance |
 | `sc-sharechain` | Share validation, uncles, the payout window, the shares a node knows, share storage and pruning |
 | `sc-chain` | Host rules and host state, rewards and the lock schedule, the state root, the genesis block, block validation, fork choice, block templates, the database and the stored state tree |
-| `sc-net` | Peer-to-peer networking and sync |
+| `sc-net` | The handshake, gossip, sync, peer scoring and bans, the peer list and the transaction pool |
 | `sc-node` | The `scarecrowd` binary, miner and RPC |
 | `sc-wallet` | The `scarecrow-cli` binary |
 

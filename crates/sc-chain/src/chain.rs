@@ -20,7 +20,8 @@ use sc_pow::ProofOfWork;
 use sc_primitives::constants::SHARE_PRUNE_AFTER_SECS;
 use sc_primitives::{Block, Hash256, Network, Share};
 use sc_sharechain::{
-    PrunePlan, Retention, ShareError, ShareStore, StoredShare, check_share, rules as share_rules,
+    PrunePlan, Retention, ShareError, ShareStore, StoredShare, check_share, precheck_share,
+    rules as share_rules,
 };
 
 use crate::block_index::{BlockIndex, StoredBlock};
@@ -314,6 +315,32 @@ impl Chain {
             )));
         }
         Ok(after)
+    }
+
+    /// Runs every share rule on a share except the proof of work, and
+    /// changes nothing. The network runs it before it spends a proof-of-work
+    /// check on a share it did not ask for. A share this node already holds
+    /// passes.
+    pub fn precheck_share(&self, share: &Share, now: u64) -> Result<(), ShareError> {
+        if self.shares.contains(&share_id(&share.header)) {
+            return Ok(());
+        }
+        precheck_share(&self.shares, &self.blocks, self.network, share, now).map(|_| ())
+    }
+
+    /// Runs the checks of [`Chain::precheck_share`] on a block's share, and
+    /// the size limit on the block, and changes nothing. A block this node
+    /// already holds passes.
+    pub fn precheck_block(&self, block: &Block, now: u64) -> Result<(), BlockError> {
+        if self.blocks.get(&share_id(&block.share_header)).is_some() {
+            return Ok(());
+        }
+        block_rules::block_is_within_the_size_limit(block)?;
+        let share = Share {
+            header: block.share_header.clone(),
+            candidate: block.candidate.clone(),
+        };
+        self.precheck_share(&share, now).map_err(BlockError::Share)
     }
 
     /// Checks a share and, if it passes every share rule, adds it to the

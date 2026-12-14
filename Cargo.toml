@@ -27,15 +27,21 @@ sc-runtime = { path = "crates/sc-runtime" }
 sc-pow = { path = "crates/sc-pow" }
 sc-sharechain = { path = "crates/sc-sharechain" }
 sc-chain = { path = "crates/sc-chain" }
+sc-net = { path = "crates/sc-net" }
 
 anyhow = "1.0.105"
 aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "unstable"] }
 bech32 = "0.12.0"
 borsh = { version = "1.9.0", features = ["derive"] }
 cmake = "0.1.58"
+futures = "0.3.34"
 jmt = { version = "=0.12.0", default-features = false }
+libp2p = { version = "0.57.1", default-features = false, features = ["tokio", "tcp", "noise", "yamux", "gossipsub", "request-response", "macros", "ed25519"] }
 redb = "5.0.1"
 sha3 = "0.12.0"
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "macros", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "ansi"] }
 
 # Test-only.
 ml-dsa = "=0.1.3"

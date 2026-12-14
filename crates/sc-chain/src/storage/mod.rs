@@ -10,6 +10,8 @@
 //! | `blocks` | Every valid block but the genesis block, with its cumulative difficulty and arrival |
 //! | `state_diffs` | The change each recent block made to the state |
 //! | `checkpoints` | Empty. Room for a finality checkpoint record per block, which phase 1 never writes |
+//! | `peers` | The peer list: each address with a record the network layer encodes |
+//! | `bans` | Banned peers: each peer ID with a record the network layer encodes |
 //! | `tree_*` | The stored state tree (see [`tree`]) |
 //!
 //! Every write that follows from one share or one block is one transaction,
@@ -42,12 +44,16 @@ use tree::{
     TreeTables, TreeView,
 };
 
+/// A stored ban: the banned peer's ID and its record, both as the network
+/// layer encodes them.
+pub type StoredBan = (Vec<u8>, Vec<u8>);
+
 /// The name of the database file in the data directory.
 pub const DATABASE_FILE: &str = "chain.redb";
 
 /// The storage format this code writes. A database in another format is
 /// refused.
-pub const STORAGE_FORMAT: u32 = 1;
+pub const STORAGE_FORMAT: u32 = 2;
 
 /// How many of the newest blocks of the best chain keep their state
 /// reachable without a replay from genesis.
@@ -57,6 +63,8 @@ const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const BLOCKS: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("blocks");
 const STATE_DIFFS: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("state_diffs");
 const CHECKPOINTS: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("checkpoints");
+const PEERS: TableDefinition<&str, &[u8]> = TableDefinition::new("peers");
+const BANS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("bans");
 
 const META_FORMAT: &str = "format";
 const META_GENESIS: &str = "genesis";
@@ -166,6 +174,8 @@ impl Storage {
         batch.txn.open_table(BLOCKS)?;
         batch.txn.open_table(STATE_DIFFS)?;
         batch.txn.open_table(CHECKPOINTS)?;
+        batch.txn.open_table(PEERS)?;
+        batch.txn.open_table(BANS)?;
         batch.tree()?.write_version(0, &[])?;
         batch.commit()
     }
@@ -256,6 +266,55 @@ impl Storage {
     pub fn diff_count(&self) -> Result<u64, StorageError> {
         let txn = self.db.begin_read()?;
         Ok(txn.open_table(STATE_DIFFS)?.len()?)
+    }
+
+    /// The stored peer list: each address with its record, in address
+    /// order. The network layer decides what a record holds.
+    pub fn peers(&self) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+        let txn = self.db.begin_read()?;
+        let mut peers = Vec::new();
+        for entry in txn.open_table(PEERS)?.iter()? {
+            let (address, record) = entry?;
+            peers.push((address.value().to_string(), record.value().to_vec()));
+        }
+        Ok(peers)
+    }
+
+    /// Replaces the stored peer list, in one write.
+    pub fn save_peers(&self, peers: &[(String, Vec<u8>)]) -> Result<(), StorageError> {
+        let batch = self.begin()?;
+        {
+            let mut table = batch.txn.open_table(PEERS)?;
+            table.retain(|_, _| false)?;
+            for (address, record) in peers {
+                table.insert(address.as_str(), record.as_slice())?;
+            }
+        }
+        batch.commit()
+    }
+
+    /// The stored bans: each peer ID, as bytes, with its record.
+    pub fn bans(&self) -> Result<Vec<StoredBan>, StorageError> {
+        let txn = self.db.begin_read()?;
+        let mut bans = Vec::new();
+        for entry in txn.open_table(BANS)?.iter()? {
+            let (peer, record) = entry?;
+            bans.push((peer.value().to_vec(), record.value().to_vec()));
+        }
+        Ok(bans)
+    }
+
+    /// Replaces the stored bans, in one write.
+    pub fn save_bans(&self, bans: &[StoredBan]) -> Result<(), StorageError> {
+        let batch = self.begin()?;
+        {
+            let mut table = batch.txn.open_table(BANS)?;
+            table.retain(|_, _| false)?;
+            for (peer, record) in bans {
+                table.insert(peer.as_slice(), record.as_slice())?;
+            }
+        }
+        batch.commit()
     }
 
     /// Starts a write. Nothing is written until [`Batch::commit`].

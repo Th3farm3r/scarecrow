@@ -61,23 +61,30 @@ impl CheckedShare {
     }
 }
 
-/// Checks a share against every share rule.
+/// A share that has passed every share rule but the proof of work. Only
+/// [`precheck_share`] makes one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrecheckedShare {
+    randomx_key: Hash256,
+    cumulative_difficulty: u128,
+}
+
+/// Checks a share against every share rule except the proof of work: the
+/// version, the chain ID, the parent and height, the candidate, the
+/// difficulty field, the timestamp and the uncles.
 ///
-/// The rules that only look things up run first. The proof-of-work hash,
-/// which costs far more than all of them together, is computed last and at
-/// most once, so a share that breaks a cheap rule costs this node almost
-/// nothing.
+/// These rules only look things up, so they cost almost nothing. A node runs
+/// them before it decides to spend a proof-of-work check on a share.
 ///
 /// `now` is the node's clock in seconds since the Unix epoch. Only the rule
 /// on timestamps ahead of the clock reads it.
-pub fn check_share(
+pub fn precheck_share(
     store: &ShareStore,
     blocks: &dyn KnownBlocks,
     network: Network,
     share: &Share,
     now: u64,
-    pow: &mut dyn ProofOfWork,
-) -> Result<CheckedShare, ShareError> {
+) -> Result<PrecheckedShare, ShareError> {
     let header = &share.header;
     let candidate = &share.candidate;
 
@@ -122,9 +129,35 @@ pub fn check_share(
             .ok_or(ShareError::CumulativeDifficultyOverflows)?;
     }
 
+    Ok(PrecheckedShare {
+        randomx_key: prev_block.randomx_key,
+        cumulative_difficulty,
+    })
+}
+
+/// Checks a share against every share rule.
+///
+/// The rules that only look things up run first, in [`precheck_share`]. The
+/// proof-of-work hash, which costs far more than all of them together, is
+/// computed last and at most once, so a share that breaks a cheap rule costs
+/// this node almost nothing.
+///
+/// `now` is the node's clock in seconds since the Unix epoch. Only the rule
+/// on timestamps ahead of the clock reads it.
+pub fn check_share(
+    store: &ShareStore,
+    blocks: &dyn KnownBlocks,
+    network: Network,
+    share: &Share,
+    now: u64,
+    pow: &mut dyn ProofOfWork,
+) -> Result<CheckedShare, ShareError> {
+    let prechecked = precheck_share(store, blocks, network, share, now)?;
+    let header = &share.header;
+
     // Rule 2, first half: the proof of work.
     let pow_hash = pow
-        .pow_hash(&prev_block.randomx_key, header)
+        .pow_hash(&prechecked.randomx_key, header)
         .map_err(ShareError::ProofOfWorkUnavailable)?;
     rules::proof_of_work_meets_share_difficulty(&pow_hash, header)?;
 
@@ -132,6 +165,6 @@ pub fn check_share(
         id: share_id(header),
         share: share.clone(),
         pow_hash,
-        cumulative_difficulty,
+        cumulative_difficulty: prechecked.cumulative_difficulty,
     })
 }

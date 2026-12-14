@@ -94,6 +94,39 @@ fn a_block_whose_share_breaks_a_share_rule_is_rejected() {
 }
 
 #[test]
+fn the_precheck_runs_every_rule_but_the_hash_and_computes_no_hash() {
+    let mut sim = sim_with_blocks(1);
+    let now = sim.now();
+    let hashes = sim.pow.hashes;
+
+    // A failed proof of work passes the precheck: it is the one rule left
+    // out.
+    let mut block = next_block(&mut sim, Vec::new());
+    block.share_header.nonce = 1;
+    assert_eq!(sim.chain.precheck_block(&block, now), Ok(()));
+    let share = Share {
+        header: block.share_header.clone(),
+        candidate: block.candidate.clone(),
+    };
+    assert_eq!(sim.chain.precheck_share(&share, now), Ok(()));
+
+    // Every cheap rule still applies.
+    let mut wrong_version = block.clone();
+    wrong_version.share_header.version = 2;
+    assert_eq!(
+        sim.chain.precheck_block(&wrong_version, now),
+        Err(BlockError::Share(ShareError::UnknownVersion(2)))
+    );
+    let mut unknown_parent = share.clone();
+    unknown_parent.header.prev_share = Hash256([9; 32]);
+    assert!(matches!(
+        sim.chain.precheck_share(&unknown_parent, now),
+        Err(ShareError::ParentUnknown(_))
+    ));
+    assert_eq!(sim.pow.hashes, hashes);
+}
+
+#[test]
 fn a_hash_that_meets_only_the_share_difficulty_is_a_share_and_not_a_block() {
     let mut sim = sim_with_blocks(1);
     let mut block = next_block(&mut sim, Vec::new());

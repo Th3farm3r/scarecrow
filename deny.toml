@@ -17,6 +17,8 @@ allow = [
     "BSD-3-Clause",
     # unicode-ident, used at build time by the derive macros.
     "Unicode-3.0",
+    # foldhash, the hasher of hashbrown, which libp2p-gossipsub uses.
+    "Zlib",
 ]
 unused-allowed-license = "allow"
 

@@ -26,7 +26,9 @@ pub mod uncles;
 pub mod weights;
 pub mod window;
 
-pub use check::{CheckedShare, KnownBlocks, PrevBlock, check_share};
+pub use check::{
+    CheckedShare, KnownBlocks, PrecheckedShare, PrevBlock, check_share, precheck_share,
+};
 pub use error::ShareError;
 pub use persist::StorageError;
 pub use prune::{PrunePlan, Retention};

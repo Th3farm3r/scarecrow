@@ -1285,3 +1285,183 @@ something to run.
 
 Each question states the default in force. Questions logged at milestone 6
 are added here.
+
+### Q68. Pruning can leave a side block that a new node cannot check (milestone 6, 2026-12-14). A finding that may change the specification
+
+The retention rule keeps the best share chain and its uncles, and prunes
+other shares after 7 days. A stored block on a side chain keeps its own
+share, but not necessarily the shares its share builds on: the parent and
+uncles of a side block's share can be pruned. A node that syncs from
+genesis receives the block but cannot check its share, so it cannot store
+the block. If a later best-chain share's candidate names such a side block
+as `prev_block`, the new node cannot follow the best chain, and sync stops.
+A miner can bring this about at will by mining on an old side block.
+
+Default: no change. The pruning code is as milestone 5 left it, and the
+test that syncs past the pruning limit uses an orphan share that no block
+builds on. One fix would keep the share ancestry of every stored block,
+back to where it joins the best share chain. That changes the retention
+rule, so it waits for a ruling.
+
+### Q69. The handshake carries two fields beyond those the specification names (milestone 6, 2026-12-14)
+
+The specification names chain ID, protocol version, best block height and
+best share height. Default: the handshake also carries `agent`, which is
+`scarecrowd/` and the version as revision 7 directs, and `listen_port`, so a
+node can share the address of a peer that dialed it: the port a connection
+comes from is not the one the peer listens on. A peer on another chain ID or
+protocol version is disconnected.
+
+### Q70. Bans are by peer ID only (milestone 6, 2026-12-14)
+
+Default: a ban names a libp2p peer ID, and lasts 24 hours, as R24 says. The
+node does not ban IP addresses: that would ban every node behind one
+address, and on a test network many share one. A banned node can come back
+under a new peer ID. Then it costs one proof-of-work check per new ID, since
+the first failure bans it. Bans are stored, so a restart keeps them.
+
+### Q71. A node takes a new peer ID each time it starts (milestone 6, 2026-12-14)
+
+Default: the libp2p identity is generated at start and not stored. Nothing
+in phase 1 needs a stable one, and a stored key would be one more file to
+protect. The stored peer list holds addresses, not peer IDs.
+
+### Q72. The handshake is repeated as a status message (milestone 6, 2026-12-14)
+
+Default: a node sends its handshake again every 5 housekeeping ticks (5 s
+at the default tick of 1 s), so peers learn its new heights. A peer that has
+sent no handshake within 30 ticks of connecting is disconnected. A peer
+that does not speak the chain's sync protocol is disconnected at once.
+
+### Q73. Where the proof-of-work rules of R24 apply (milestone 6, 2026-12-14)
+
+R24 names shares. Default: the 64-height window and the budget of 30 checks
+a minute apply to unsolicited blocks as well as shares, since a block
+carries a share and costs the same hash to check. A ban follows a failed
+proof of work in either. Everything a node asked for (headers, blocks and
+shares in answer to its own sync requests) skips the window and the budget.
+The window is measured on share height, in both directions from the best
+share.
+
+### Q74. Headers are checked before bodies, and blocks are checked again (milestone 6, 2026-12-14)
+
+Sync step 2 checks proof of work and difficulty on headers before bodies are
+fetched. Default: a header is the block's share header and its candidate.
+The check covers linkage, the candidate commitment, the block difficulty
+from LWMA-1 over the headers so far, and the proof of work against the
+block difficulty. The block is then added by the ordinary block rules, which
+compute the hash again. Sync therefore hashes each block twice. This is the
+simplest course that keeps the block rules as the only way in.
+
+### Q75. The transaction pool (milestone 6, 2026-12-14)
+
+R25 sets the cap (16 MB), the check against current state and eviction by
+lowest fee per byte. Default:
+
+- A sender may queue several transactions with consecutive nonces. Each is
+  checked against the current state with the sender's earlier pooled
+  transactions applied first.
+- A transaction cannot replace one with the same nonce.
+- Evicting a transaction also evicts that sender's later ones, which could
+  not be included without it. A new transaction that would be the one
+  evicted is refused with `Full`.
+- After each new best block the pool is checked again against the new
+  state, and what no longer fits is dropped. Transactions from blocks that
+  a reorganization removes are not put back. Their senders send them again.
+- Block selection takes the highest fee per byte among the next transaction
+  of each sender, until the size limit. Fees per byte are compared by
+  cross-multiplying in `u128`, so no division rounds.
+
+### Q76. Gossip settings (milestone 6, 2026-12-14)
+
+Default: gossipsub runs in anonymous mode. Messages are not signed by peer
+keys, since shares, blocks and transactions carry their own proofs. The
+message ID is the SHA3-256 hash of the content, so a share that arrives
+twice is dropped as a duplicate. Gossip messages over the limit of the
+maximum block size plus 64 KiB are refused by gossipsub. A node forwards a
+message only after it passes the rules. A share or block that waited for a
+missing parent is published when it is finally added, if it came by gossip.
+What came in answer to sync requests is not published.
+
+### Q77. The clock warning (milestone 6, 2026-12-14)
+
+R25 says to warn when most shares from peers arrive more than 30 s ahead of
+the node's clock. Default: the node keeps the last 20 share timestamps
+received by gossip. It logs a warning when more than half are over 30 s
+ahead, at most once every 600 s. The node never sets its clock from peers.
+
+### Q78. Offences that are not a failed proof of work (milestone 6, 2026-12-14)
+
+The specification says a peer is disconnected after repeated offences.
+Default: each invalid share, block, transaction or message that is not a
+failed proof of work is one offence. Five offences on one connection
+disconnect the peer, with no ban: it may reconnect with a clean count. A
+transaction counts only if it fails whatever the state: an unknown version,
+another chain ID, a key that does not match the sender, or a bad signature.
+A wrong nonce, or a key supplied or missing against the stored one, can come
+from an honest peer on another best block, and is ignored.
+A share past the budget or outside the window is not one either, as R24
+says.
+
+### Q79. Peer exchange and the address book (milestone 6, 2026-12-14)
+
+Default: every 10 ticks, while there is room for more outbound peers, a node
+asks a peer for up to 32 addresses. Learned addresses are not checked before
+they are stored. The book holds at most 1,000 addresses. A failed dial waits
+10 ticks per failure in a row before the next try. An address that fails 10
+times is dropped, but a seed address is never dropped. The book and the bans
+are written to the database every 10 ticks when they change, and when the
+node stops.
+
+### Q80. Two nodes that dial each other at once (milestone 6, 2026-12-14)
+
+libp2p allows a second connection to the same peer. Default: up to two
+connections per peer are allowed, so that both of a crossed pair are made.
+Then both nodes keep the connection dialed by the node with the smaller peer
+ID, and close the other. A request that fails because its connection was the
+one closed does not count against the peer.
+
+### Q81. No option for the peer-to-peer listen address (milestone 6, 2026-12-14)
+
+The specification gives `scarecrowd` the options `--network`, `--data-dir`
+and `--seed`. Default: the node listens on port 28280 of every interface,
+and there is no option to change it. Tests set the address in the node's
+config. Two nodes on one machine cannot both run from the command line. If a
+listen option is wanted, it is one line to add.
+
+### Q82. The default data directory (milestone 6, 2026-12-14)
+
+Default: `.scarecrow/testnet` in the home directory, found from `HOME` when
+the node starts. The path is never logged, so logs carry no username.
+
+### Q83. Stopping the node (milestone 6, 2026-12-14)
+
+Default: `scarecrowd` handles no signals. Every database write is atomic
+(milestone 5), so an interrupted node restarts cleanly. At worst it loses up
+to 10 ticks of changes to the peer list.
+
+### Q84. Where proof of work is checked (milestone 6, 2026-12-14)
+
+Default: proof-of-work checks run on the node's event loop, one at a time.
+The budget bounds what peers can make it spend. A thread pool for checks can
+come later if measurements call for it.
+
+### Q85. The storage format is 2 (milestone 6, 2026-12-14)
+
+Milestone 6 adds the `peers` and `bans` tables. Default: the storage format
+becomes 2, so a milestone 5 database is refused rather than migrated, as the
+rule against migrations says. Delete the data directory to start again.
+
+### Q86. The miner and RPC stay at milestone 7 (milestone 6, 2026-12-14)
+
+Default: `scarecrowd` at milestone 6 syncs, relays and keeps a pool, but
+mines nothing and serves no RPC. `--mine`, `--address`, `--threads` and
+`--rpc-bind` are refused as unknown options.
+
+### Q87. The Zlib licence is allowed (milestone 6, 2026-12-14)
+
+`libp2p-gossipsub` brings `foldhash`, through `hashlink` and `hashbrown`,
+and `foldhash` is under the Zlib licence. Default: `deny.toml` allows Zlib.
+It is permissive, approved by the OSI, and compatible with shipping the
+workspace under MIT or Apache-2.0. The other choice would be to replace
+gossipsub, which the specification names.

@@ -1,5 +1,30 @@
 //! Peer-to-peer networking and sync.
 //!
-//! Filled in at milestone 6.
+//! Nodes talk over rust-libp2p: TCP with Noise encryption and Yamux
+//! multiplexing, gossipsub for new shares, blocks and transactions, and a
+//! request-response protocol for the handshake and for sync.
+//!
+//! - [`protocol`]: the messages and topics.
+//! - [`codec`]: how a request or response travels.
+//! - [`headers`]: block headers for sync, and the checks on them.
+//! - [`peers`]: the peer list, bans, offences and proof-of-work budgets.
+//! - [`pool`]: the transaction pool.
+//! - [`clock`]: the node's clock.
+//! - [`node`]: the node and its event loop.
 
 #![forbid(unsafe_code)]
+
+pub mod clock;
+pub mod codec;
+pub mod headers;
+pub mod node;
+pub mod peers;
+pub mod pool;
+pub mod protocol;
+
+pub use clock::{Clock, SystemClock};
+pub use node::{Config, NetError, Node, NodeHandle, NodeStats, start};
+pub use pool::{PoolError, TxPool};
+
+/// The address type the node uses, from libp2p.
+pub use libp2p::{Multiaddr, PeerId};

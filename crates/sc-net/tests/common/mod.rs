@@ -1,0 +1,290 @@
+//! Helpers for the network tests: a simulated clock, local nodes that mine
+//! with the stand-in for RandomX, and waiting until nodes agree.
+//!
+//! Every node listens on 127.0.0.1 with a port the system picks. All nodes
+//! of a test share one clock, which moves on with the work mined, at 500
+//! hashes a second, as in the chain tests: a share costs its difficulty in
+//! hashes, so shares and blocks come at the pace the difficulty rules aim
+//! for.
+
+#![allow(dead_code)]
+
+#[path = "../../../../testing/fake_pow.rs"]
+pub mod fake_pow;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use fake_pow::FakePow;
+use sc_chain::template::{candidate_on, share_header_on};
+use sc_crypto::ml_dsa_44::SigningKey;
+use sc_crypto::{address_from_public_key, block_candidate_id, tx_root};
+use sc_net::{Clock, Config, Multiaddr, Node, NodeHandle, start};
+use sc_pow::ProofOfWork;
+use sc_primitives::constants::{GENESIS_TIMESTAMP, SCHEME_ID_ML_DSA_44};
+use sc_primitives::{Address, Block, BlockCandidate, Hash256, Network, Share};
+
+/// Simulated hashes a second.
+pub const HASH_RATE: u128 = 500;
+
+/// A clock the test moves.
+pub struct TestClock(AtomicU64);
+
+impl TestClock {
+    pub fn new() -> Arc<TestClock> {
+        Arc::new(TestClock(AtomicU64::new(GENESIS_TIMESTAMP)))
+    }
+
+    pub fn advance(&self, seconds: u64) {
+        self.0.fetch_add(seconds, Ordering::SeqCst);
+    }
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A test address, derived from a key made from 32 copies of `fill`.
+pub fn address(fill: u8) -> Address {
+    let key = SigningKey::from_seed(&[fill; 32]).expect("a seed makes a key");
+    address_from_public_key(SCHEME_ID_ML_DSA_44, &key.public_key())
+}
+
+pub static ALICE: LazyLock<Address> = LazyLock::new(|| address(1));
+pub static BOB: LazyLock<Address> = LazyLock::new(|| address(2));
+pub static CAROL: LazyLock<Address> = LazyLock::new(|| address(3));
+
+/// The config of a local test node.
+pub fn local_config(seeds: Vec<Multiaddr>) -> Config {
+    let mut config = Config::testnet(None, seeds);
+    config.listen = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
+    config.tick = Duration::from_millis(100);
+    config
+}
+
+/// Starts a node with the stand-in for RandomX.
+pub fn start_node(config: Config, clock: &Arc<TestClock>) -> NodeHandle {
+    let pow = Box::new(|| Box::new(FakePow::new()) as Box<dyn ProofOfWork>);
+    start(config, pow, clock.clone()).expect("a local node starts")
+}
+
+/// Waits until `done` holds, or panics after `seconds`.
+pub fn wait_until(seconds: u64, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// What one mining step made.
+#[derive(Clone, Debug)]
+pub struct Mined {
+    pub id: Hash256,
+    pub is_block: bool,
+}
+
+/// A local network of nodes that share a clock.
+pub struct Net {
+    pub clock: Arc<TestClock>,
+    pub nodes: Vec<NodeHandle>,
+    /// Hashes mined since the last block, across the network.
+    work_since_block: Arc<Mutex<u128>>,
+}
+
+impl Net {
+    /// Starts `count` nodes. The first is the seed of all the others.
+    pub fn start(count: usize) -> Net {
+        let clock = TestClock::new();
+        let mut net = Net {
+            clock,
+            nodes: Vec::new(),
+            work_since_block: Arc::new(Mutex::new(0)),
+        };
+        for _ in 0..count {
+            net.add_node();
+        }
+        net
+    }
+
+    /// The address to dial node `index` on.
+    pub fn address_of(&self, index: usize) -> Multiaddr {
+        self.nodes[index].listen_address().clone()
+    }
+
+    /// Starts one more node, seeded with the first.
+    pub fn add_node(&mut self) -> usize {
+        let seeds = if self.nodes.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.address_of(0)]
+        };
+        self.add_node_with(local_config(seeds))
+    }
+
+    /// Starts one more node with its own config.
+    pub fn add_node_with(&mut self, config: Config) -> usize {
+        let handle = start_node(config, &self.clock);
+        self.nodes.push(handle);
+        self.nodes.len() - 1
+    }
+
+    pub fn node(&self, index: usize) -> &NodeHandle {
+        &self.nodes[index]
+    }
+
+    /// Runs `f` on node `index`.
+    pub fn call<R: Send + 'static>(
+        &self,
+        index: usize,
+        f: impl FnOnce(&mut Node) -> R + Send + 'static,
+    ) -> R {
+        self.nodes[index].call(f).expect("the node is running")
+    }
+
+    /// Waits until every node in `indices` is connected to all the others.
+    pub fn wait_fully_connected(&self, indices: &[usize]) {
+        for &index in indices {
+            let want: Vec<_> = indices
+                .iter()
+                .filter(|other| **other != index)
+                .map(|other| self.nodes[*other].peer_id())
+                .collect();
+            wait_until(30, "nodes connect", || {
+                let peers = self.call(index, |node| node.connected_peers());
+                want.iter().all(|peer| peers.contains(peer))
+            });
+        }
+        // Let the handshakes and gossip subscriptions settle.
+        std::thread::sleep(Duration::from_millis(600));
+    }
+
+    /// Mines one share on node `index` for `miner`, on its best share and
+    /// best block, as a miner would find it: a block if the work since the
+    /// last block reaches the block difficulty, and a plain share otherwise.
+    /// The clock moves on by the work it cost.
+    pub fn mine(&self, index: usize, miner: Address) -> Mined {
+        let (share_difficulty, block_difficulty) = self.call(index, move |node| {
+            let chain = node.chain();
+            let header = share_header_on(chain, chain.best_share(), miner, 0).unwrap();
+            (
+                header.share_difficulty,
+                chain.best_block().next_block_difficulty().unwrap(),
+            )
+        });
+        let as_block = {
+            let mut work = self.work_since_block.lock().unwrap();
+            let as_block = *work + share_difficulty >= block_difficulty;
+            *work = if as_block {
+                0
+            } else {
+                *work + share_difficulty
+            };
+            as_block
+        };
+        self.clock
+            .advance(u64::try_from(share_difficulty / HASH_RATE).unwrap().max(1));
+        let now = self.clock.now();
+        self.call(index, move |node| {
+            if as_block {
+                let block = make_block(node, miner, now);
+                let id = node.submit_block(block).expect("a mined block is taken");
+                Mined { id, is_block: true }
+            } else {
+                let share = make_share(node, miner, now);
+                let id = node.submit_share(share).expect("a mined share is taken");
+                Mined {
+                    id,
+                    is_block: false,
+                }
+            }
+        })
+    }
+
+    /// Mines on node `index` until it holds `count` more blocks.
+    pub fn mine_blocks(&self, index: usize, miner: Address, count: u64, wait_for: &[usize]) {
+        let target = self.best_height(index) + count;
+        while self.best_height(index) < target {
+            let mined = self.mine(index, miner);
+            self.wait_for_share(wait_for, mined.id);
+        }
+    }
+
+    /// Waits until every node in `indices` holds the share `id`.
+    pub fn wait_for_share(&self, indices: &[usize], id: Hash256) {
+        for &index in indices {
+            wait_until(30, "a share reaches every node", || {
+                self.call(index, move |node| node.chain().shares().contains(&id))
+            });
+        }
+    }
+
+    pub fn best_height(&self, index: usize) -> u64 {
+        self.call(index, |node| node.chain().best_block().height())
+    }
+
+    pub fn best_block(&self, index: usize) -> Hash256 {
+        self.call(index, |node| *node.chain().best_block().id())
+    }
+
+    pub fn best_share(&self, index: usize) -> Hash256 {
+        self.call(index, |node| *node.chain().best_share().id())
+    }
+
+    /// Waits until every node in `indices` has the same best block and best
+    /// share as the first.
+    pub fn wait_agree(&self, indices: &[usize], seconds: u64) {
+        wait_until(seconds, "nodes agree on the best block and share", || {
+            let block = self.best_block(indices[0]);
+            let share = self.best_share(indices[0]);
+            indices
+                .iter()
+                .all(|index| self.best_block(*index) == block && self.best_share(*index) == share)
+        });
+    }
+}
+
+/// A share that is not a block, on the node's best share and best block,
+/// with a nonce that meets its difficulty under the stand-in.
+pub fn make_share(node: &Node, miner: Address, now: u64) -> Share {
+    let chain = node.chain();
+    let parent = chain.best_block();
+    let mut header = share_header_on(chain, chain.best_share(), miner, now).unwrap();
+    let candidate = BlockCandidate {
+        height: parent.height() + 1,
+        prev_block: *parent.id(),
+        tx_root: tx_root(&[]),
+        state_root: Hash256::ZERO,
+        block_difficulty: parent.next_block_difficulty().unwrap(),
+    };
+    header.block_commitment = block_candidate_id(&candidate);
+    header.nonce = u64::try_from(header.share_difficulty).unwrap();
+    Share { header, candidate }
+}
+
+/// A block with no transactions on the node's best share and best block,
+/// with a nonce that meets the block difficulty under the stand-in.
+pub fn make_block(node: &Node, miner: Address, now: u64) -> Block {
+    let chain = node.chain();
+    let parent = chain.best_block();
+    let mut share_header = share_header_on(chain, chain.best_share(), miner, now).unwrap();
+    let candidate = candidate_on(chain, parent, &share_header, &[]).unwrap();
+    share_header.block_commitment = block_candidate_id(&candidate);
+    share_header.nonce = u64::try_from(
+        candidate
+            .block_difficulty
+            .max(share_header.share_difficulty),
+    )
+    .unwrap();
+    Block {
+        share_header,
+        candidate,
+        transactions: Vec::new(),
+    }
+}
+
+/// The network the tests run on.
+pub const NETWORK: Network = Network::Testnet;
