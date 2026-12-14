@@ -1,0 +1,15 @@
+[package]
+name = "sc-node"
+description = "The scarecrowd node, with its built-in miner and RPC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "scarecrowd"
+path = "src/main.rs"

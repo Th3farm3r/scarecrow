@@ -1,0 +1,11 @@
+[package]
+name = "sc-crypto"
+description = "Scarecrow hashing, signature scheme table and address derivation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

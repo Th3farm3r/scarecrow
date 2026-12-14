@@ -1,0 +1,15 @@
+[package]
+name = "sc-wallet"
+description = "The scarecrow-cli wallet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "scarecrow-cli"
+path = "src/main.rs"

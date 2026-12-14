@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sc-primitives",
+    "crates/sc-crypto",
+    "crates/sc-pow",
+    "crates/sc-runtime",
+    "crates/sc-sharechain",
+    "crates/sc-chain",
+    "crates/sc-net",
+    "crates/sc-node",
+    "crates/sc-wallet",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+# Consensus math is integer only (see DECISIONS.md, rule "Deterministic consensus").
+float_arithmetic = "deny"
+float_cmp = "deny"

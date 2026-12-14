@@ -1,0 +1,11 @@
+[package]
+name = "sc-sharechain"
+description = "Scarecrow share validation, payout window and share storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

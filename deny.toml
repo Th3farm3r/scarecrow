@@ -1,0 +1,21 @@
+# Configuration for `cargo deny check`. Run by ci/check.sh.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Licences compatible with shipping this workspace under MIT OR Apache-2.0.
+# Extend this list only with a matching entry in DEPENDENCIES.md.
+allow = ["MIT", "Apache-2.0"]
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
