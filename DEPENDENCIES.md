@@ -11,10 +11,13 @@ Exact versions of everything, including indirect dependencies, are in
 
 | Need | Library | Version | Licence | Used by | Why |
 | --- | --- | --- | --- | --- | --- |
-| Encoding | `borsh` | 1.9.0 | MIT or Apache-2.0 | `sc-primitives`, `sc-crypto` | Named in the specification. One canonical encoding for everything hashed or signed. |
+| Encoding | `borsh` | 1.9.0 | MIT or Apache-2.0 | `sc-primitives`, `sc-crypto`, and `sc-runtime` through `sc-primitives` | Named in the specification. One canonical encoding for everything hashed or signed. |
 | Hashing | `sha3` (RustCrypto) | 0.12.0 | MIT or Apache-2.0 | `sc-crypto` | The standard pure-Rust SHA3-256. Compiles to WASM. |
 | Signatures | `aws-lc-rs` | exactly 1.20.0, feature `unstable` | ISC and Apache-2.0. The AWS-LC code it builds adds MIT and BSD-3-Clause parts. | `sc-crypto` | Best maintained ML-DSA-44 with context strings. Pinned exactly because context strings sit behind `unstable`. See V4. |
 | Address text | `bech32` | 0.12.0 | MIT | `sc-crypto` | The Bech32m crate from the rust-bitcoin project. |
+
+Milestone 2 added no library. `sc-runtime` depends only on `sc-primitives`,
+and `sc-chain` on `sc-primitives`, `sc-crypto` and `sc-runtime`.
 
 ## In use, tests only
 
@@ -23,7 +26,7 @@ These are never linked into a binary.
 | Need | Library | Version | Licence | Used by | Why |
 | --- | --- | --- | --- | --- | --- |
 | Signature cross-check | `ml-dsa` (RustCrypto) | exactly 0.1.3 | MIT or Apache-2.0 | `sc-crypto` tests | A second ML-DSA-44 implementation. Every known-answer vector runs through both. See V4. |
-| Property tests | `proptest` | 1.12.0 | MIT or Apache-2.0 | `sc-primitives` and `sc-crypto` tests | The most widely used property-testing crate for Rust. Shrinks failing cases to small ones. |
+| Property tests | `proptest` | 1.12.0 | MIT or Apache-2.0 | `sc-primitives`, `sc-crypto`, `sc-runtime` and `sc-chain` tests | The most widely used property-testing crate for Rust. Shrinks failing cases to small ones. |
 | Reading test vectors | `serde_json` | 1.0.157 | MIT or Apache-2.0 | `sc-crypto` tests | Reads the NIST and Wycheproof vector files, which are JSON. |
 
 ## Test vectors
@@ -66,6 +69,7 @@ Unicode-3.0 covers `unicode-ident`, which the derive macros use at build time.
 | Tool | Version | Why |
 | --- | --- | --- |
 | Rust | 1.100.1, pinned in `rust-toolchain.toml` | The language of the workspace. |
+| Rust target `wasm32-unknown-unknown` | installed by `rust-toolchain.toml` | `ci/check-runtime.sh` builds `sc-runtime` for it, to prove the runtime still compiles to WASM. Nothing runs as WASM in phase 1. |
 | C and C++ compiler | any recent GCC or Clang | Builds the AWS-LC code inside `aws-lc-rs`, and RandomX from milestone 3. |
 | CMake | 3.10 or later | Required by RandomX from milestone 3. Not needed by `aws-lc-rs`. |
 | Python 3 | any | Only to regenerate the independent test vectors. Not needed to build or test. |

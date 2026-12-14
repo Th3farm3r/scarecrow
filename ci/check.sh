@@ -17,6 +17,9 @@ cargo test --workspace --locked
 step "unsafe appears only in the RandomX binding"
 ci/check-unsafe.sh
 
+step "The runtime boundary"
+ci/check-runtime.sh
+
 step "Anonymity"
 ci/check-anonymity.sh
 

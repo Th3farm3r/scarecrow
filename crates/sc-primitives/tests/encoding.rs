@@ -5,8 +5,8 @@ use proptest::option;
 use proptest::prelude::*;
 use sc_primitives::constants::{MAX_TRANSACTION_SIZE, MAX_UNCLES};
 use sc_primitives::{
-    Account, Address, Block, BlockCandidate, Hash256, ShareHeader, Transaction, TransactionBody,
-    Uncles, decode, encode,
+    Address, AuthRecord, Block, BlockCandidate, Hash256, ShareHeader, Transaction, TransactionBody,
+    Uncles, Wisps, decode, encode,
 };
 
 // --- Fixed vectors ----------------------------------------------------------
@@ -106,14 +106,19 @@ fn address_matches_golden_vector() {
 }
 
 #[test]
-fn account_matches_golden_vectors() {
-    let with_key = Account {
-        balance: 123_456_789,
+fn balance_matches_golden_vector() {
+    let balance: Wisps = 123_456_789;
+    assert_golden("BALANCE", &balance);
+}
+
+#[test]
+fn auth_record_matches_golden_vectors() {
+    let with_key = AuthRecord {
         nonce: 7,
         public_key: Some(vec![0xAA, 0xBB, 0xCC]),
     };
-    assert_golden("ACCOUNT_WITH_KEY", &with_key);
-    assert_golden("ACCOUNT_EMPTY", &Account::default());
+    assert_golden("AUTH_RECORD_WITH_KEY", &with_key);
+    assert_golden("AUTH_RECORD_EMPTY", &AuthRecord::default());
 }
 
 #[test]
@@ -158,7 +163,7 @@ fn block_matches_golden_vector() {
 fn trailing_bytes_are_rejected() {
     for name in [
         "ADDRESS_A",
-        "ACCOUNT_WITH_KEY",
+        "AUTH_RECORD_WITH_KEY",
         "TRANSACTION",
         "SHARE_HEADER",
         "BLOCK_CANDIDATE",
@@ -168,7 +173,7 @@ fn trailing_bytes_are_rejected() {
         bytes.push(0);
         let rejected = match name {
             "ADDRESS_A" => decode::<Address>(&bytes).is_err(),
-            "ACCOUNT_WITH_KEY" => decode::<Account>(&bytes).is_err(),
+            "AUTH_RECORD_WITH_KEY" => decode::<AuthRecord>(&bytes).is_err(),
             "TRANSACTION" => decode::<Transaction>(&bytes).is_err(),
             "SHARE_HEADER" => decode::<ShareHeader>(&bytes).is_err(),
             "BLOCK_CANDIDATE" => decode::<BlockCandidate>(&bytes).is_err(),
@@ -199,10 +204,10 @@ fn every_truncation_is_rejected() {
 
 #[test]
 fn an_option_tag_other_than_0_or_1_is_rejected() {
-    // In ACCOUNT_EMPTY the option tag of `public_key` is the last byte.
-    let mut bytes = golden("ACCOUNT_EMPTY");
+    // In AUTH_RECORD_EMPTY the option tag of `public_key` is the last byte.
+    let mut bytes = golden("AUTH_RECORD_EMPTY");
     *bytes.last_mut().unwrap() = 2;
-    assert!(decode::<Account>(&bytes).is_err());
+    assert!(decode::<AuthRecord>(&bytes).is_err());
 }
 
 #[test]
@@ -275,17 +280,9 @@ fn address() -> impl Strategy<Value = Address> {
     })
 }
 
-fn account() -> impl Strategy<Value = Account> {
-    (
-        any::<u64>(),
-        any::<u64>(),
-        option::of(vec(any::<u8>(), 0..1400)),
-    )
-        .prop_map(|(balance, nonce, public_key)| Account {
-            balance,
-            nonce,
-            public_key,
-        })
+fn auth_record() -> impl Strategy<Value = AuthRecord> {
+    (any::<u64>(), option::of(vec(any::<u8>(), 0..1400)))
+        .prop_map(|(nonce, public_key)| AuthRecord { nonce, public_key })
 }
 
 /// Transactions of every shape that fits the size limit.
@@ -384,8 +381,8 @@ proptest! {
     }
 
     #[test]
-    fn account_round_trips(value in account()) {
-        prop_assert_eq!(decode::<Account>(&encode(&value)).unwrap(), value);
+    fn auth_record_round_trips(value in auth_record()) {
+        prop_assert_eq!(decode::<AuthRecord>(&encode(&value)).unwrap(), value);
     }
 
     #[test]
@@ -418,7 +415,7 @@ proptest! {
         if let Ok(value) = decode::<ShareHeader>(&bytes) {
             prop_assert_eq!(encode(&value), bytes.clone());
         }
-        if let Ok(value) = decode::<Account>(&bytes) {
+        if let Ok(value) = decode::<AuthRecord>(&bytes) {
             prop_assert_eq!(encode(&value), bytes.clone());
         }
         if let Ok(value) = decode::<Block>(&bytes) {

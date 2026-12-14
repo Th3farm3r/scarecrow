@@ -1,4 +1,6 @@
 [toolchain]
 channel = "1.100.1"
 components = ["rustfmt", "clippy"]
+# sc-runtime must keep compiling to WASM. ci/check.sh builds it for this target.
+targets = ["wasm32-unknown-unknown"]
 profile = "minimal"

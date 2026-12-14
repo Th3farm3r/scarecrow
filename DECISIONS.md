@@ -463,4 +463,72 @@ milestone 4, and storage at milestone 5.
 
 Milestone 2 also builds the reward amounts, the fee split and the lock
 schedule, because the supply property test needs them. Dividing the miner pool
-by share weight stays in milestone 4.
+by share weight stays in milestone 4. Until then the step that credits rewards
+takes the payouts from its caller and refuses them unless they add up to the
+miner pool exactly.
+
+### Q27. How the fee pool is counted (milestone 2)
+
+The host applies the runtime's changes only if they "sum to zero with the fee
+pool counted". The specification does not say whether the runtime's output
+names the fee pool.
+
+Default: the output does not name it. The fee pool is not an account. The
+changes must sum to exactly minus the `fee` field of the transaction, and the
+host adds that fee to the block's total. A runtime can therefore neither keep a
+fee nor charge more than the sender signed for.
+
+### Q28. The four checks do not tie the credit to the recipient (milestone 2)
+
+This is a gap in the specification and not a choice of mine. The four checks on
+the runtime's output stop a runtime from taking coins from anyone but the
+sender, and from taking more than the amount plus the fee. They do not require
+that the amount reaches the recipient named in the transaction. A runtime could
+pay it to another address, or return part of it to the sender, and pass all
+four checks.
+
+Default: the four checks are built exactly as written, with no fifth. The test
+`the_four_rules_do_not_tie_the_credit_to_the_recipient` records the behaviour.
+A fifth check, that only the recipient's balance rises and by exactly what the
+sender loses less the fee, would close the gap for transfers. It would also
+have to be revisited whenever a later runtime adds a new kind of transaction.
+
+### Q29. The host is given its runtime (milestone 2)
+
+Default: the host's function that applies a transaction takes the runtime as
+an argument, behind a one-method trait. The node passes `sc-runtime`, called
+directly. The tests pass runtimes that misbehave, which is the only way to test
+the checks on the output. In phase 2 the WASM runtime goes behind the same
+trait.
+
+### Q30. Limits of the integer types (milestone 2)
+
+The specification does not say what happens when arithmetic would pass the
+limit of its type. None of these can happen on a real chain, because the total
+supply stays far below the 64-bit limit for tens of thousands of years.
+
+Default: nothing wraps and nothing saturates silently.
+
+- The runtime rejects a transfer whose amount would take the recipient's
+  balance past the 64-bit limit.
+- The host refuses runtime output whose sums or balances pass a limit.
+- A transaction from a sender whose nonce is at the 64-bit limit is invalid.
+
+### Q31. The workspace table still lists reward crediting under the runtime
+
+The workspace layout says `sc-runtime` holds "accounts, transfers, fees, reward
+crediting". The seams section says the host credits rewards and lock releases
+to balances directly, and the runtime never computes emission.
+
+Default: the seams section is followed. Reward crediting is in `sc-chain`. The
+table reads as left over from revision 1.
+
+### Q32. How the runtime is kept pure (milestone 2)
+
+The runtime "does no I/O, reads no clock, uses no randomness and links no
+cryptography" and must compile to WASM.
+
+Default: `sc-runtime` is a `no_std` crate that depends only on `sc-primitives`.
+`ci/check-runtime.sh` builds it for `wasm32-unknown-unknown` and fails if it
+gains the standard library, a hash, a signature library, a source of
+randomness or a host crate.

@@ -8,9 +8,11 @@ The coin is called straw. One straw divides into 100,000,000 wisps.
 
 ## Status
 
-Milestone 1 of 7 is complete: the types, constants, canonical encoding,
-hashing, signature wrapper and addresses are built and tested. There is no
-working node yet.
+Milestone 2 of 7 is complete. The types, encoding, hashing, signatures and
+addresses are built, and so is the state transition: the runtime decides what a
+transfer does and returns balance changes, and the host decides who may act,
+checks those changes, and keeps the nonces, the stored keys and the reward
+lock. There is no working node yet.
 
 ## Layout
 
@@ -19,9 +21,9 @@ working node yet.
 | `sc-primitives` | Types, constants, encoding |
 | `sc-crypto` | Hashing, the signature wrapper, address derivation |
 | `sc-pow` | The RandomX binding and key handling |
-| `sc-runtime` | The state transition: accounts, transfers, fees, reward crediting |
+| `sc-runtime` | The runtime: one pure function that turns a transfer into balance changes |
 | `sc-sharechain` | Share validation, the payout window, share storage |
-| `sc-chain` | Block validation, fork choice, difficulty, storage |
+| `sc-chain` | The host state and its checks, rewards and the reward lock, block validation, fork choice, difficulty, storage |
 | `sc-net` | Peer-to-peer networking and sync |
 | `sc-node` | The `scarecrowd` binary, miner and RPC |
 | `sc-wallet` | The `scarecrow-cli` binary |

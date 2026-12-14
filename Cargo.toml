@@ -22,6 +22,8 @@ publish = false
 [workspace.dependencies]
 # Every entry here has a row in DEPENDENCIES.md.
 sc-primitives = { path = "crates/sc-primitives" }
+sc-crypto = { path = "crates/sc-crypto" }
+sc-runtime = { path = "crates/sc-runtime" }
 
 aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys", "unstable"] }
 bech32 = "0.12.0"

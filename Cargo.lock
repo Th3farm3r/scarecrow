@@ -506,6 +506,12 @@ dependencies = [
 [[package]]
 name = "sc-chain"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sc-crypto",
+ "sc-primitives",
+ "sc-runtime",
+]
 
 [[package]]
 name = "sc-crypto"
@@ -544,6 +550,10 @@ dependencies = [
 [[package]]
 name = "sc-runtime"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sc-primitives",
+]
 
 [[package]]
 name = "sc-sharechain"
