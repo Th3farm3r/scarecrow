@@ -18,6 +18,7 @@ Exact versions of everything, including indirect dependencies, are in
 | Proof of work | RandomX (C++), official repository, as a git submodule at `crates/sc-pow/vendor/RandomX` | v1.2.3, commit `12f2c2ff` | BSD-3-Clause | `sc-pow` | Named in the specification. Built from source by `sc-pow/build.rs` with one line changed, the Argon salt. Linked statically. See V1 to V3. |
 | RandomX build | `cmake` crate | 0.1.58 | MIT or Apache-2.0 | `sc-pow` build script | Drives RandomX's own build files, so no build logic is copied. Brings in `cc` 1.14.0, by the same authors. |
 | State commitment | `jmt` | exactly 0.12.0, default features off | Apache-2.0 | `sc-chain` | Named in the specification. See V5 and Q44. With default features off it brings no hash of its own and no storage: SHA3-256 is given to it from `sc-crypto`. Pinned exactly because the tree's shape is consensus. |
+| Storage | `redb` | 5.0.1 | MIT or Apache-2.0 | `sc-sharechain`, `sc-chain` | Preferred by the specification. Pure Rust, with transactions, two-phase commit and an in-memory backend for tests. Depends only on `libc`. See Q59. |
 | The error type of `jmt` | `anyhow` | 1.0.105 | MIT or Apache-2.0 | `sc-chain` | `jmt` reports storage errors as `anyhow::Error`, and a tree reader must name that type. Used for that one signature. |
 
 Milestone 2 added no library. `sc-runtime` depends only on `sc-primitives`,
@@ -26,7 +27,8 @@ added RandomX and the `cmake` crate. `sc-pow` depends on `sc-primitives`.
 Milestone 4 added `jmt` and `anyhow`. `sc-sharechain` depends on
 `sc-primitives`, `sc-crypto` and `sc-pow`, `sc-chain` on those and
 `sc-runtime` and `sc-sharechain`, and `sc-node` on `sc-primitives`, `sc-pow`,
-`sc-sharechain` and `sc-chain`.
+`sc-sharechain` and `sc-chain`. Milestone 5 added `redb`, which brings only
+`libc`. `sc-sharechain` now also uses `borsh` directly, to store shares.
 
 `jmt` brings these libraries with it: `ahash`, `borsh`, `digest` 0.10,
 `hashbrown` 0.13, `hex`, `itertools`, `mirai-annotations`, `num-derive`,

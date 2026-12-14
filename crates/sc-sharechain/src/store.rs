@@ -1,13 +1,19 @@
 //! The shares a node knows, held in memory.
 //!
 //! Every share in the store has passed the share rules, and so have all its
-//! ancestors and uncles. The only way in is [`ShareStore::insert`], which
-//! takes a share that [`crate::check::check_share`] has checked.
+//! ancestors and uncles. There are two ways in: [`ShareStore::insert`] takes a
+//! share that [`crate::check::check_share`] has checked, and
+//! [`ShareStore::load`] takes back the shares this node stored itself.
+//!
+//! Pruning removes shares, but only whole branches that leave the best share
+//! chain (see [`crate::prune`]), so every share in the store still has its
+//! ancestors.
 //!
 //! The maps are ordered, so every walk over the store is in one fixed order.
 
 use std::collections::BTreeMap;
 
+use borsh::{BorshDeserialize, BorshSerialize};
 use sc_crypto::share_id;
 use sc_primitives::{Hash256, Share, ShareHeader};
 
@@ -60,6 +66,31 @@ impl StoredShare {
     pub fn arrival(&self) -> u64 {
         self.arrival
     }
+
+    /// What this node stores of the share, to load it again after a
+    /// restart. The genesis share is a constant and has no record.
+    pub fn record(&self) -> Option<ShareRecord> {
+        Some(ShareRecord {
+            share: self.share.clone(),
+            pow_hash: self.pow_hash?,
+            cumulative_difficulty: self.cumulative_difficulty,
+            arrival: self.arrival,
+        })
+    }
+}
+
+/// A share as this node stores it on disk: the share, and what the node
+/// worked out when it checked it.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct ShareRecord {
+    /// The share: its header and its block candidate.
+    pub share: Share,
+    /// Its proof-of-work hash.
+    pub pow_hash: Hash256,
+    /// The cumulative difficulty of its chain, up to and including it.
+    pub cumulative_difficulty: u128,
+    /// Its position in the order this node received shares.
+    pub arrival: u64,
 }
 
 /// The shares a node knows.
@@ -71,6 +102,9 @@ pub struct ShareStore {
     /// The IDs of the shares at each height, in order of arrival.
     by_height: BTreeMap<u64, Vec<Hash256>>,
     genesis_id: Hash256,
+    /// The arrival number the next share gets. It only grows, so pruning
+    /// never makes two shares share a number.
+    next_arrival: u64,
 }
 
 impl ShareStore {
@@ -83,6 +117,7 @@ impl ShareStore {
             children: BTreeMap::new(),
             by_height: BTreeMap::new(),
             genesis_id,
+            next_arrival: 1,
         };
         store.place(StoredShare {
             id: genesis_id,
@@ -99,7 +134,8 @@ impl ShareStore {
     pub fn insert(&mut self, checked: CheckedShare) -> &StoredShare {
         let (id, share, pow_hash, cumulative_difficulty) = checked.into_parts();
         if !self.shares.contains_key(&id) {
-            let arrival = self.shares.len() as u64;
+            let arrival = self.next_arrival;
+            self.next_arrival += 1;
             self.place(StoredShare {
                 id,
                 share,
@@ -109,6 +145,62 @@ impl ShareStore {
             });
         }
         &self.shares[&id]
+    }
+
+    /// A store that holds the genesis share and the shares this node stored
+    /// earlier, as [`StoredShare::record`] gave them. They were checked when
+    /// they arrived and are not checked again.
+    pub fn load(genesis: Share, records: Vec<ShareRecord>) -> ShareStore {
+        let mut store = ShareStore::new(genesis);
+        for record in records {
+            let id = share_id(&record.share.header);
+            store.next_arrival = store.next_arrival.max(record.arrival.saturating_add(1));
+            store.place(StoredShare {
+                id,
+                share: record.share,
+                pow_hash: Some(record.pow_hash),
+                cumulative_difficulty: record.cumulative_difficulty,
+                arrival: record.arrival,
+            });
+        }
+        store
+    }
+
+    /// Removes a share that pruning chose. The genesis share is never
+    /// removed, and neither is a share that still has children.
+    pub(crate) fn remove(&mut self, id: &Hash256) {
+        if *id == self.genesis_id || self.children.get(id).is_some_and(|c| !c.is_empty()) {
+            return;
+        }
+        let Some(stored) = self.shares.remove(id) else {
+            return;
+        };
+        if let Some(siblings) = self.children.get_mut(&stored.header().prev_share) {
+            siblings.retain(|child| child != id);
+            if siblings.is_empty() {
+                self.children.remove(&stored.header().prev_share);
+            }
+        }
+        if let Some(at_height) = self.by_height.get_mut(&stored.height()) {
+            at_height.retain(|other| other != id);
+            if at_height.is_empty() {
+                self.by_height.remove(&stored.height());
+            }
+        }
+        self.children.remove(id);
+    }
+
+    /// The IDs of the children of a share, in order of arrival.
+    pub fn children_of(&self, id: &Hash256) -> &[Hash256] {
+        self.children.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Every share in the store but the genesis share, in no fixed order of
+    /// meaning: ordered by ID.
+    pub fn iter(&self) -> impl Iterator<Item = &StoredShare> {
+        self.shares
+            .values()
+            .filter(move |share| share.id != self.genesis_id)
     }
 
     fn place(&mut self, stored: StoredShare) {

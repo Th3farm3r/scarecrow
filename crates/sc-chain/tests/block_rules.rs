@@ -67,7 +67,10 @@ fn a_block_that_follows_every_rule_is_accepted() {
     let stored = sim.chain.blocks().get(&id).unwrap();
     assert_eq!(stored.block(), &block);
     assert_eq!(stored.cumulative_difficulty(), 180_000);
-    assert_eq!(state_root(stored.state()), block.candidate.state_root);
+    assert_eq!(
+        state_root(sim.chain.best_state()),
+        block.candidate.state_root
+    );
 }
 
 // --- Rule 1: the share, and the block difficulty ---------------------------------
@@ -283,7 +286,7 @@ fn a_state_root_that_is_not_the_result_of_the_block_is_rejected() {
     );
     // The parent's state root is not the block's either: the rewards change
     // the state.
-    let parent_root = state_root(sim.chain.best_block().state());
+    let parent_root = state_root(sim.chain.best_state());
     assert_ne!(parent_root, right);
     block.candidate.state_root = parent_root;
     seal(&mut block);
@@ -298,7 +301,7 @@ fn a_block_with_one_wrong_payout_is_rejected() {
     let mut sim = sim_with_blocks(3);
     let mut block = next_block(&mut sim, Vec::new());
     let height = block.candidate.height;
-    let parent_state = sim.chain.best_block().state().clone();
+    let parent_state = sim.chain.best_state().clone();
 
     // What the block should pay.
     let honest = apply_block(
@@ -384,7 +387,7 @@ fn a_block_on_a_private_share_chain_is_rejected() {
     let block = sim.make_block(&private_2, &public_block, carol().address, Vec::new());
     let height = block.candidate.height;
     let claimed = apply_block(
-        sim.chain.blocks().get(&public_block).unwrap().state(),
+        &sim.chain.state_after(&public_block).unwrap(),
         sim.chain.runtime(),
         sim.chain.network(),
         sim.chain.shares(),
@@ -418,7 +421,7 @@ fn a_block_on_a_private_share_chain_is_rejected() {
     // the window.
     let honest = next_block(&mut sim, Vec::new());
     let id = sim.add_block(&honest).unwrap();
-    let state = sim.chain.blocks().get(&id).unwrap().state();
+    let state = &sim.chain.state_after(&id).unwrap();
     assert!(state.locked(&alice().address, 0) > 0);
     assert!(state.locked(&bob().address, 0) > 0);
     assert!(state.locked(&carol().address, 0) < block_rewards(height, 0).miner_pool / 100);
@@ -553,12 +556,12 @@ fn a_block_may_have_an_earlier_timestamp_than_its_parent_block() {
 #[test]
 fn applying_a_block_does_not_change_the_parent_state() {
     let mut sim = sim_with_blocks(2);
-    let parent = sim.chain.best_block().state().clone();
+    let parent = sim.chain.best_state().clone();
     let block = next_block(&mut sim, Vec::new());
     sim.add_block(&block).unwrap();
     let parent_id = block.candidate.prev_block;
-    assert_eq!(sim.chain.blocks().get(&parent_id).unwrap().state(), &parent);
-    assert_ne!(sim.chain.best_block().state(), &parent);
+    assert_eq!(&sim.chain.state_after(&parent_id).unwrap(), &parent);
+    assert_ne!(sim.chain.best_state(), &parent);
 }
 
 #[test]

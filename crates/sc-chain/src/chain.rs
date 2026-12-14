@@ -1,41 +1,178 @@
-//! One node's view of both chains: the shares and blocks it knows, and which
-//! of them are best.
+//! One node's view of both chains: the shares and blocks it knows, which of
+//! them are best, and the state after the best block.
+//!
+//! Everything the chain accepts is written to its database (see
+//! [`crate::storage`]) in one transaction per share or per block, before the
+//! chain uses it. A chain opened on the same data directory again picks up
+//! from the last write that completed.
+//!
+//! The chain holds the state of the best block in full. The state of any
+//! other recent block is found from the stored changes: back along the best
+//! chain to the last block both share, then forward along the other branch.
+//! A block further back than that is reached by replaying the stored blocks
+//! from genesis, without proof-of-work checks.
+
+use std::fmt;
+use std::path::Path;
 
 use sc_crypto::share_id;
 use sc_pow::ProofOfWork;
+use sc_primitives::constants::SHARE_PRUNE_AFTER_SECS;
 use sc_primitives::{Block, Hash256, Network, Share};
-use sc_sharechain::{ShareError, ShareStore, StoredShare, check_share, rules as share_rules};
+use sc_sharechain::{
+    PrunePlan, Retention, ShareError, ShareStore, StoredShare, check_share, rules as share_rules,
+};
 
 use crate::block_index::{BlockIndex, StoredBlock};
 use crate::block_rules::{self, BlockError, apply_block};
 use crate::genesis::{NETWORK, genesis_block, genesis_share};
 use crate::runtime::Runtime;
+use crate::state::State;
+use crate::state_diff::{StateChange, StateDiff};
+use crate::state_root::state_root;
+use crate::storage::{Batch, REACHABLE_BLOCKS, Storage, StorageError};
+
+/// Why the chain did not take a share or a block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChainError {
+    /// The share breaks a share rule.
+    Share(ShareError),
+    /// The block breaks a block rule.
+    Block(BlockError),
+    /// The node could not read or write its data. This says nothing about
+    /// the share or the block. A chain that returns it must not be used
+    /// again: the node stops, and starts again from what it last wrote.
+    Storage(StorageError),
+}
+
+impl fmt::Display for ChainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ChainError::Share(error) => write!(f, "invalid share: {error}"),
+            ChainError::Block(error) => write!(f, "invalid block: {error}"),
+            ChainError::Storage(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for ChainError {}
+
+impl From<StorageError> for ChainError {
+    fn from(error: StorageError) -> ChainError {
+        ChainError::Storage(error)
+    }
+}
+
+fn corrupt(what: impl fmt::Display) -> StorageError {
+    StorageError::Corrupt(what.to_string())
+}
+
+/// The changes of a diff as the stored tree takes them: each key with its
+/// new value, or `None` if the entry was removed.
+fn tree_changes(diff: &StateDiff) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    diff.changes()
+        .iter()
+        .map(|StateChange { key, after, .. }| (key.clone(), after.clone()))
+        .collect()
+}
 
 /// The shares and blocks a node knows, with its choice of best block and
-/// best share.
+/// best share, and the state after the best block.
 pub struct Chain {
     network: Network,
     runtime: Box<dyn Runtime>,
+    storage: Storage,
     shares: ShareStore,
+    retention: Retention,
     blocks: BlockIndex,
     best_block: Hash256,
     best_share: Hash256,
+    best_state: State,
+    /// The state after the last block this node accepted that did not
+    /// become the best block. A node that follows a competing chain checks
+    /// each of its blocks on the one before, so this saves finding that
+    /// state again for each block.
+    last_side_state: Option<(Hash256, State)>,
+    next_block_arrival: u64,
 }
 
 impl Chain {
-    /// A chain that holds only the genesis block of the test network. The
-    /// host takes its runtime as an argument.
+    /// A chain of the test network held in memory only. Tests use it.
     pub fn new(runtime: Box<dyn Runtime>) -> Chain {
-        let shares = ShareStore::new(genesis_share());
-        let genesis_id = *shares.genesis_id();
-        Chain {
+        let storage = Storage::in_memory().expect("a database in memory can be created");
+        Chain::with_storage(runtime, storage)
+            .expect("a new database in memory holds nothing that can fail to load")
+    }
+
+    /// The chain stored in `data_dir`, or a new one holding only the genesis
+    /// block if the directory holds none.
+    pub fn open(runtime: Box<dyn Runtime>, data_dir: &Path) -> Result<Chain, StorageError> {
+        Chain::with_storage(runtime, Storage::open(data_dir)?)
+    }
+
+    /// The chain held in `storage`. The host takes its runtime as an
+    /// argument.
+    ///
+    /// The stored shares and blocks were checked when they arrived and are
+    /// not checked again. The state of the best block is read back from the
+    /// stored tree, and its root must equal both the root of a tree built
+    /// from nothing and the block's `state_root`.
+    pub fn with_storage(
+        runtime: Box<dyn Runtime>,
+        storage: Storage,
+    ) -> Result<Chain, StorageError> {
+        let genesis_share = genesis_share();
+        let genesis_id = share_id(&genesis_share.header);
+        storage.prepare(&genesis_id)?;
+        let loaded = storage.load()?;
+
+        let shares = ShareStore::load(genesis_share, loaded.shares);
+        let retention = Retention::new(&shares);
+        let mut blocks = BlockIndex::new(genesis_id, genesis_block());
+        let mut next_block_arrival = 1;
+        for record in loaded.blocks {
+            let id = share_id(&record.block.share_header);
+            if blocks.get(&record.block.candidate.prev_block).is_none() {
+                return Err(corrupt(format!("block {id} is stored without its parent")));
+            }
+            next_block_arrival = next_block_arrival.max(record.arrival.saturating_add(1));
+            blocks.insert(
+                id,
+                record.block,
+                record.cumulative_difficulty,
+                record.arrival,
+            );
+        }
+
+        let best = blocks
+            .get(&loaded.best_block)
+            .ok_or_else(|| corrupt("the stored best block is not stored"))?;
+        let best_state = storage.state_at(best.height())?;
+        let expected = best.block().candidate.state_root;
+        if storage.root_at(best.height())? != Some(expected) || state_root(&best_state) != expected
+        {
+            return Err(corrupt(
+                "the stored state of the best block does not have its state root",
+            ));
+        }
+        let best_share = *shares
+            .heaviest_chain_through(&loaded.best_block)
+            .ok_or_else(|| corrupt("the share of the best block is not stored"))?
+            .id();
+
+        Ok(Chain {
             network: NETWORK,
             runtime,
+            storage,
             shares,
-            blocks: BlockIndex::new(genesis_id, genesis_block()),
-            best_block: genesis_id,
-            best_share: genesis_id,
-        }
+            retention,
+            blocks,
+            best_block: loaded.best_block,
+            best_share,
+            best_state,
+            last_side_state: None,
+            next_block_arrival,
+        })
     }
 
     /// The network this chain belongs to.
@@ -46,6 +183,11 @@ impl Chain {
     /// The runtime this host was given.
     pub fn runtime(&self) -> &dyn Runtime {
         self.runtime.as_ref()
+    }
+
+    /// The node's database.
+    pub fn storage(&self) -> &Storage {
+        &self.storage
     }
 
     /// Every share this node knows.
@@ -72,9 +214,111 @@ impl Chain {
             .expect("the best share is in the store")
     }
 
+    /// The state after the best block.
+    pub fn best_state(&self) -> &State {
+        &self.best_state
+    }
+
+    /// The state after a known block.
+    ///
+    /// For the best block this is a copy. For a block whose last common
+    /// block with the best chain is among the last 720, it steps through the
+    /// stored changes. For any other block it replays the stored blocks from
+    /// genesis.
+    pub fn state_after(&self, id: &Hash256) -> Result<State, StorageError> {
+        if *id == self.best_block {
+            return Ok(self.best_state.clone());
+        }
+        let fork = self
+            .blocks
+            .common_ancestor(&self.best_block, id)
+            .ok_or_else(|| corrupt(format!("block {id} is not known")))?;
+        if fork.height() < self.storage.tree_oldest()? {
+            return self.replay(id);
+        }
+        let fork_height = fork.height();
+        let mut state = self.best_state.clone();
+        for block in self
+            .blocks
+            .chain_from(&self.best_block)
+            .take_while(|block| block.height() > fork_height)
+        {
+            self.stored_diff(block.id())?
+                .undo(&mut state)
+                .map_err(corrupt)?;
+        }
+        let mut branch: Vec<&StoredBlock> = self
+            .blocks
+            .chain_from(id)
+            .take_while(|block| block.height() > fork_height)
+            .collect();
+        branch.reverse();
+        for block in branch {
+            self.stored_diff(block.id())?
+                .apply(&mut state)
+                .map_err(corrupt)?;
+        }
+        Ok(state)
+    }
+
+    fn stored_diff(&self, id: &Hash256) -> Result<StateDiff, StorageError> {
+        self.storage
+            .diff(id)?
+            .ok_or_else(|| corrupt(format!("the change made by block {id} is not stored")))
+    }
+
+    /// The state after a block, computed by applying the stored blocks from
+    /// genesis, without proof-of-work checks.
+    fn replay(&self, id: &Hash256) -> Result<State, StorageError> {
+        let mut state = State::new();
+        for block in self.path_from_genesis(id)? {
+            state = self.replay_one(&state, block)?;
+        }
+        Ok(state)
+    }
+
+    /// The blocks from the first after genesis to `id`, in order.
+    fn path_from_genesis(&self, id: &Hash256) -> Result<Vec<&StoredBlock>, StorageError> {
+        let mut path: Vec<&StoredBlock> = self.blocks.chain_from(id).collect();
+        if path.last().map(|block| block.id()) != Some(self.blocks.genesis_id()) {
+            return Err(corrupt(format!("block {id} does not lead back to genesis")));
+        }
+        path.pop();
+        path.reverse();
+        Ok(path)
+    }
+
+    /// Applies one stored block to the state before it.
+    fn replay_one(&self, before: &State, block: &StoredBlock) -> Result<State, StorageError> {
+        let stored = block.block();
+        let after = apply_block(
+            before,
+            self.runtime.as_ref(),
+            self.network,
+            &self.shares,
+            &stored.share_header,
+            block.height(),
+            &stored.transactions,
+        )
+        .map_err(|error| {
+            corrupt(format!(
+                "stored block {} at height {} does not replay: {error}",
+                block.id(),
+                block.height()
+            ))
+        })?;
+        if state_root(&after) != stored.candidate.state_root {
+            return Err(corrupt(format!(
+                "stored block {} does not replay to its state root",
+                block.id()
+            )));
+        }
+        Ok(after)
+    }
+
     /// Checks a share and, if it passes every share rule, adds it to the
-    /// share chain. Returns its ID. A share this node already holds is
-    /// accepted again without being checked again.
+    /// share chain and stores it. Returns its ID. A share this node already
+    /// holds is accepted again without being checked again.
     ///
     /// `now` is the node's clock in seconds since the Unix epoch.
     pub fn add_share(
@@ -82,55 +326,71 @@ impl Chain {
         share: &Share,
         now: u64,
         pow: &mut dyn ProofOfWork,
-    ) -> Result<Hash256, ShareError> {
+    ) -> Result<Hash256, ChainError> {
         let id = share_id(&share.header);
         if self.shares.contains(&id) {
             return Ok(id);
         }
-        let checked = check_share(&self.shares, &self.blocks, self.network, share, now, pow)?;
-        self.shares.insert(checked);
+        let checked = check_share(&self.shares, &self.blocks, self.network, share, now, pow)
+            .map_err(ChainError::Share)?;
+        let stored = self.shares.insert(checked);
+        self.retention.note(stored);
+        let record = stored
+            .record()
+            .expect("a checked share has a proof-of-work hash");
+
+        let batch = self.storage.begin()?;
+        batch.save_share(&record)?;
+        batch.commit()?;
+
         self.choose_best_share();
         Ok(id)
     }
 
     /// Checks a block and, if it passes every block rule, adds it to the
-    /// main chain. Returns its ID. A block this node already holds is
-    /// accepted again without being checked again.
+    /// main chain and stores it. Returns its ID. A block this node already
+    /// holds is accepted again without being checked again.
     ///
     /// The block's share joins the share chain when it passes the share
     /// rules, even if the block is then refused. A share whose candidate
-    /// would not form a valid block is still a share.
+    /// would not form a valid block is still a share. It is stored on its
+    /// own, before the block is checked.
     pub fn add_block(
         &mut self,
         block: &Block,
         now: u64,
         pow: &mut dyn ProofOfWork,
-    ) -> Result<Hash256, BlockError> {
+    ) -> Result<Hash256, ChainError> {
         let id = share_id(&block.share_header);
         if self.blocks.get(&id).is_some() {
             return Ok(id);
         }
         let header = &block.share_header;
         let candidate = &block.candidate;
+        let invalid = ChainError::Block;
 
         // Rule 3, first half. It needs no lookup, so it runs first.
-        block_rules::block_is_within_the_size_limit(block)?;
+        block_rules::block_is_within_the_size_limit(block).map_err(invalid)?;
 
         // Rule 1, first half: the share header is a valid share.
-        share_rules::commitment_matches_candidate(header, candidate).map_err(BlockError::Share)?;
+        share_rules::commitment_matches_candidate(header, candidate)
+            .map_err(|error| invalid(BlockError::Share(error)))?;
         let share = Share {
             header: header.clone(),
             candidate: candidate.clone(),
         };
         self.add_share(&share, now, pow)
-            .map_err(BlockError::Share)?;
+            .map_err(|error| match error {
+                ChainError::Share(error) => invalid(BlockError::Share(error)),
+                other => other,
+            })?;
         let stored_share = self.shares.get(&id).expect("the share was just added");
         let pow_hash = stored_share
             .pow_hash()
             .expect("only the genesis share has no proof-of-work hash, and it is a known block");
 
         // Rule 1, second half.
-        block_rules::proof_of_work_meets_block_difficulty(pow_hash, candidate)?;
+        block_rules::proof_of_work_meets_block_difficulty(pow_hash, candidate).map_err(invalid)?;
 
         // Rule 2. The share rules have already found the parent block.
         let parent = self
@@ -140,47 +400,241 @@ impl Chain {
         let expected_difficulty = parent
             .next_block_difficulty()
             .expect("the share rules refuse a candidate on a block nothing can follow");
-        block_rules::block_difficulty_is_correct(candidate, expected_difficulty)?;
+        block_rules::block_difficulty_is_correct(candidate, expected_difficulty)
+            .map_err(invalid)?;
 
         let cumulative_difficulty =
-            block_rules::cumulative_difficulty_after(parent.cumulative_difficulty(), candidate)?;
+            block_rules::cumulative_difficulty_after(parent.cumulative_difficulty(), candidate)
+                .map_err(invalid)?;
 
         // Rule 6.
-        block_rules::share_descends_from_parent_block_share(&self.shares, header, parent.id())?;
+        block_rules::share_descends_from_parent_block_share(&self.shares, header, parent.id())
+            .map_err(invalid)?;
 
         // Rule 4.
-        block_rules::tx_root_matches(candidate, &block.transactions)?;
+        block_rules::tx_root_matches(candidate, &block.transactions).map_err(invalid)?;
 
         // Rules 3 and 5.
+        let parent_id = *parent.id();
+        let parent_state = match self.last_side_state.take() {
+            Some((side_id, state)) if side_id == parent_id => state,
+            _ => self.state_after(&parent_id)?,
+        };
         let state = apply_block(
-            parent.state(),
+            &parent_state,
             self.runtime.as_ref(),
             self.network,
             &self.shares,
             header,
             candidate.height,
             &block.transactions,
-        )?;
-        block_rules::state_root_matches(candidate, &state)?;
+        )
+        .map_err(invalid)?;
+        block_rules::state_root_matches(candidate, &state).map_err(invalid)?;
 
-        self.blocks
-            .insert(id, block.clone(), state, cumulative_difficulty);
-        self.choose_best_block(&id);
-        self.choose_best_share();
+        let diff = StateDiff::between(&parent_state, &state);
+        self.accept_block(id, block.clone(), cumulative_difficulty, state, diff)?;
         Ok(id)
     }
 
-    /// Fork choice for the main chain: the best chain is the one with the
-    /// most cumulative block difficulty. Between equals, the block this node
-    /// received first stays.
-    fn choose_best_block(&mut self, new_block: &Hash256) {
-        let new_block = self
+    /// Adds a valid block, chooses the best chains again and writes all of
+    /// it in one transaction.
+    fn accept_block(
+        &mut self,
+        id: Hash256,
+        block: Block,
+        cumulative_difficulty: u128,
+        state: State,
+        diff: StateDiff,
+    ) -> Result<(), StorageError> {
+        let arrival = self.next_block_arrival;
+        self.next_block_arrival += 1;
+        let stored = self
             .blocks
-            .get(new_block)
-            .expect("the new block is in the index");
-        if new_block.cumulative_difficulty() > self.best_block().cumulative_difficulty() {
-            self.best_block = *new_block.id();
+            .insert(id, block, cumulative_difficulty, arrival);
+        let record = stored.record();
+
+        let batch = self.storage.begin()?;
+        batch.save_block(&id, &record)?;
+        batch.save_diff(&id, &diff)?;
+
+        // Fork choice for the main chain: the best chain is the one with the
+        // most cumulative block difficulty. Between equals, the block this
+        // node received first stays. Only the new block can be heavier.
+        let mut change = None;
+        let mut side_state = None;
+        if cumulative_difficulty <= self.best_block().cumulative_difficulty() {
+            side_state = Some(state);
+        } else {
+            let new_state = self.move_tree_to(&batch, &id, state)?;
+            batch.set_best_block(&id)?;
+            let height = self.blocks.get(&id).expect("just inserted").height();
+            self.prune_old_states(&batch, height)?;
+            let plan = self.plan_share_pruning(&id);
+            for pruned in &plan.remove {
+                batch.delete_share(pruned)?;
+            }
+            change = Some((new_state, plan));
         }
+        batch.commit()?;
+
+        match change {
+            Some((new_state, plan)) => {
+                self.best_block = id;
+                self.best_state = new_state;
+                self.retention.apply(&mut self.shares, &plan);
+            }
+            None => self.last_side_state = side_state.map(|state| (id, state)),
+        }
+        self.choose_best_share();
+        Ok(())
+    }
+
+    /// Moves the stored tree, and the best state, from the current best
+    /// block to `new_best`. `new_state` is the state after `new_best`, which
+    /// has just been checked. Returns it.
+    ///
+    /// When `new_best` extends the best block, the tree gains one version.
+    /// Otherwise the tree is rewound to the last block both chains share and
+    /// the other branch is written, or, if that block is older than the
+    /// stored versions, the tree is rebuilt from genesis.
+    fn move_tree_to(
+        &self,
+        batch: &Batch,
+        new_best: &Hash256,
+        new_state: State,
+    ) -> Result<State, StorageError> {
+        let target = self
+            .blocks
+            .get(new_best)
+            .expect("the new best block is known");
+        let fork = self
+            .blocks
+            .common_ancestor(&self.best_block, new_best)
+            .expect("every block leads back to genesis");
+        let fork_height = fork.height();
+
+        if fork_height < batch.tree_oldest()? {
+            return self.rebuild_tree(batch, new_best, new_state);
+        }
+
+        // Step the best state back to the fork, and check that stepping it
+        // forward along the new branch gives the state just checked.
+        let mut state = self.best_state.clone();
+        for block in self
+            .blocks
+            .chain_from(&self.best_block)
+            .take_while(|block| block.height() > fork_height)
+        {
+            stored_diff_in(batch, block.id())?
+                .undo(&mut state)
+                .map_err(corrupt)?;
+        }
+        let mut branch: Vec<&StoredBlock> = self
+            .blocks
+            .chain_from(new_best)
+            .take_while(|block| block.height() > fork_height)
+            .collect();
+        branch.reverse();
+
+        let mut tree = batch.tree()?;
+        tree.rewind_to(fork_height)?;
+        for block in branch {
+            let diff = stored_diff_in(batch, block.id())?;
+            diff.apply(&mut state).map_err(corrupt)?;
+            let root = tree.write_version(block.height(), &tree_changes(&diff))?;
+            if root != block.block().candidate.state_root {
+                return Err(corrupt(format!(
+                    "the stored tree gives block {} another root than its state root",
+                    block.id()
+                )));
+            }
+        }
+        if state != new_state {
+            return Err(corrupt(format!(
+                "the stored changes do not lead to the state of block {}",
+                target.id()
+            )));
+        }
+        Ok(new_state)
+    }
+
+    /// Rebuilds the stored tree from genesis to `new_best` by replaying the
+    /// stored blocks, and stores the changes of the blocks whose state stays
+    /// reachable.
+    fn rebuild_tree(
+        &self,
+        batch: &Batch,
+        new_best: &Hash256,
+        new_state: State,
+    ) -> Result<State, StorageError> {
+        let path = self.path_from_genesis(new_best)?;
+        let top = path.last().map_or(0, |block| block.height());
+        let reachable_from = top.saturating_sub(REACHABLE_BLOCKS - 1);
+
+        let mut tree = batch.tree()?;
+        tree.clear()?;
+        tree.write_version(0, &[])?;
+        let mut state = State::new();
+        for block in path {
+            let after = self.replay_one(&state, block)?;
+            let diff = StateDiff::between(&state, &after);
+            let root = tree.write_version(block.height(), &tree_changes(&diff))?;
+            if root != block.block().candidate.state_root {
+                return Err(corrupt(format!(
+                    "the rebuilt tree gives block {} another root than its state root",
+                    block.id()
+                )));
+            }
+            if block.height() >= reachable_from {
+                batch.save_diff(block.id(), &diff)?;
+            }
+            state = after;
+        }
+        drop(tree);
+        if state != new_state {
+            return Err(corrupt(
+                "the replay does not lead to the state just checked",
+            ));
+        }
+        batch.set_tree_oldest(0)?;
+        Ok(new_state)
+    }
+
+    /// Prunes the tree versions and the stored changes that the last 720
+    /// blocks below `best_height` no longer need.
+    fn prune_old_states(&self, batch: &Batch, best_height: u64) -> Result<(), StorageError> {
+        let previous = batch.tree_oldest()?;
+        let oldest = previous.max(best_height.saturating_sub(REACHABLE_BLOCKS - 1));
+        if oldest <= previous {
+            return Ok(());
+        }
+        batch.tree()?.prune_before(previous, oldest)?;
+        for height in previous..oldest {
+            for id in self.blocks.ids_at_height(height) {
+                batch.delete_diff(id)?;
+            }
+        }
+        batch.set_tree_oldest(oldest)
+    }
+
+    /// Which shares to prune once `new_best` is the best block: those older
+    /// than 7 days by its timestamp that are off the best share chain.
+    fn plan_share_pruning(&self, new_best: &Hash256) -> PrunePlan {
+        let best_share = self
+            .shares
+            .heaviest_chain_through(new_best)
+            .expect("the share of a block is in the store");
+        let timestamp = self
+            .blocks
+            .get(new_best)
+            .expect("the new best block is known")
+            .timestamp();
+        self.retention.plan(
+            &self.shares,
+            best_share.id(),
+            timestamp.saturating_sub(SHARE_PRUNE_AFTER_SECS),
+        )
     }
 
     /// Fork choice for the share chain: the best share chain is the heaviest
@@ -194,4 +648,10 @@ impl Chain {
             .expect("the share of the best block is in the store")
             .id();
     }
+}
+
+fn stored_diff_in(batch: &Batch, id: &Hash256) -> Result<StateDiff, StorageError> {
+    batch
+        .diff(id)?
+        .ok_or_else(|| corrupt(format!("the change made by block {id} is not stored")))
 }

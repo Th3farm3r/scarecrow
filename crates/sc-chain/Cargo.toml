@@ -16,6 +16,7 @@ sc-sharechain.workspace = true
 anyhow.workspace = true
 borsh.workspace = true
 jmt.workspace = true
+redb.workspace = true
 
 [dev-dependencies]
 # The in-memory tree store of `jmt`, to compare a tree kept up to date block

@@ -1,0 +1,365 @@
+//! The node's database.
+//!
+//! One file, `chain.redb` in the data directory, holds everything the node
+//! knows. It is a redb database:
+//!
+//! | Table | Holds |
+//! | --- | --- |
+//! | `meta` | The storage format, the genesis ID, the best block and the oldest stored tree version |
+//! | `shares` | Every share but the genesis share (owned by `sc-sharechain`) |
+//! | `blocks` | Every valid block but the genesis block, with its cumulative difficulty and arrival |
+//! | `state_diffs` | The change each recent block made to the state |
+//! | `checkpoints` | Empty. Room for a finality checkpoint record per block, which phase 1 never writes |
+//! | `tree_*` | The stored state tree (see [`tree`]) |
+//!
+//! Every write that follows from one share or one block is one transaction,
+//! so a crash leaves either all of it or none of it. A commit waits until
+//! the data is on disk.
+//!
+//! There are no migrations. A data directory written by another storage
+//! format, or for another genesis block, is refused.
+
+pub(crate) mod tree;
+
+use std::path::Path;
+
+use borsh::{BorshDeserialize, BorshSerialize};
+use redb::backends::InMemoryBackend;
+use redb::{
+    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
+use sc_primitives::{Block, Hash256};
+use sc_sharechain::ShareRecord;
+use sc_sharechain::persist::{SHARES, delete_share, load_shares, save_share};
+
+pub use sc_sharechain::StorageError;
+
+use crate::state::State;
+use crate::state_diff::StateDiff;
+use tree::{
+    TREE_KEY_PREIMAGES, TREE_NODES, TREE_STALE_NODES, TREE_VALUES, TREE_VALUES_BY_VERSION,
+    TreeTables, TreeView,
+};
+
+/// The name of the database file in the data directory.
+pub const DATABASE_FILE: &str = "chain.redb";
+
+/// The storage format this code writes. A database in another format is
+/// refused.
+pub const STORAGE_FORMAT: u32 = 1;
+
+/// How many of the newest blocks of the best chain keep their state
+/// reachable without a replay from genesis.
+pub const REACHABLE_BLOCKS: u64 = 720;
+
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const BLOCKS: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("blocks");
+const STATE_DIFFS: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("state_diffs");
+const CHECKPOINTS: TableDefinition<[u8; 32], &[u8]> = TableDefinition::new("checkpoints");
+
+const META_FORMAT: &str = "format";
+const META_GENESIS: &str = "genesis";
+const META_BEST_BLOCK: &str = "best_block";
+const META_TREE_OLDEST: &str = "tree_oldest";
+
+fn corrupt(what: impl std::fmt::Display) -> StorageError {
+    StorageError::Corrupt(what.to_string())
+}
+
+fn encode<T: BorshSerialize>(value: &T) -> Vec<u8> {
+    borsh::to_vec(value).expect("Borsh encoding to memory does not fail")
+}
+
+fn decode<T: BorshDeserialize>(what: &str, bytes: &[u8]) -> Result<T, StorageError> {
+    T::try_from_slice(bytes).map_err(|error| corrupt(format!("{what}: {error}")))
+}
+
+fn hash_from(what: &str, bytes: &[u8]) -> Result<Hash256, StorageError> {
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| corrupt(format!("{what} is not 32 bytes")))?;
+    Ok(Hash256(bytes))
+}
+
+/// A block as this node stores it.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct BlockRecord {
+    /// The block.
+    pub block: Block,
+    /// The block difficulty of the block and its ancestors, added up.
+    pub cumulative_difficulty: u128,
+    /// Its position in the order this node received blocks.
+    pub arrival: u64,
+}
+
+/// Everything a node reads back when it starts.
+#[derive(Clone, Debug)]
+pub struct Loaded {
+    /// Every stored share, in order of arrival.
+    pub shares: Vec<ShareRecord>,
+    /// Every stored block, in order of height and then arrival, so that a
+    /// block's parent comes before it.
+    pub blocks: Vec<BlockRecord>,
+    /// The best block when the node last wrote.
+    pub best_block: Hash256,
+}
+
+/// The node's database.
+pub struct Storage {
+    db: Database,
+}
+
+impl Storage {
+    /// Opens the database in `data_dir`, creating the directory and the
+    /// file if they do not exist.
+    pub fn open(data_dir: &Path) -> Result<Storage, StorageError> {
+        std::fs::create_dir_all(data_dir).map_err(|error| {
+            StorageError::Database(format!("cannot create the data directory: {error}"))
+        })?;
+        let db = Database::create(data_dir.join(DATABASE_FILE))?;
+        Ok(Storage { db })
+    }
+
+    /// A database held in memory, which ends with the process. Tests use it.
+    pub fn in_memory() -> Result<Storage, StorageError> {
+        let db = Database::builder().create_with_backend(InMemoryBackend::new())?;
+        Ok(Storage { db })
+    }
+
+    /// Makes a new database ready for the chain that starts at `genesis_id`,
+    /// or checks that an existing one belongs to it and uses this format.
+    pub fn prepare(&self, genesis_id: &Hash256) -> Result<(), StorageError> {
+        let batch = self.begin()?;
+        {
+            let mut meta = batch.txn.open_table(META)?;
+            let format = meta.get(META_FORMAT)?.map(|bytes| bytes.value().to_vec());
+            match format {
+                None => {
+                    meta.insert(META_FORMAT, STORAGE_FORMAT.to_be_bytes().as_slice())?;
+                    meta.insert(META_GENESIS, genesis_id.0.as_slice())?;
+                    meta.insert(META_BEST_BLOCK, genesis_id.0.as_slice())?;
+                    meta.insert(META_TREE_OLDEST, 0u64.to_be_bytes().as_slice())?;
+                }
+                Some(format) => {
+                    if format != STORAGE_FORMAT.to_be_bytes() {
+                        return Err(StorageError::WrongData(format!(
+                            "the database uses another storage format than {STORAGE_FORMAT}"
+                        )));
+                    }
+                    let stored_genesis = meta
+                        .get(META_GENESIS)?
+                        .ok_or_else(|| corrupt("no genesis ID is stored"))?;
+                    if hash_from("the genesis ID", stored_genesis.value())? != *genesis_id {
+                        return Err(StorageError::WrongData(
+                            "the database belongs to a chain with another genesis block"
+                                .to_string(),
+                        ));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        // A new database: create every table, and the tree's version 0,
+        // the empty state of the genesis block.
+        batch.txn.open_table(SHARES)?;
+        batch.txn.open_table(BLOCKS)?;
+        batch.txn.open_table(STATE_DIFFS)?;
+        batch.txn.open_table(CHECKPOINTS)?;
+        batch.tree()?.write_version(0, &[])?;
+        batch.commit()
+    }
+
+    /// Reads back the shares, the blocks and the best block.
+    pub fn load(&self) -> Result<Loaded, StorageError> {
+        let txn = self.db.begin_read()?;
+        let shares = load_shares(&txn.open_table(SHARES)?)?;
+        let mut blocks = Vec::new();
+        for entry in txn.open_table(BLOCKS)?.iter()? {
+            let (_, value) = entry?;
+            blocks.push(decode::<BlockRecord>("a block record", value.value())?);
+        }
+        blocks.sort_by_key(|record| (record.block.candidate.height, record.arrival));
+        let meta = txn.open_table(META)?;
+        let best_block = meta
+            .get(META_BEST_BLOCK)?
+            .ok_or_else(|| corrupt("no best block is stored"))?;
+        Ok(Loaded {
+            shares,
+            blocks,
+            best_block: hash_from("the best block", best_block.value())?,
+        })
+    }
+
+    /// The oldest version of the stored tree.
+    pub fn tree_oldest(&self) -> Result<u64, StorageError> {
+        let txn = self.db.begin_read()?;
+        read_tree_oldest(&txn.open_table(META)?)
+    }
+
+    /// The state at a version of the stored tree: the state after the best
+    /// chain's block at that height.
+    pub fn state_at(&self, version: u64) -> Result<State, StorageError> {
+        let txn = self.db.begin_read()?;
+        let nodes = txn.open_table(TREE_NODES)?;
+        let values = txn.open_table(TREE_VALUES)?;
+        let preimages = txn.open_table(TREE_KEY_PREIMAGES)?;
+        tree::state_at(
+            &TreeView {
+                nodes: &nodes,
+                values: &values,
+            },
+            &preimages,
+            version,
+        )
+    }
+
+    /// The root of the stored tree at a version, if that version is stored.
+    pub fn root_at(&self, version: u64) -> Result<Option<Hash256>, StorageError> {
+        let txn = self.db.begin_read()?;
+        let nodes = txn.open_table(TREE_NODES)?;
+        let values = txn.open_table(TREE_VALUES)?;
+        tree::root_at(
+            &TreeView {
+                nodes: &nodes,
+                values: &values,
+            },
+            version,
+        )
+    }
+
+    /// The change a block made to the state, if it is still stored.
+    pub fn diff(&self, id: &Hash256) -> Result<Option<StateDiff>, StorageError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(STATE_DIFFS)?;
+        let Some(bytes) = table.get(id.0)? else {
+            return Ok(None);
+        };
+        Ok(Some(decode("a state diff", bytes.value())?))
+    }
+
+    /// How many rows the tree's tables hold: nodes, values, value index
+    /// entries, stale node entries and key preimages. Tests use it to see
+    /// that pruning keeps the tree from growing without bound.
+    pub fn tree_rows(&self) -> Result<[u64; 5], StorageError> {
+        let txn = self.db.begin_read()?;
+        Ok([
+            txn.open_table(TREE_NODES)?.len()?,
+            txn.open_table(TREE_VALUES)?.len()?,
+            txn.open_table(TREE_VALUES_BY_VERSION)?.len()?,
+            txn.open_table(TREE_STALE_NODES)?.len()?,
+            txn.open_table(TREE_KEY_PREIMAGES)?.len()?,
+        ])
+    }
+
+    /// How many state diffs are stored.
+    pub fn diff_count(&self) -> Result<u64, StorageError> {
+        let txn = self.db.begin_read()?;
+        Ok(txn.open_table(STATE_DIFFS)?.len()?)
+    }
+
+    /// Starts a write. Nothing is written until [`Batch::commit`].
+    pub fn begin(&self) -> Result<Batch, StorageError> {
+        let mut txn = self.db.begin_write()?;
+        // A commit returns once the data is on disk.
+        txn.set_durability(Durability::Immediate)?;
+        // Two-phase commit: a crash in the middle of a commit cannot leave
+        // the database pointing at a half-written transaction.
+        txn.set_two_phase_commit(true);
+        Ok(Batch { txn })
+    }
+}
+
+fn read_tree_oldest(
+    meta: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> Result<u64, StorageError> {
+    let bytes = meta
+        .get(META_TREE_OLDEST)?
+        .ok_or_else(|| corrupt("no oldest tree version is stored"))?;
+    let bytes: [u8; 8] = bytes
+        .value()
+        .try_into()
+        .map_err(|_| corrupt("the oldest tree version is not 8 bytes"))?;
+    Ok(u64::from_be_bytes(bytes))
+}
+
+/// One write transaction: everything that follows from one share or one
+/// block.
+pub struct Batch {
+    txn: WriteTransaction,
+}
+
+impl Batch {
+    /// Stores a share.
+    pub fn save_share(&self, record: &ShareRecord) -> Result<(), StorageError> {
+        save_share(&mut self.txn.open_table(SHARES)?, record)
+    }
+
+    /// Removes a pruned share.
+    pub fn delete_share(&self, id: &Hash256) -> Result<(), StorageError> {
+        delete_share(&mut self.txn.open_table(SHARES)?, id)
+    }
+
+    /// Stores a block.
+    pub fn save_block(&self, id: &Hash256, record: &BlockRecord) -> Result<(), StorageError> {
+        self.txn
+            .open_table(BLOCKS)?
+            .insert(id.0, encode(record).as_slice())?;
+        Ok(())
+    }
+
+    /// Stores the change a block made to the state.
+    pub fn save_diff(&self, id: &Hash256, diff: &StateDiff) -> Result<(), StorageError> {
+        self.txn
+            .open_table(STATE_DIFFS)?
+            .insert(id.0, encode(diff).as_slice())?;
+        Ok(())
+    }
+
+    /// Removes the change a block made, once its state is out of reach.
+    pub fn delete_diff(&self, id: &Hash256) -> Result<(), StorageError> {
+        self.txn.open_table(STATE_DIFFS)?.remove(id.0)?;
+        Ok(())
+    }
+
+    /// The change a block made to the state, as this transaction sees it.
+    pub fn diff(&self, id: &Hash256) -> Result<Option<StateDiff>, StorageError> {
+        let table = self.txn.open_table(STATE_DIFFS)?;
+        let Some(bytes) = table.get(id.0)? else {
+            return Ok(None);
+        };
+        Ok(Some(decode("a state diff", bytes.value())?))
+    }
+
+    /// Records the best block.
+    pub fn set_best_block(&self, id: &Hash256) -> Result<(), StorageError> {
+        self.txn
+            .open_table(META)?
+            .insert(META_BEST_BLOCK, id.0.as_slice())?;
+        Ok(())
+    }
+
+    /// The oldest version of the stored tree, as this transaction sees it.
+    pub fn tree_oldest(&self) -> Result<u64, StorageError> {
+        read_tree_oldest(&self.txn.open_table(META)?)
+    }
+
+    /// Records the oldest version of the stored tree.
+    pub fn set_tree_oldest(&self, version: u64) -> Result<(), StorageError> {
+        self.txn
+            .open_table(META)?
+            .insert(META_TREE_OLDEST, version.to_be_bytes().as_slice())?;
+        Ok(())
+    }
+
+    /// The tree's tables, for writing versions.
+    pub(crate) fn tree(&self) -> Result<TreeTables<'_>, StorageError> {
+        TreeTables::open(&self.txn)
+    }
+
+    /// Writes everything in this batch to disk, at once.
+    pub fn commit(self) -> Result<(), StorageError> {
+        self.txn.commit()?;
+        Ok(())
+    }
+}

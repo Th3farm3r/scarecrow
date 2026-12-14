@@ -78,7 +78,7 @@ fn a_new_chain_holds_only_the_genesis_block() {
     let genesis = chain.best_block();
     assert_eq!(genesis.height(), 0);
     assert_eq!(genesis.cumulative_difficulty(), 0);
-    assert_eq!(genesis.state(), &State::new());
+    assert_eq!(chain.best_state(), &State::new());
     // Its children are mined at the starting difficulty under its own ID.
     assert_eq!(genesis.next_block_difficulty(), Ok(60_000));
     assert_eq!(genesis.randomx_key_for_children(), &genesis_id());

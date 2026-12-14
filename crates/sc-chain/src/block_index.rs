@@ -1,9 +1,10 @@
 //! The valid blocks a node knows, held in memory.
 //!
 //! Every block in the index has passed the block rules, and so have all its
-//! ancestors. Each is kept with the state after it, so a block can build on
-//! any known block and a reorganization of any depth needs no replay.
-//! Storage on disk arrives at milestone 5.
+//! ancestors. The index holds the blocks and what was worked out from them,
+//! but not the state after each one: [`crate::chain::Chain`] keeps the best
+//! block's state, and finds any other block's state from the stored changes
+//! (see [`crate::storage`]).
 
 use std::collections::BTreeMap;
 
@@ -12,7 +13,7 @@ use sc_pow::randomx_key_height;
 use sc_primitives::{Block, Hash256};
 use sc_sharechain::{KnownBlocks, PrevBlock};
 
-use crate::state::State;
+use crate::storage::BlockRecord;
 
 /// A block in the index, with what the node worked out when it checked it.
 #[derive(Clone, Debug)]
@@ -20,7 +21,6 @@ pub struct StoredBlock {
     pub(crate) id: Hash256,
     pub(crate) block: Block,
     pub(crate) cumulative_difficulty: u128,
-    pub(crate) state: State,
     pub(crate) next_block_difficulty: Result<u128, DifficultyError>,
     pub(crate) randomx_key_for_children: Hash256,
     pub(crate) arrival: u64,
@@ -53,11 +53,6 @@ impl StoredBlock {
         self.cumulative_difficulty
     }
 
-    /// The state after this block.
-    pub fn state(&self) -> &State {
-        &self.state
-    }
-
     /// The block difficulty required of a child of this block: the LWMA-1
     /// result for it.
     pub fn next_block_difficulty(&self) -> Result<u128, DifficultyError> {
@@ -75,35 +70,47 @@ impl StoredBlock {
     pub fn arrival(&self) -> u64 {
         self.arrival
     }
+
+    /// What this node stores of the block.
+    pub fn record(&self) -> BlockRecord {
+        BlockRecord {
+            block: self.block.clone(),
+            cumulative_difficulty: self.cumulative_difficulty,
+            arrival: self.arrival,
+        }
+    }
 }
 
 /// The valid blocks a node knows.
 #[derive(Clone, Debug)]
 pub struct BlockIndex {
     blocks: BTreeMap<Hash256, StoredBlock>,
+    /// The IDs of the blocks at each height, in order of arrival.
+    by_height: BTreeMap<u64, Vec<Hash256>>,
     genesis_id: Hash256,
 }
 
 impl BlockIndex {
-    /// An index that holds only the genesis block, with the empty state.
+    /// An index that holds only the genesis block.
     pub fn new(genesis_id: Hash256, genesis: Block) -> BlockIndex {
         let mut index = BlockIndex {
             blocks: BTreeMap::new(),
+            by_height: BTreeMap::new(),
             genesis_id,
         };
-        index.insert(genesis_id, genesis, State::new(), 0);
+        index.insert(genesis_id, genesis, 0, 0);
         index
     }
 
-    /// Adds a block that has passed every rule, with the state after it and
-    /// the cumulative difficulty of its chain. Its parent is already in the
-    /// index, unless it is the genesis block.
+    /// Adds a block that has passed every rule, with the cumulative
+    /// difficulty of its chain and its arrival number. Its parent is already
+    /// in the index, unless it is the genesis block.
     pub(crate) fn insert(
         &mut self,
         id: Hash256,
         block: Block,
-        state: State,
         cumulative_difficulty: u128,
+        arrival: u64,
     ) -> &StoredBlock {
         let parent = self.blocks.get(&block.candidate.prev_block);
         let randomx_key_for_children =
@@ -123,12 +130,43 @@ impl BlockIndex {
             id,
             block,
             cumulative_difficulty,
-            state,
             next_block_difficulty: next_block_difficulty(&window),
             randomx_key_for_children,
-            arrival: self.blocks.len() as u64,
+            arrival,
         };
+        if !self.blocks.contains_key(&id) {
+            self.by_height.entry(stored.height()).or_default().push(id);
+        }
         self.blocks.entry(id).or_insert(stored)
+    }
+
+    /// Every block, in order of ID.
+    pub fn iter(&self) -> impl Iterator<Item = &StoredBlock> {
+        self.blocks.values()
+    }
+
+    /// The IDs of the blocks at a height, in order of arrival.
+    pub fn ids_at_height(&self, height: u64) -> &[Hash256] {
+        self.by_height.get(&height).map_or(&[], Vec::as_slice)
+    }
+
+    /// The block both chains share that is highest: the last common
+    /// ancestor of the blocks `a` and `b`, or one of them if it is an
+    /// ancestor of the other.
+    pub fn common_ancestor(&self, a: &Hash256, b: &Hash256) -> Option<&StoredBlock> {
+        let mut a = self.blocks.get(a)?;
+        let mut b = self.blocks.get(b)?;
+        while a.height() > b.height() {
+            a = self.parent(a)?;
+        }
+        while b.height() > a.height() {
+            b = self.parent(b)?;
+        }
+        while a.id != b.id {
+            a = self.parent(a)?;
+            b = self.parent(b)?;
+        }
+        Some(a)
     }
 
     /// The RandomX key of a child of the block `id` at `height`.

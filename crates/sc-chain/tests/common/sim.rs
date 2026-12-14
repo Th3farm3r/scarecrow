@@ -8,7 +8,7 @@
 //! the block difficulty.
 
 use sc_chain::template::{candidate_on, share_header_on};
-use sc_chain::{BlockError, Chain, NativeRuntime};
+use sc_chain::{BlockError, Chain, ChainError, NativeRuntime};
 use sc_crypto::{block_candidate_id, share_id, tx_root};
 use sc_primitives::constants::GENESIS_TIMESTAMP;
 use sc_primitives::{Address, Block, BlockCandidate, Hash256, Share, Transaction};
@@ -44,6 +44,23 @@ impl Sim {
             work: 0,
             work_since_block: 0,
         }
+    }
+
+    /// A simulation that goes on with a chain that was opened from disk.
+    /// The clock starts at the timestamp of the best share.
+    pub fn with_chain(chain: Chain) -> Sim {
+        let elapsed = chain.best_share().header().timestamp - GENESIS_TIMESTAMP;
+        Sim {
+            chain,
+            pow: FakePow::new(),
+            work: u128::from(elapsed) * HASH_RATE,
+            work_since_block: 0,
+        }
+    }
+
+    /// Moves the clock on without mining, as if the miners stopped.
+    pub fn wait(&mut self, seconds: u64) {
+        self.work += u128::from(seconds) * HASH_RATE;
     }
 
     /// The simulated clock.
@@ -131,12 +148,20 @@ impl Sim {
 
     pub fn add_share(&mut self, share: &Share) -> Result<Hash256, ShareError> {
         let now = self.now();
-        self.chain.add_share(share, now, &mut self.pow)
+        match self.chain.add_share(share, now, &mut self.pow) {
+            Ok(id) => Ok(id),
+            Err(ChainError::Share(error)) => Err(error),
+            Err(error) => panic!("the chain could not store a share: {error}"),
+        }
     }
 
     pub fn add_block(&mut self, block: &Block) -> Result<Hash256, BlockError> {
         let now = self.now();
-        self.chain.add_block(block, now, &mut self.pow)
+        match self.chain.add_block(block, now, &mut self.pow) {
+            Ok(id) => Ok(id),
+            Err(ChainError::Block(error)) => Err(error),
+            Err(error) => panic!("the chain could not store a block: {error}"),
+        }
     }
 
     /// Mines a share that is not a block on the best share, and adds it.

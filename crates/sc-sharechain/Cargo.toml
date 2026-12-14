@@ -11,6 +11,8 @@ publish.workspace = true
 sc-primitives.workspace = true
 sc-crypto.workspace = true
 sc-pow.workspace = true
+borsh.workspace = true
+redb.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

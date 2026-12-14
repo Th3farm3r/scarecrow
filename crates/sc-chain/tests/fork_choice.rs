@@ -83,7 +83,7 @@ fn a_reorganization_switches_to_the_state_of_the_new_chain() {
     let alice_block = sim.make_block(&fork_share, &genesis, alice().address, Vec::new());
     let alice_block = sim.add_block(&alice_block).unwrap();
     assert_eq!(sim.best_block(), alice_block);
-    let alice_state = sim.chain.best_block().state().clone();
+    let alice_state = sim.chain.best_state().clone();
 
     let bob_1 = sim.make_block(&fork_share, &genesis, bob().address, Vec::new());
     let bob_1 = sim.add_block(&bob_1).unwrap();
@@ -94,7 +94,7 @@ fn a_reorganization_switches_to_the_state_of_the_new_chain() {
     // The best chain is now Bob's, and so is the state. Nothing was replayed:
     // each block keeps the state after it.
     assert_eq!(sim.best_block(), bob_2);
-    let state = sim.chain.best_block().state();
+    let state = sim.chain.best_state();
     assert_ne!(state, &alice_state);
     assert_eq!(
         state_root(state),
@@ -106,10 +106,7 @@ fn a_reorganization_switches_to_the_state_of_the_new_chain() {
     assert!(state.locked(&bob().address, 0) > 0);
     assert!(state.locked(&carol().address, 0) > 0);
     // The losing block is still known, with its own state.
-    assert_eq!(
-        sim.chain.blocks().get(&alice_block).unwrap().state(),
-        &alice_state
-    );
+    assert_eq!(&sim.chain.state_after(&alice_block).unwrap(), &alice_state);
 
     // The node goes on mining on the new best chain.
     let next = sim.mine_block(alice().address, Vec::new());

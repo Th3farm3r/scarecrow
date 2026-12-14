@@ -210,9 +210,9 @@ fn mine_blocks_with_randomx(blocks: u64) -> Chain {
                     },
                     &[],
                 );
-                model.assert_matches(block.state(), height);
+                model.assert_matches(chain.best_state(), height);
                 assert_eq!(
-                    state_root(block.state()),
+                    state_root(chain.best_state()),
                     block.block().candidate.state_root
                 );
                 println!(
@@ -246,7 +246,7 @@ fn mine_blocks_with_randomx(blocks: u64) -> Chain {
 #[ignore = "builds the 2 GB dataset and computes tens of thousands of hashes"]
 fn one_node_mines_a_block_with_randomx() {
     let chain = mine_blocks_with_randomx(1);
-    let state = chain.best_block().state();
+    let state = chain.best_state();
     // Height 1: reward 46,296, treasury cut 4,629, miner pool 41,667.
     assert_eq!(state.total_locked(), 41_667);
     assert_eq!(state.total_balances(), 4_629);
@@ -264,6 +264,6 @@ fn one_node_mines_200_blocks_with_randomx() {
     let chain = mine_blocks_with_randomx(200);
     assert_eq!(chain.best_block().height(), 200);
     let issued: u128 = (1..=200u128).map(|h| 1_000_000_000 * h / 21_600).sum();
-    let state = chain.best_block().state();
+    let state = chain.best_state();
     assert_eq!(state.total_balances() + state.total_locked(), issued);
 }

@@ -141,4 +141,5 @@ pub fn funded_state(address: Address) -> State {
 #[path = "../../../../testing/fake_pow.rs"]
 pub mod fake_pow;
 pub mod model;
+pub mod scratch;
 pub mod sim;

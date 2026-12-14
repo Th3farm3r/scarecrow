@@ -7,7 +7,7 @@ use common::sim::{Sim, id_of};
 use common::{alice, bob, carol};
 use proptest::prelude::*;
 use sc_chain::state_root::state_root;
-use sc_chain::{BlockError, Chain, NativeRuntime};
+use sc_chain::{BlockError, Chain, ChainError, NativeRuntime};
 use sc_primitives::{Address, Block, Hash256, Share};
 use sc_sharechain::ShareError;
 
@@ -80,20 +80,20 @@ fn replay(items: &[Item], order: &[usize], now: u64) -> Chain {
             let missing = match &items[index] {
                 Item::Share(share) => match chain.add_share(share, now, &mut pow) {
                     Ok(_) => false,
-                    Err(
-                        ShareError::ParentUnknown(_)
-                        | ShareError::UncleUnknown(_)
-                        | ShareError::PrevBlockUnknown(_),
-                    ) => true,
-                    Err(error) => panic!("a valid share is refused: {error}"),
-                },
-                Item::Block(block) => match chain.add_block(block, now, &mut pow) {
-                    Ok(_) => false,
-                    Err(BlockError::Share(
+                    Err(ChainError::Share(
                         ShareError::ParentUnknown(_)
                         | ShareError::UncleUnknown(_)
                         | ShareError::PrevBlockUnknown(_),
                     )) => true,
+                    Err(error) => panic!("a valid share is refused: {error}"),
+                },
+                Item::Block(block) => match chain.add_block(block, now, &mut pow) {
+                    Ok(_) => false,
+                    Err(ChainError::Block(BlockError::Share(
+                        ShareError::ParentUnknown(_)
+                        | ShareError::UncleUnknown(_)
+                        | ShareError::PrevBlockUnknown(_),
+                    ))) => true,
                     Err(error) => panic!("a valid block is refused: {error}"),
                 },
             };
@@ -147,8 +147,9 @@ proptest! {
                 Item::Block(block) => {
                     let id = sc_crypto::block_id(block);
                     let (a, b) = (first.blocks().get(&id).unwrap(), second.blocks().get(&id).unwrap());
-                    prop_assert_eq!(a.state(), b.state());
-                    prop_assert_eq!(state_root(b.state()), block.candidate.state_root);
+                    let (state_a, state_b) = (first.state_after(&id).unwrap(), second.state_after(&id).unwrap());
+                    prop_assert_eq!(&state_a, &state_b);
+                    prop_assert_eq!(state_root(&state_b), block.candidate.state_root);
                     prop_assert_eq!(a.cumulative_difficulty(), b.cumulative_difficulty());
                     prop_assert_eq!(a.next_block_difficulty(), b.next_block_difficulty());
                     prop_assert_eq!(a.randomx_key_for_children(), b.randomx_key_for_children());

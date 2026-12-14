@@ -8,7 +8,7 @@ The coin is called straw. One straw divides into 100,000,000 wisps.
 
 ## Status
 
-Milestone 4 of 7 is complete. Built and tested so far:
+Milestone 5 of 7 is complete. Built and tested so far:
 
 - the types, encoding, hashing, signatures and addresses;
 - the state transition: the runtime decides whether a transfer is acceptable
@@ -19,11 +19,12 @@ Milestone 4 of 7 is complete. Built and tested so far:
   schedule, the difficulty target and the LWMA-1 difficulty algorithm;
 - both chains on one node: the share rules, uncles and the payout window, the
   block rules, the state root, the genesis block, fork choice for blocks and
-  shares, and a miner.
+  shares, and a miner;
+- storage: blocks, shares and a state tree with one version per block of the
+  best chain, written in one transaction per block, with share pruning.
 
-A node keeps everything in memory and talks to nobody yet. Storage and
-networking are the next two milestones, and the `scarecrowd` program does
-nothing until they exist.
+A node talks to nobody yet. Networking is the next milestone, and the
+`scarecrowd` program does nothing until it exists.
 
 ## Layout
 
@@ -33,8 +34,8 @@ nothing until they exist.
 | `sc-crypto` | Hashing, the transaction tree, the signature wrapper, address derivation |
 | `sc-pow` | The RandomX binding, key handling, the difficulty target and LWMA-1 |
 | `sc-runtime` | The pure transaction function and its rules: amount, fee, recipient and balance |
-| `sc-sharechain` | Share validation, uncles, the payout window, the shares a node knows |
-| `sc-chain` | Host rules and host state, rewards and the lock schedule, the state root, the genesis block, block validation, fork choice, block templates |
+| `sc-sharechain` | Share validation, uncles, the payout window, the shares a node knows, share storage and pruning |
+| `sc-chain` | Host rules and host state, rewards and the lock schedule, the state root, the genesis block, block validation, fork choice, block templates, the database and the stored state tree |
 | `sc-net` | Peer-to-peer networking and sync |
 | `sc-node` | The `scarecrowd` binary, miner and RPC |
 | `sc-wallet` | The `scarecrow-cli` binary |

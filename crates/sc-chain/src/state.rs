@@ -11,7 +11,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use sc_primitives::{Address, AuthRecord, Wisps};
+use sc_primitives::constants::{
+    STATE_NAMESPACE_AUTH_RECORDS, STATE_NAMESPACE_BALANCES, STATE_NAMESPACE_LOCK_LEDGER,
+};
+use sc_primitives::{Address, AuthRecord, Wisps, decode};
+
+use crate::state_diff::EntryError;
 
 /// The address that sorts before every other.
 const LOWEST_ADDRESS: Address = Address {
@@ -179,6 +184,52 @@ impl State {
         *bucket = bucket
             .checked_add(wisps)
             .ok_or(StateError::AmountOverflows)?;
+        Ok(())
+    }
+
+    /// Sets one entry from its state tree key bytes and value bytes, as a
+    /// stored change gives them. `None` removes the entry. A stored value is
+    /// never zero, so a zero balance or bucket is refused.
+    pub(crate) fn set_entry(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<(), EntryError> {
+        fn bad(reason: impl fmt::Display) -> EntryError {
+            EntryError {
+                reason: reason.to_string(),
+            }
+        }
+        fn wisps(value: &[u8]) -> Result<Wisps, EntryError> {
+            let wisps: Wisps = decode(value).map_err(bad)?;
+            if wisps == 0 {
+                return Err(bad("a stored amount is zero"));
+            }
+            Ok(wisps)
+        }
+        let (&namespace, rest) = key.split_first().ok_or_else(|| bad("an empty key"))?;
+        match namespace {
+            STATE_NAMESPACE_BALANCES => {
+                let address: Address = decode(rest).map_err(bad)?;
+                match value {
+                    Some(value) => self.balances.insert(address, wisps(value)?),
+                    None => self.balances.remove(&address),
+                };
+            }
+            STATE_NAMESPACE_AUTH_RECORDS => {
+                let address: Address = decode(rest).map_err(bad)?;
+                match value {
+                    Some(value) => self
+                        .auth_records
+                        .insert(address, decode(value).map_err(bad)?),
+                    None => self.auth_records.remove(&address),
+                };
+            }
+            STATE_NAMESPACE_LOCK_LEDGER => {
+                let (day, address): (u64, Address) = decode(rest).map_err(bad)?;
+                match value {
+                    Some(value) => self.lock_ledger.insert((day, address), wisps(value)?),
+                    None => self.lock_ledger.remove(&(day, address)),
+                };
+            }
+            other => return Err(bad(format!("unknown namespace {other}"))),
+        }
         Ok(())
     }
 

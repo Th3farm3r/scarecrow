@@ -7,14 +7,19 @@
 //! - [`check`]: runs every rule on a share and admits it to the store.
 //! - [`weights`]: each miner's weight over a window of shares.
 //! - [`uncles`]: which uncles a new share can include.
+//! - [`prune`]: which shares a node forgets after 7 days.
+//! - [`persist`]: the table of shares in the node's database.
 //!
 //! This crate knows the main chain only through [`check::KnownBlocks`], which
-//! `sc-chain` implements. Share storage on disk arrives at milestone 5.
+//! `sc-chain` implements. `sc-chain` also opens the database, so that a block
+//! and its share are written together.
 
 #![forbid(unsafe_code)]
 
 pub mod check;
 pub mod error;
+pub mod persist;
+pub mod prune;
 pub mod rules;
 pub mod store;
 pub mod uncles;
@@ -23,5 +28,7 @@ pub mod window;
 
 pub use check::{CheckedShare, KnownBlocks, PrevBlock, check_share};
 pub use error::ShareError;
-pub use store::{ShareStore, StoredShare};
+pub use persist::StorageError;
+pub use prune::{PrunePlan, Retention};
+pub use store::{ShareRecord, ShareStore, StoredShare};
 pub use weights::{WeightError, miner_weights, payout_window_weights};

@@ -13,11 +13,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sc_chain::{BlockError, Chain, Template, TemplateError, build_template};
+use sc_chain::{Chain, ChainError, Template, TemplateError, build_template};
 use sc_pow::randomx::{Cache, Dataset, FastVm, RandomxError};
 use sc_pow::{ProofOfWork, meets_difficulty};
 use sc_primitives::{Address, Hash256, Share, ShareHeader, Transaction, encode};
-use sc_sharechain::ShareError;
 
 /// Why a mining step failed.
 #[derive(Debug)]
@@ -28,10 +27,10 @@ pub enum MinerError {
     Template(TemplateError),
     /// RandomX could not be set up.
     Randomx(RandomxError),
-    /// The chain refused the share that was found.
-    Share(ShareError),
-    /// The chain refused the block that was found.
-    Block(BlockError),
+    /// The chain did not take the share that was found.
+    Share(ChainError),
+    /// The chain did not take the block that was found.
+    Block(ChainError),
 }
 
 impl fmt::Display for MinerError {
@@ -40,8 +39,8 @@ impl fmt::Display for MinerError {
             MinerError::NoThreads => write!(f, "a miner needs at least one thread"),
             MinerError::Template(error) => write!(f, "no template: {error}"),
             MinerError::Randomx(error) => write!(f, "{error}"),
-            MinerError::Share(error) => write!(f, "the mined share was refused: {error}"),
-            MinerError::Block(error) => write!(f, "the mined block was refused: {error}"),
+            MinerError::Share(error) => write!(f, "the mined share was not taken: {error}"),
+            MinerError::Block(error) => write!(f, "the mined block was not taken: {error}"),
         }
     }
 }

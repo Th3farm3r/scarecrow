@@ -15,6 +15,7 @@ use crate::block_index::StoredBlock;
 use crate::block_rules::{BlockError, apply_block};
 use crate::chain::Chain;
 use crate::state_root::state_root;
+use crate::storage::StorageError;
 
 /// Why a template could not be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +26,8 @@ pub enum TemplateError {
     Difficulty(DifficultyError),
     /// The transactions do not form a valid block.
     Block(BlockError),
+    /// The state after the parent block could not be read.
+    Storage(StorageError),
 }
 
 impl fmt::Display for TemplateError {
@@ -33,6 +36,7 @@ impl fmt::Display for TemplateError {
             TemplateError::HeightOverflows => write!(f, "a height passes the 64-bit limit"),
             TemplateError::Difficulty(error) => write!(f, "{error}"),
             TemplateError::Block(error) => write!(f, "{error}"),
+            TemplateError::Storage(error) => write!(f, "{error}"),
         }
     }
 }
@@ -95,8 +99,11 @@ pub fn candidate_on(
         .height()
         .checked_add(1)
         .ok_or(TemplateError::HeightOverflows)?;
+    let parent_state = chain
+        .state_after(parent.id())
+        .map_err(TemplateError::Storage)?;
     let state = apply_block(
-        parent.state(),
+        &parent_state,
         chain.runtime(),
         chain.network(),
         chain.shares(),

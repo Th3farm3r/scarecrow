@@ -34,6 +34,7 @@ bech32 = "0.12.0"
 borsh = { version = "1.9.0", features = ["derive"] }
 cmake = "0.1.58"
 jmt = { version = "=0.12.0", default-features = false }
+redb = "5.0.1"
 sha3 = "0.12.0"
 
 # Test-only.

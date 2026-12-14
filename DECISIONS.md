@@ -1003,7 +1003,7 @@ at about twelve shares for each block. Nothing is changed for this.
 
 ### Q54. What a node keeps in memory at milestone 4 (milestone 4)
 
-Storage is milestone 5.
+Storage is milestone 5. Replaced at milestone 5 by Q62.
 
 Default: a node keeps every share and every block it has accepted in memory,
 and with each block the whole state after it. A reorganization then needs no
@@ -1098,3 +1098,128 @@ they give the same blocks on any machine. No consensus code reads a clock.
 
 Each question states the default in force. Questions logged at milestone 5
 are added here.
+
+### Q59. The database (milestone 5, 2026-12-14)
+
+The specification prefers redb and accepts RocksDB.
+
+Default: redb 5.0.1, one file `chain.redb` in the data directory. It is
+written in Rust, depends only on `libc`, and needs no C++ build. Every write
+uses two-phase commit and waits until the data is on disk, so a crash
+during a commit leaves the previous commit in force. Tests that do not
+restart use redb's in-memory backend through `Chain::new`.
+
+### Q60. What "one version per block" means (milestone 5, 2026-12-14)
+
+R22 asks for a stored state tree with one version per block, with the state
+of each of the last 720 blocks reachable. A block on a side chain has no
+height of its own in a tree whose versions are numbered.
+
+Default: the stored tree's versions are the heights of the best chain:
+version h is the state after the best chain's block at height h. Every
+block, best or not, is stored with its change to the state: each entry it
+touches, with the value before and after. When a new best block extends the
+old one, the tree gains one version. When it is on another branch, the tree
+is rewound to the last block both chains share and the new branch's changes
+are written as its versions. The state of any block whose branch leaves the
+best chain at one of the last 720 heights is found from the best state and
+the stored changes. Versions and changes below that are pruned, and the tree
+stays the same size however long the chain grows.
+
+A reorganization whose fork is below the oldest stored version replays the
+stored blocks from genesis with the block rules but no proof-of-work check,
+as R22 asks, rebuilds the tree, and checks every rebuilt root against the
+block's state root. The same replay finds the state of a block on such a
+branch. A test runs a reorganization 730 blocks deep.
+
+### Q61. Which root a block is checked against (milestone 5, 2026-12-14)
+
+Default: the consensus code does not change. A block is still checked
+against the root of a tree built from nothing, as at milestone 4. When the
+block is stored, the stored tree's root for its version must equal its state
+root as well. If it does not, nothing is written and the chain reports a
+storage error, not an invalid block. A property test checks, after every
+block of random runs with forks and reorganizations, that the stored root at
+the best height equals the root built from nothing, that every stored
+version has the state root of the best chain's block at its height, and that
+every known block's state is reachable. Both trees are computed for each
+block. At phase 1 sizes that costs little.
+
+### Q62. What is kept in memory and what is read at start (milestone 5, 2026-12-14)
+
+This replaces Q54.
+
+Default: a node keeps in memory every block, every share that is not
+pruned, and the state after the best block. It no longer keeps the state
+after every block. It also keeps the state after the last block it accepted
+that did not become best, so following a competing chain block by block
+needs no replay. At start it reads every block and share from disk. It does
+not check them again: they were checked when they arrived, and the node
+trusts its own data. It does check that the stored state of the best block,
+read back from the tree, has the block's state root, both from the stored
+tree and from a tree built from nothing. A database that fails these checks
+is refused. There is no repair. The test network can be reset.
+
+### Q63. Share pruning (milestone 5, 2026-12-14)
+
+R22: shares on the best share chain, and their uncles, are kept for good.
+Every other share is pruned after 7 days.
+
+Default:
+
+- "After 7 days" is measured against the best block's timestamp, not the
+  node's clock, so no clock is read. A share whose timestamp is more than
+  7 days before it is pruned unless it is on the best share chain or an
+  uncle of a share on it.
+- Pruning runs, and is written, with each new best block.
+- A share is removed only after all of its children are, so no stored share
+  is left without its parent.
+- A side block whose share is pruned stays stored. Blocks are never pruned.
+- A consequence: a fork of the share chain older than 7 days cannot be
+  followed, because its shares are gone.
+
+### Q64. What one write holds (milestone 5, 2026-12-14)
+
+The specification: every write that follows from one block is committed
+atomically.
+
+Default: a share is one write. A block's share is written first, as a
+share, because it is valid as a share even if the block is not (Q50). The
+block is then one write: the block itself, its change to the state, the new
+tree versions, the best block, pruned tree versions and changes, and pruned
+shares. A crash between the two leaves a stored share without its block,
+which is the same as a share whose block failed. The block can be received
+again. Each block and share is stored with its arrival number, so ties in
+fork choice break the same way after a restart.
+
+### Q65. Storage errors (milestone 5, 2026-12-14)
+
+Default: `Chain::add_share` and `add_block` return a `ChainError` that is a
+share error, a block error or a storage error. A storage error says nothing
+about the share or the block. The chain that returned one must not be used
+again: the node stops, and restarts from its last commit. The in-memory
+structures are changed only after a commit succeeds.
+
+### Q66. How "a node killed during a write restarts cleanly" is tested (milestone 5, 2026-12-14)
+
+Default: a test starts its own test program again as a child process that
+mines into a data directory as fast as it can, with a block race every few
+blocks. The test kills it 20 times, at fixed pseudo-random moments between
+150 and 600 milliseconds after start, so almost every kill lands in a
+write. After each kill the directory must open, the stored tree must match
+the best block, every share's parent must be stored, and the best chain's
+cumulative difficulty must not have gone down. After all 20, the chain must
+have grown. A version of the code that writes the best block apart from the
+tree fails this test.
+
+A kill does not lose what the operating system holds in its write cache. A
+power cut could. That case rests on redb's two-phase commit and is not
+tested.
+
+### Q67. The peer list, checkpoints and `scarecrowd` (milestone 5, 2026-12-14)
+
+Default: the peer list is stored at milestone 6, when there are peers. The
+checkpoint table exists, keyed by block ID, and nothing writes it, as the
+seam asks. `scarecrowd` still prints its version. `Chain::open(data_dir)` is
+what its `--data-dir` option will call when networking gives the program
+something to run.

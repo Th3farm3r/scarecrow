@@ -34,7 +34,7 @@ fn step(sim: &mut Sim, model: &mut Model, position: u64) {
     if mined.is_block {
         let height = sim.best_height();
         model.block(height, share, &[]);
-        model.assert_matches(sim.chain.best_block().state(), height);
+        model.assert_matches(sim.chain.best_state(), height);
     } else {
         model.share(share);
     }
@@ -74,7 +74,7 @@ fn one_node_mines_200_blocks_and_every_reward_matches() {
     );
 
     // Every reward is still locked: the first bucket matures at height 5,760.
-    let state = chain.best_block().state();
+    let state = chain.best_state();
     assert_eq!(state.balance(&alice().address), 0);
     assert_eq!(
         state.total_balances(),
@@ -108,7 +108,7 @@ fn one_node_mines_200_blocks_and_every_reward_matches() {
 fn the_first_block_pays_the_reward_vector_of_height_1() {
     let mut sim = Sim::new();
     sim.mine_blocks(1, alice().address);
-    let state = sim.chain.best_block().state();
+    let state = sim.chain.best_state();
     // Height 1: reward 46,296, treasury cut 4,629, miner pool 41,667.
     assert_eq!(state.balance(&treasury_address()), 4_629);
     assert_eq!(state.locked(&alice().address, 0), 41_667);
@@ -128,7 +128,7 @@ fn rewards_mature_after_eight_days_and_can_be_spent_in_that_block() {
     }
 
     // Nothing has matured yet. Day 0 holds the rewards of blocks 1 to 719.
-    let before = sim.chain.best_block().state().clone();
+    let before = sim.chain.best_state().clone();
     assert_eq!(before.balance(&alice().address), 0);
     let alice_day_0 = before.locked(&alice().address, 0);
     assert!(alice_day_0 > 0);
@@ -158,7 +158,7 @@ fn rewards_mature_after_eight_days_and_can_be_spent_in_that_block() {
         }
         model.share(share);
     }
-    let state = sim.chain.best_block().state();
+    let state = sim.chain.best_state();
     assert_eq!(sim.best_height(), 5_760);
     model.assert_matches(state, 5_760);
     assert_eq!(state.locked(&alice().address, 0), 0);
@@ -242,7 +242,7 @@ fn uncles_are_paid_by_the_blocks_that_follow() {
     // top: Alice 10,000, Carol 5,000 and 1,000, Bob 4,000.
     let block = sim.mine_block(alice().address, Vec::new());
     model.block(1, plain(&block), &[]);
-    let state = sim.chain.best_block().state();
+    let state = sim.chain.best_state();
     model.assert_matches(state, 1);
     // The miner pool of block 1 is 41,667 wisps, divided by 20,000.
     assert_eq!(state.locked(&bob().address, 0), 41_667 * 4_000 / 20_000);
