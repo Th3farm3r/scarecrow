@@ -210,7 +210,8 @@ fn any_address() -> impl Strategy<Value = Address> {
 
 proptest! {
     /// For any input at all, the runtime does not panic, and whatever it
-    /// accepts meets the four conditions the host will check.
+    /// accepts meets the four general conditions the host will check and has
+    /// the exact effect of a transfer.
     #[test]
     fn accepted_output_always_meets_the_host_conditions(
         sender in any_address(),
@@ -250,8 +251,25 @@ proptest! {
                     prop_assert!(i128::from(recipient_balance) + change.delta <= i128::from(Wisps::MAX));
                 }
             }
-            // The changes sum to zero with the fee pool counted.
+            // The changes sum to exactly minus the fee.
             prop_assert_eq!(sum + i128::from(fee), 0);
+
+            // The exact effect: the sender pays the amount and the fee, the
+            // recipient receives the amount, and nobody else is named.
+            let change_of = |address: Address| -> i128 {
+                changes
+                    .iter()
+                    .filter(|change| change.address == address)
+                    .map(|change| change.delta)
+                    .sum()
+            };
+            if sender == recipient {
+                prop_assert_eq!(change_of(sender), -i128::from(fee));
+            } else {
+                prop_assert_eq!(change_of(sender), -(i128::from(amount) + i128::from(fee)));
+                prop_assert_eq!(change_of(recipient), i128::from(amount));
+            }
+            prop_assert!(changes.iter().all(|change| change.address == sender || change.address == recipient));
         }
     }
 }

@@ -1,8 +1,15 @@
 //! The host's checks on what a runtime returns.
 //!
 //! The runtime never writes state. It returns balance changes, and the host
-//! applies them only if all four rules here hold. A runtime that breaks one,
-//! by fault or by design, makes the transaction invalid and changes nothing.
+//! applies them only if every rule here holds. A runtime that breaks one, by
+//! fault or by design, makes the transaction invalid and changes nothing.
+//!
+//! There are two layers. Four general rules hold for every kind of
+//! transaction and are the backstop. On top of them, each kind of transaction
+//! has an exact-effect rule: a signature authorizes one exact outcome, and the
+//! host enforces that outcome. The runtime decides whether a transaction is
+//! acceptable, and never where its coins go. Phase 1 has one kind, the
+//! transfer. A new kind needs its own exact-effect rule here.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,6 +31,14 @@ pub enum OutputError {
     NegativeBalance(Address),
     /// A balance or a sum would pass the limit of its integer type.
     Overflows,
+    /// A transfer's sender would not lose exactly the amount plus the fee, or
+    /// exactly the fee when it pays itself.
+    SenderNotDebitedExactly,
+    /// A transfer's named recipient would not gain exactly the amount.
+    RecipientNotCreditedExactly,
+    /// A transfer would change the balance of an address that is neither its
+    /// sender nor its named recipient.
+    PaysAnotherAddress(Address),
 }
 
 impl fmt::Display for OutputError {
@@ -45,6 +60,18 @@ impl fmt::Display for OutputError {
                 write!(f, "runtime output leaves a negative balance")
             }
             OutputError::Overflows => write!(f, "runtime output overflows"),
+            OutputError::SenderNotDebitedExactly => {
+                write!(f, "runtime output does not debit the sender exactly")
+            }
+            OutputError::RecipientNotCreditedExactly => {
+                write!(f, "runtime output does not credit the recipient exactly")
+            }
+            OutputError::PaysAnotherAddress(_) => {
+                write!(
+                    f,
+                    "runtime output pays an address the transfer does not name"
+                )
+            }
         }
     }
 }
@@ -93,8 +120,8 @@ pub fn sender_is_debited_no_more_than_amount_plus_fee(
     Ok(())
 }
 
-/// Rule: the changes sum to zero with the fee pool counted. The fee in the
-/// transaction is the fee that enters the pool, exactly.
+/// Rule: the changes sum to exactly minus the fee. The output does not name
+/// the fee pool, and the fee in the transaction is the fee that enters it.
 pub fn changes_sum_to_zero_with_the_fee(
     body: &TransactionBody,
     net: &NetChanges,
@@ -129,7 +156,40 @@ pub fn no_balance_goes_negative(
     Ok(new_balances)
 }
 
-/// Checks a runtime's output against all four rules.
+/// Exact-effect rule for a transfer: the sender loses exactly the amount plus
+/// the fee, the named recipient gains exactly the amount, and no other balance
+/// changes. When the sender is the recipient, its net change is exactly minus
+/// the fee.
+pub fn transfer_has_exact_effect(
+    body: &TransactionBody,
+    net: &NetChanges,
+) -> Result<(), OutputError> {
+    let amount = i128::from(body.amount);
+    let fee = i128::from(body.fee);
+    let change_of = |address: &Address| net.get(address).copied().unwrap_or(0);
+
+    if body.sender == body.recipient {
+        if change_of(&body.sender) != -fee {
+            return Err(OutputError::SenderNotDebitedExactly);
+        }
+    } else {
+        if change_of(&body.sender) != -(amount + fee) {
+            return Err(OutputError::SenderNotDebitedExactly);
+        }
+        if change_of(&body.recipient) != amount {
+            return Err(OutputError::RecipientNotCreditedExactly);
+        }
+    }
+    for (address, &delta) in net {
+        if *address != body.sender && *address != body.recipient && delta != 0 {
+            return Err(OutputError::PaysAnotherAddress(*address));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a runtime's output for a transfer: the four general rules, then the
+/// transfer's exact effect.
 ///
 /// Returns the new balance of every address the output names. Nothing is
 /// written here: the caller applies the balances once every check has passed.
@@ -139,8 +199,12 @@ pub fn check_output(
     changes: &[BalanceChange],
 ) -> Result<BTreeMap<Address, Wisps>, OutputError> {
     let net = net_changes(changes)?;
+    // The general rules, for every kind of transaction.
     only_the_sender_is_debited(body, &net)?;
     sender_is_debited_no_more_than_amount_plus_fee(body, &net)?;
     changes_sum_to_zero_with_the_fee(body, &net)?;
-    no_balance_goes_negative(balance_of, &net)
+    let new_balances = no_balance_goes_negative(balance_of, &net)?;
+    // The exact effect of this kind of transaction.
+    transfer_has_exact_effect(body, &net)?;
+    Ok(new_balances)
 }

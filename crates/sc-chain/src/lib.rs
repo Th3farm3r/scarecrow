@@ -5,7 +5,8 @@
 //! - [`state`]: the three namespaces of state, which are balances,
 //!   authentication records and the lock ledger.
 //! - [`transaction_rules`]: the rules that decide who may act.
-//! - [`checked_output`]: the checks on what the runtime returns.
+//! - [`checked_output`]: the checks on what the runtime returns, which are
+//!   four general rules and the exact effect of a transfer.
 //! - [`emission`] and [`lock_schedule`]: reward amounts, the fee split and
 //!   the reward lock.
 //! - [`transition`]: the three steps of a block, in order.

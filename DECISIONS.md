@@ -10,7 +10,8 @@ Entries are dated. All dates are UTC.
 - [Part 2. Decisions taken](#part-2-decisions-taken)
 - [Part 3. Rulings from revision 2 of the specification](#part-3-rulings-from-revision-2-of-the-specification)
 - [Part 4. Rulings from revision 3 of the specification](#part-4-rulings-from-revision-3-of-the-specification)
-- [Part 5. Open questions](#part-5-open-questions)
+- [Part 5. Rulings from revision 4 of the specification](#part-5-rulings-from-revision-4-of-the-specification)
+- [Part 6. Open questions](#part-6-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -395,10 +396,36 @@ reward that matures at height 5,760 can be spent in block 5,760.
 - The genesis candidate's `prev_block` is the SHA3-256 hash of the genesis
   note.
 
-## Part 5. Open questions
+## Part 5. Rulings from revision 4 of the specification
 
-Each question states the default in force and the milestone it affects. None of
-these changes a number or a rule that the specification states.
+Revision 4 of the specification, dated 2026-12-14, answers the milestone 2
+report. Everything in this part is settled and is now written into the
+specification itself.
+
+### R16. Each kind of transaction has an exact-effect rule in the host
+
+The finding logged as Q28 was right: the four general rules stop a runtime
+taking coins it should not, but they let it send a signed payment to the wrong
+address. A signature authorizes one exact outcome, so the host enforces that
+outcome.
+
+- The four general rules stay as a backstop for every kind of transaction.
+- For a transfer, after the changes are summed per address, the sender loses
+  exactly the amount plus the fee and the named recipient gains exactly the
+  amount. When they are the same address, the net change is exactly minus the
+  fee.
+- A new kind of transaction needs its own rule, which means a host release.
+  The runtime decides whether a transaction is acceptable, and never where its
+  coins go.
+
+### R17. The thirteen defaults of milestone 2 stand
+
+Q20 to Q32 stand as taken. They are kept below as the record of what was
+decided and why. Three are restated in the specification because later
+milestones lean on them: a zero entry is never stored and authentication
+records are never removed (Q25), the runtime's output does not name the fee
+pool and sums to exactly minus the fee (Q27), and reward crediting belongs to
+`sc-chain` (Q31).
 
 ### Q20. How the runtime learns the size of a transaction (milestone 2)
 
@@ -480,18 +507,14 @@ fee nor charge more than the sender signed for.
 
 ### Q28. The four checks do not tie the credit to the recipient (milestone 2)
 
-This is a gap in the specification and not a choice of mine. The four checks on
-the runtime's output stop a runtime from taking coins from anyone but the
-sender, and from taking more than the amount plus the fee. They do not require
-that the amount reaches the recipient named in the transaction. A runtime could
-pay it to another address, or return part of it to the sender, and pass all
-four checks.
+The four checks on the runtime's output stop a runtime from taking coins from
+anyone but the sender, and from taking more than the amount plus the fee. They
+did not require that the amount reaches the recipient named in the
+transaction.
 
-Default: the four checks are built exactly as written, with no fifth. The test
-`the_four_rules_do_not_tie_the_credit_to_the_recipient` records the behaviour.
-A fifth check, that only the recipient's balance rises and by exactly what the
-sender loses less the fee, would close the gap for transfers. It would also
-have to be revisited whenever a later runtime adds a new kind of transaction.
+Ruled in R16: the host now also checks the exact effect of a transfer. The
+test `the_four_rules_do_not_tie_the_credit_to_the_recipient` shows the fifth
+rule refusing the output that the four let through.
 
 ### Q29. The host is given its runtime (milestone 2)
 

@@ -388,6 +388,52 @@ fn plausible_output(fee: Wisps) -> impl Strategy<Value = Vec<BalanceChange>> {
     )
 }
 
+/// The honest effect, written in a random shape: the debit and the credit are
+/// each split in two, and an address the transfer does not name gets a pair of
+/// entries that net to nothing. The host must accept all of these.
+fn exact_output(fee: Wisps) -> impl Strategy<Value = Vec<BalanceChange>> {
+    (
+        0..=AMOUNT,
+        0..=AMOUNT,
+        2usize..5,
+        -1_000i128..1_000,
+        any::<bool>(),
+    )
+        .prop_map(move |(debit_part, credit_part, other, wobble, reversed)| {
+            let total = i128::from(AMOUNT) + i128::from(fee);
+            let mut changes = vec![
+                BalanceChange {
+                    address: alice().address,
+                    delta: -i128::from(debit_part),
+                },
+                BalanceChange {
+                    address: named_addresses()[other],
+                    delta: wobble,
+                },
+                BalanceChange {
+                    address: bob().address,
+                    delta: i128::from(credit_part),
+                },
+                BalanceChange {
+                    address: alice().address,
+                    delta: -(total - i128::from(debit_part)),
+                },
+                BalanceChange {
+                    address: named_addresses()[other],
+                    delta: -wobble,
+                },
+                BalanceChange {
+                    address: bob().address,
+                    delta: i128::from(AMOUNT - credit_part),
+                },
+            ];
+            if reversed {
+                changes.reverse();
+            }
+            changes
+        })
+}
+
 /// Alice funded, Carol with a locked reward, and a valid transfer from Alice
 /// to Bob. With `key_stored`, Alice has spent before.
 fn scene(key_stored: bool) -> (State, Transaction) {
@@ -422,21 +468,36 @@ proptest! {
     ///
     /// Whatever the runtime returns, the lock ledger is untouched. If the
     /// host refuses the output, nothing changes at all. If the host accepts
-    /// it, the nonce and the key change exactly as the host's own rule says,
-    /// which does not depend on the output: the sender's nonce rises by one
-    /// and the sender's key is the one the transaction supplied. The four
-    /// conditions on balances hold as well.
+    /// it, the whole state is exactly what the honest runtime would have
+    /// left: the output had the one effect the signature authorized, the
+    /// sender's nonce rose by one and the sender's key is the one the
+    /// transaction supplied. An accepted output therefore decides nothing.
     #[test]
     fn no_runtime_output_changes_the_lock_ledger_a_nonce_or_a_key(
         key_stored in any::<bool>(),
+        // The scene's fee depends on whether the key is stored, so shapes for
+        // both fees are drawn. Those for the wrong fee must be refused.
         output in prop_oneof![
-            wild_output(),
-            plausible_output(minimum_fee(true)),
-            plausible_output(minimum_fee(false)),
+            3 => wild_output(),
+            1 => plausible_output(minimum_fee(true)),
+            1 => plausible_output(minimum_fee(false)),
+            2 => exact_output(minimum_fee(true)),
+            2 => exact_output(minimum_fee(false)),
         ],
     ) {
         let (before, transaction) = scene(key_stored);
         let body = &transaction.body;
+
+        let mut honest = before.clone();
+        apply_transaction(
+            &mut honest,
+            &NativeRuntime,
+            &host_settings(),
+            Network::Testnet,
+            &transaction,
+        )
+        .unwrap();
+
         let mut after = before.clone();
         let result = apply_transaction(
             &mut after,
@@ -455,37 +516,22 @@ proptest! {
             }
             Ok(fee) => {
                 prop_assert_eq!(fee, body.fee);
+                prop_assert_eq!(&after, &honest);
 
-                // Nonces and keys: only the sender's record changed, and only
-                // in the way the host's rule says.
-                for address in named_addresses() {
-                    if address == body.sender {
-                        prop_assert_eq!(after.nonce(&address), before.nonce(&address) + 1);
-                        prop_assert_eq!(
-                            after.stored_key(&address),
-                            Some(alice().public_key.as_slice())
-                        );
-                    } else {
-                        prop_assert_eq!(after.nonce(&address), 0);
-                        prop_assert_eq!(after.stored_key(&address), None);
-                    }
-                }
-                prop_assert_eq!(after.auth_records().count(), 1);
-
-                // Balances: the four conditions.
-                for address in named_addresses() {
-                    if address == body.sender {
-                        prop_assert!(
-                            before.balance(&address) - after.balance(&address)
-                                <= body.amount + body.fee
-                        );
-                    } else {
-                        prop_assert!(after.balance(&address) >= before.balance(&address));
-                    }
-                }
+                // Spelled out: the nonce, the key and the two balances.
+                prop_assert_eq!(after.nonce(&body.sender), before.nonce(&body.sender) + 1);
                 prop_assert_eq!(
-                    after.total_balances() + u128::from(fee),
-                    before.total_balances()
+                    after.stored_key(&body.sender),
+                    Some(alice().public_key.as_slice())
+                );
+                prop_assert_eq!(after.auth_records().count(), 1);
+                prop_assert_eq!(
+                    after.balance(&body.sender),
+                    before.balance(&body.sender) - body.amount - body.fee
+                );
+                prop_assert_eq!(
+                    after.balance(&body.recipient),
+                    before.balance(&body.recipient) + body.amount
                 );
             }
         }

@@ -11,7 +11,7 @@ use common::{FUNDED, alice, bob, carol, funded_state, minimum_fee, transfer};
 use sc_chain::checked_output::{
     self, OutputError, changes_sum_to_zero_with_the_fee, check_output, net_changes,
     no_balance_goes_negative, only_the_sender_is_debited,
-    sender_is_debited_no_more_than_amount_plus_fee,
+    sender_is_debited_no_more_than_amount_plus_fee, transfer_has_exact_effect,
 };
 use sc_chain::{
     NativeRuntime, Runtime, State, TransactionError, apply_transaction, credit_rewards,
@@ -336,21 +336,176 @@ fn a_refused_transaction_does_not_reach_the_runtime() {
     assert_eq!(after, state);
 }
 
-/// The four rules allow one thing that an honest runtime never does: paying
-/// the amount to an address other than the recipient. The specification's
-/// rules stop a runtime taking coins from anyone but the sender. They do not
-/// tie the credit to the recipient. This test records that, and the question
-/// is logged in DECISIONS.md.
+// --- Exact-effect rule for a transfer ------------------------------------------------
+
+/// The four general rules stop a runtime taking coins it should not. They do
+/// not tie the credit to the recipient: output that pays the amount to another
+/// address passes all four. The exact-effect rule refuses it.
 #[test]
 fn the_four_rules_do_not_tie_the_credit_to_the_recipient() {
-    let (mut state, transaction) = scene();
-    assert_eq!(transaction.body.recipient, bob().address);
+    let (state, transaction) = scene();
+    let body = &transaction.body;
+    assert_eq!(body.recipient, bob().address);
     let redirected = vec![
         change(alice().address, -(i128::from(AMOUNT) + fee())),
         change(carol().address, i128::from(AMOUNT)),
     ];
-    assert!(apply_with(&mut state, &transaction, redirected).is_ok());
-    assert_eq!(state.balance(&carol().address), AMOUNT);
+
+    // The four general rules pass.
+    let net = net(&redirected);
+    assert_eq!(only_the_sender_is_debited(body, &net), Ok(()));
+    assert_eq!(
+        sender_is_debited_no_more_than_amount_plus_fee(body, &net),
+        Ok(())
+    );
+    assert_eq!(changes_sum_to_zero_with_the_fee(body, &net), Ok(()));
+    assert!(no_balance_goes_negative(|address| state.balance(address), &net).is_ok());
+
+    // The fifth rule refuses the output, and the host changes nothing.
+    assert_eq!(
+        transfer_has_exact_effect(body, &net),
+        Err(OutputError::RecipientNotCreditedExactly)
+    );
+    assert_output_refused(redirected, OutputError::RecipientNotCreditedExactly);
+}
+
+#[test]
+fn output_that_pays_the_recipient_less_and_returns_the_rest_is_refused() {
+    // The sender keeps half of the amount it signed away.
+    assert_output_refused(
+        vec![
+            change(alice().address, -(500 + fee())),
+            change(bob().address, 500),
+        ],
+        OutputError::SenderNotDebitedExactly,
+    );
+}
+
+#[test]
+fn output_that_pays_only_the_fee_is_refused() {
+    assert_output_refused(
+        vec![change(alice().address, -fee())],
+        OutputError::SenderNotDebitedExactly,
+    );
+}
+
+#[test]
+fn output_that_splits_the_amount_with_a_third_address_is_refused() {
+    assert_output_refused(
+        vec![
+            change(alice().address, -(i128::from(AMOUNT) + fee())),
+            change(bob().address, i128::from(AMOUNT) - 1),
+            change(carol().address, 1),
+        ],
+        OutputError::RecipientNotCreditedExactly,
+    );
+    assert_output_refused(
+        vec![
+            change(alice().address, -(i128::from(AMOUNT) + fee())),
+            change(bob().address, i128::from(AMOUNT) - 1),
+            change(treasury_address(), 1),
+        ],
+        OutputError::RecipientNotCreditedExactly,
+    );
+}
+
+#[test]
+fn the_exact_effect_rule_names_a_third_address_that_is_paid() {
+    // On its own, the rule refuses a change to any address the transfer does
+    // not name, even when the sender and the recipient are exact. Through the
+    // host this output fails the sum rule first, because it makes a coin.
+    let (_, transaction) = scene();
+    let paid_extra = net(&[
+        change(alice().address, -(i128::from(AMOUNT) + fee())),
+        change(bob().address, i128::from(AMOUNT)),
+        change(carol().address, 1),
+    ]);
+    assert_eq!(
+        transfer_has_exact_effect(&transaction.body, &paid_extra),
+        Err(OutputError::PaysAnotherAddress(carol().address))
+    );
+    assert_output_refused(
+        vec![
+            change(alice().address, -(i128::from(AMOUNT) + fee())),
+            change(bob().address, i128::from(AMOUNT)),
+            change(carol().address, 1),
+        ],
+        OutputError::DoesNotSumToZero,
+    );
+}
+
+#[test]
+fn the_exact_effect_is_judged_after_the_changes_are_summed() {
+    // The honest effect, written as split entries and with entries that net
+    // to nothing, is still the honest effect.
+    let (mut state, transaction) = scene();
+    let mut honest = state.clone();
+    apply_transaction(
+        &mut honest,
+        &NativeRuntime,
+        &host_settings(),
+        Network::Testnet,
+        &transaction,
+    )
+    .unwrap();
+
+    let split = vec![
+        change(alice().address, -fee()),
+        change(bob().address, 400),
+        change(carol().address, 7),
+        change(alice().address, -i128::from(AMOUNT)),
+        change(bob().address, 600),
+        change(carol().address, -7),
+    ];
+    assert_eq!(
+        apply_with(&mut state, &transaction, split),
+        Ok(minimum_fee(false))
+    );
+    assert_eq!(state, honest);
+    assert_eq!(state.balance(&carol().address), 0);
+}
+
+#[test]
+fn a_transfer_to_oneself_must_cost_exactly_the_fee() {
+    let mut state = funded_state(alice().address);
+    let seed = transfer(&state, alice(), bob().address, 1_000);
+    apply_transaction(
+        &mut state,
+        &NativeRuntime,
+        &host_settings(),
+        Network::Testnet,
+        &seed,
+    )
+    .unwrap();
+    let to_self = transfer(&state, alice(), alice().address, AMOUNT);
+    let before = state.clone();
+
+    // Paying part of the amount away is refused, although the sender named
+    // itself as the recipient and the four general rules pass.
+    assert_eq!(
+        apply_with(
+            &mut state,
+            &to_self,
+            vec![
+                change(alice().address, -(i128::from(AMOUNT) + fee())),
+                change(carol().address, i128::from(AMOUNT)),
+            ],
+        ),
+        Err(TransactionError::Output(
+            OutputError::SenderNotDebitedExactly
+        ))
+    );
+    assert_eq!(state, before);
+
+    // Exactly the fee is accepted.
+    assert_eq!(
+        apply_with(&mut state, &to_self, vec![change(alice().address, -fee())]),
+        Ok(minimum_fee(false))
+    );
+    assert_eq!(
+        state.balance(&alice().address),
+        before.balance(&alice().address) - minimum_fee(false)
+    );
 }
 
 // --- The rule functions on their own ----------------------------------------------------
@@ -375,6 +530,7 @@ fn each_rule_function_breaks_on_its_own() {
     );
     assert_eq!(changes_sum_to_zero_with_the_fee(body, &honest), Ok(()));
     assert!(no_balance_goes_negative(|address| state.balance(address), &honest).is_ok());
+    assert_eq!(transfer_has_exact_effect(body, &honest), Ok(()));
 
     let debits_bob = net(&[change(bob().address, -1)]);
     assert_eq!(
