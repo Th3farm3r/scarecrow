@@ -1,1 +1,4 @@
 /target
+# Seeds that proptest writes when a property fails. The deliberate mutation
+# runs leave them behind, so they are not kept.
+*.proptest-regressions

@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc 8c15fe0142734a54fe5b14d43ccd3681c6d6402441878f495e353725892be612 # shrinks to key_stored = true, output = [BalanceChange { address: Address { scheme_id: 1, key_hash: [201, 28, 158, 162, 39, 130, 112, 97, 96, 8, 237, 10, 163, 116, 31, 77, 18, 155, 211, 62, 90, 38, 104, 130, 243, 107, 7, 4, 156, 46, 1, 10] }, delta: -252100 }, BalanceChange { address: Address { scheme_id: 1, key_hash: [201, 28, 158, 162, 39, 130, 112, 97, 96, 8, 237, 10, 163, 116, 31, 77, 18, 155, 211, 62, 90, 38, 104, 130, 243, 107, 7, 4, 156, 46, 1, 10] }, delta: 0 }, BalanceChange { address: Address { scheme_id: 1, key_hash: [201, 28, 158, 162, 39, 130, 112, 97, 96, 8, 237, 10, 163, 116, 31, 77, 18, 155, 211, 62, 90, 38, 104, 130, 243, 107, 7, 4, 156, 46, 1, 10] }, delta: 0 }]
