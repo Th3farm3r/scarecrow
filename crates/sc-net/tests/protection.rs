@@ -281,6 +281,8 @@ fn the_node_warns_when_most_shares_from_peers_are_far_ahead_of_its_clock() {
     wait_until(30, "the warning", || {
         receiver.call(|node| node.stats().clock_warnings).unwrap() >= 1
     });
+    assert!(receiver.call(|node| node.clock_seems_slow()).unwrap());
+    assert!(!net.call(0, |node| node.clock_seems_slow()));
 }
 
 #[test]

@@ -23,8 +23,6 @@
 //! Every method runs on the node's thread, between its networking steps, so
 //! each does a bounded amount of work.
 
-use std::sync::Arc;
-
 use jsonrpsee::server::RpcModule;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{PendingSubscriptionSink, SubscriptionMessage};
@@ -42,7 +40,9 @@ use sc_sharechain::window::share_difficulty_after;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::mining::MiningStats;
+use crate::memory;
+use crate::mining::wallet_can_sign_for;
+use crate::mining_control::{MiningControl, MiningState};
 
 /// The error code for a block, share, transaction or address the node does
 /// not know.
@@ -51,6 +51,8 @@ pub const NOT_FOUND: i32 = 1;
 pub const REJECTED: i32 = 2;
 /// The error code for a node that has stopped.
 pub const NODE_STOPPED: i32 = 3;
+/// The error code for a machine that cannot mine.
+pub const CANNOT_MINE: i32 = 4;
 /// JSON-RPC's code for bad parameters.
 pub const INVALID_PARAMS: i32 = -32602;
 
@@ -61,24 +63,13 @@ pub const TRANSACTION_SEARCH_BLOCKS: u64 = 7 * 720;
 /// The most transactions one page of `get_pool` holds.
 pub const POOL_PAGE_TRANSACTIONS: usize = 500;
 
-/// The miner, as the RPC reports it.
-#[derive(Clone)]
-pub struct MiningInfo {
-    /// The address that receives the rewards.
-    pub address: Address,
-    /// The miner's threads.
-    pub threads: usize,
-    /// What the miner has done.
-    pub stats: Arc<MiningStats>,
-}
-
 /// What every method can reach.
 #[derive(Clone)]
 pub struct RpcContext {
     /// The node.
     pub node: NodeClient,
-    /// The miner, if the node mines.
-    pub mining: Option<MiningInfo>,
+    /// The switch of the node's miner.
+    pub mining: MiningControl,
 }
 
 /// Which methods an address serves.
@@ -130,6 +121,18 @@ pub struct Info {
     pub peers: usize,
     /// Whether the node is catching up with its peers.
     pub syncing: bool,
+    /// Whether this machine's clock seems slow: most recent shares from peers
+    /// are well ahead of it.
+    pub clock_warning: bool,
+    /// The RandomX mode in use: `fast` while the node mines, and `light`
+    /// while it only verifies.
+    pub randomx_mode: String,
+    /// Whether RandomX compiles its programs to machine code. Without it,
+    /// hashing is many times slower.
+    pub randomx_jit: bool,
+    /// Whether the machine has the memory to mine, counting what the miner
+    /// already holds. Null if the system does not say.
+    pub enough_memory_to_mine: Option<bool>,
     /// Transactions in the pool.
     pub pool_transactions: usize,
 }
@@ -315,13 +318,15 @@ pub struct MiningStatus {
     pub threads: usize,
     /// Hashes a second over the last minute.
     pub hash_rate: u64,
-    /// Shares found that are not blocks.
+    /// Shares found, blocks included.
     pub shares_found: u64,
     /// Blocks found.
     pub blocks_found: u64,
     /// What the address would receive from the next block's miner pool,
     /// before fees, by its weight in the payout window now.
     pub estimated_next_block_payout: Amount,
+    /// Why the miner ended, if it did so by itself.
+    pub error: Option<String>,
 }
 
 /// The answer to `get_transaction`.
@@ -612,8 +617,18 @@ fn best_block_at(chain: &Chain, height: u64) -> Option<&StoredBlock> {
 
 // ---- The methods, as functions on the node ----
 
-/// `get_info`.
-pub fn info(node: &Node) -> Info {
+/// Whether the machine has the memory to mine. What a miner holds already
+/// counts, so the answer does not change when mining starts.
+fn enough_memory_to_mine(mining: &MiningControl) -> Option<bool> {
+    if mining.holds_memory() {
+        return Some(true);
+    }
+    memory::enough_to_mine()
+}
+
+/// `get_info`. `mines` says whether the node mines, and `enough_memory`
+/// whether it could: neither is asked of the machine on the node's thread.
+pub fn info(node: &Node, mines: bool, enough_memory: Option<bool>) -> Info {
     let chain = node.chain();
     let best_block = chain.best_block();
     let best_share = chain.best_share();
@@ -635,6 +650,10 @@ pub fn info(node: &Node) -> Info {
             .map_or_else(|_| "unknown".to_string(), |d| d.to_string()),
         peers: node.connected_peers().len(),
         syncing: node.is_syncing(),
+        clock_warning: node.clock_seems_slow(),
+        randomx_mode: if mines { "fast" } else { "light" }.to_string(),
+        randomx_jit: sc_pow::randomx::default_engine() == sc_pow::randomx::Engine::Jit,
+        enough_memory_to_mine: enough_memory,
         pool_transactions: node.pool().len(),
     }
 }
@@ -769,11 +788,8 @@ pub fn share_window(node: &Node) -> Result<ShareWindowView, ErrorObjectOwned> {
 }
 
 /// `get_mining_status`.
-pub fn mining_status(
-    node: &Node,
-    mining: Option<&MiningInfo>,
-) -> Result<MiningStatus, ErrorObjectOwned> {
-    let Some(mining) = mining else {
+pub fn mining_status(node: &Node, state: MiningState) -> Result<MiningStatus, ErrorObjectOwned> {
+    let Some(mining) = state.running else {
         return Ok(MiningStatus {
             mining: false,
             address: None,
@@ -782,6 +798,7 @@ pub fn mining_status(
             shares_found: 0,
             blocks_found: 0,
             estimated_next_block_payout: Amount(0),
+            error: state.error,
         });
     };
     let chain = node.chain();
@@ -799,7 +816,69 @@ pub fn mining_status(
         shares_found: mining.stats.shares.load(ordering) + mining.stats.blocks.load(ordering),
         blocks_found: mining.stats.blocks.load(ordering),
         estimated_next_block_payout: Amount(estimate),
+        error: None,
     })
+}
+
+/// What `start_mining` is given: the address that receives the rewards and
+/// the number of threads, by position or by name.
+fn mining_params(params: &Params<'_>) -> Result<(Address, usize), ErrorObjectOwned> {
+    let usage = || invalid("give an address and a number of threads");
+    let (address, threads) = if params.is_object() {
+        let mut map: serde_json::Map<String, Value> = params.parse()?;
+        let pair = (map.remove("address"), map.remove("threads"));
+        if !map.is_empty() {
+            return Err(usage());
+        }
+        pair
+    } else {
+        let mut list = param_list(params)?.into_iter();
+        let pair = (list.next(), list.next());
+        if list.next().is_some() {
+            return Err(usage());
+        }
+        pair
+    };
+    let (Some(Value::String(address)), Some(threads)) = (address, threads) else {
+        return Err(usage());
+    };
+    let address = decode_address(Network::Testnet, &address)
+        .map_err(|error| invalid(format!("not an address: {error}")))?;
+    let threads = threads
+        .as_u64()
+        .and_then(|threads| usize::try_from(threads).ok())
+        .ok_or_else(usage)?;
+    Ok((address, threads))
+}
+
+/// `start_mining`: everything that can be refused is refused here, before
+/// the miner's thread starts.
+pub fn start_mining(
+    mining: &MiningControl,
+    address: Address,
+    threads: usize,
+) -> Result<(), ErrorObjectOwned> {
+    if !wallet_can_sign_for(&address) {
+        return Err(invalid(
+            "the wallet cannot sign for that address, so rewards sent there could never be spent",
+        ));
+    }
+    let most = std::thread::available_parallelism().map_or(1, usize::from);
+    if threads == 0 || threads > most {
+        return Err(invalid(format!(
+            "this machine can mine with 1 to {most} threads, not {threads}"
+        )));
+    }
+    let cannot = |reason: String| ErrorObjectOwned::owned(CANNOT_MINE, reason, None::<()>);
+    if enough_memory_to_mine(mining) == Some(false) {
+        return Err(cannot(format!(
+            "mining needs {} MB of free memory, and this machine has less",
+            memory::MINING_MEMORY / (1024 * 1024)
+        )));
+    }
+    mining
+        .start(address, threads)
+        .map_err(|error| cannot(format!("the miner did not start: {error}")))
 }
 
 /// `get_transaction`: the pool first, then the best chain back from its
@@ -894,6 +973,12 @@ async fn on_node<R: Send + 'static>(
     context.node.call_async(f).await.ok_or_else(stopped)
 }
 
+/// What every mining method answers: the state after it.
+async fn report_mining(context: &RpcContext) -> Result<MiningStatus, ErrorObjectOwned> {
+    let state = context.mining.state();
+    on_node(context, move |node| mining_status(node, state)).await?
+}
+
 /// The methods an address serves.
 pub fn module(context: RpcContext, access: Access) -> RpcModule<RpcContext> {
     let mut module = RpcModule::new(context);
@@ -901,7 +986,9 @@ pub fn module(context: RpcContext, access: Access) -> RpcModule<RpcContext> {
 
     module
         .register_async_method("get_info", |_, context, _| async move {
-            on_node(&context, |node| info(node)).await
+            let mines = context.mining.state().running.is_some();
+            let enough_memory = enough_memory_to_mine(&context.mining);
+            on_node(&context, move |node| info(node, mines, enough_memory)).await
         })
         .expect(register);
     module
@@ -979,8 +1066,20 @@ pub fn module(context: RpcContext, access: Access) -> RpcModule<RpcContext> {
             .expect(register);
         module
             .register_async_method("get_mining_status", |_, context, _| async move {
-                let mining = context.mining.clone();
-                on_node(&context, move |node| mining_status(node, mining.as_ref())).await?
+                report_mining(&context).await
+            })
+            .expect(register);
+        module
+            .register_async_method("start_mining", |params, context, _| async move {
+                let (address, threads) = mining_params(&params)?;
+                start_mining(&context.mining, address, threads)?;
+                report_mining(&context).await
+            })
+            .expect(register);
+        module
+            .register_async_method("stop_mining", |_, context, _| async move {
+                context.mining.stop();
+                report_mining(&context).await
             })
             .expect(register);
     }

@@ -31,6 +31,7 @@ Exact versions of everything, including indirect dependencies, are in
 | RPC checks | `tower` | 0.5.3, default features off; feature `util` | MIT | `sc-node` | The service interface of `jsonrpsee`'s server. Puts the Host and token checks in front of it. Already in the build through it. |
 | TLS for `--rpc-public` | `tokio-rustls`, with `rustls` | 0.26.6 and 0.23.49, default features off; feature `aws_lc_rs` | MIT or Apache-2.0; `rustls` also ISC | `sc-node` | The standard Rust TLS library. Runs on the `aws-lc-rs` the node already links, so it adds no second cryptography library. Server side only: no root certificates. See Q108. |
 | Names in a certificate | `rustls-webpki` | 0.103.17, default features off; feature `std` | ISC | `sc-node` | Tells whether the certificate of `--rpc-public` is for the name in a Host header, as a TLS client would. `rustls` brings it. See Q107. |
+| Free memory | `sysinfo` | 0.40.5, default features off; feature `system` | MIT | `sc-node` | Says how much memory is free, so the RPC can tell whether the machine can mine. Reads `/proc/meminfo` on Linux and asks Windows there, without `unsafe` in this workspace. The most used library for it. Only its memory figures are used. |
 | RPC values | `serde` | 1.0.230, feature `derive` | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | Turns the RPC's views into JSON and back. `jsonrpsee` is built on it. |
 | JSON | `serde_json` | 1.0.157 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | The JSON `jsonrpsee` uses. Was test-only until milestone 7. |
 | Hex | `hex` | 0.4.3 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | IDs and raw transactions travel as hex in the RPC. Already in the build through `jmt`. |
@@ -61,7 +62,7 @@ and for the wallet `bip39`, `hkdf`, `argon2`, `chacha20poly1305`,
 gains `rt-multi-thread` and `net` in `sc-node`, for the RPC server's
 runtime. Revision 10 added `tokio-rustls`, `rustls-webpki`, `http`, `tower`
 and `getrandom` to `sc-node`, and `http` to `sc-wallet`, for the RPC's
-security.
+security. The apps' milestone A1 added `sysinfo` to `sc-node`.
 
 `jsonrpsee`'s server brings `hyper`, `http`, `tower` and `soketto`, its
 WebSocket library. None of them touches consensus: the RPC reads the node

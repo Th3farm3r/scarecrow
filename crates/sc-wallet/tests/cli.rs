@@ -10,6 +10,7 @@ use std::process::{Command, Output, Stdio};
 
 use common::{Net, TestClock, local_config};
 use sc_crypto::encode_address;
+use sc_node::mining_control::MiningControl;
 use sc_node::rpc::RpcContext;
 use sc_node::rpc_server::{self, Cookie, Endpoint};
 use sc_primitives::Network;
@@ -90,7 +91,7 @@ fn serve(net: &Net, index: usize, cookie: Cookie) -> (tokio::runtime::Runtime, S
         .unwrap();
     let context = RpcContext {
         node: net.node(index).client(),
-        mining: None,
+        mining: MiningControl::new(net.node(0).client(), net.clock.clone()),
     };
     let (bound, handle) = runtime
         .block_on(rpc_server::serve(

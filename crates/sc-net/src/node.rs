@@ -1392,6 +1392,13 @@ impl Node {
         }
     }
 
+    /// Whether most recent shares from peers are more than
+    /// [`CLOCK_WARNING_SECONDS`] ahead of this node's clock.
+    pub fn clock_seems_slow(&self) -> bool {
+        let ahead = self.clock_samples.iter().filter(|ahead| **ahead).count();
+        self.clock_samples.len() == CLOCK_SAMPLES && ahead * 2 > CLOCK_SAMPLES
+    }
+
     /// Notes whether a share from a peer is well ahead of this node's
     /// clock, and warns when most recent ones are.
     fn sample_clock(&mut self, timestamp: u64, now: u64) {
@@ -1400,11 +1407,10 @@ impl Node {
         if self.clock_samples.len() > CLOCK_SAMPLES {
             self.clock_samples.pop_front();
         }
-        let ahead = self.clock_samples.iter().filter(|ahead| **ahead).count();
         let due = self
             .last_clock_warning
             .is_none_or(|last| now >= last.saturating_add(CLOCK_WARNING_EVERY));
-        if self.clock_samples.len() == CLOCK_SAMPLES && ahead * 2 > CLOCK_SAMPLES && due {
+        if self.clock_seems_slow() && due {
             self.last_clock_warning = Some(now);
             self.stats.clock_warnings += 1;
             tracing::warn!(

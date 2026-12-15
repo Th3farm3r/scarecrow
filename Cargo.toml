@@ -63,6 +63,7 @@ sha3 = "0.12.0"
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "macros", "sync", "time"] }
 # Pinned exactly, as the specification asks: it signs the releases.
 slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 # TLS for `--rpc-public`, on the aws-lc-rs the node already links.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }

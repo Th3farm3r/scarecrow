@@ -11,7 +11,8 @@
 //! - `--listen <ip:port>`: an address to accept peers on, such as
 //!   `0.0.0.0:28280` or `[::]:28280`. May be repeated. The default is port
 //!   28280 on every IPv4 interface.
-//! - `--mine`: turns on the built-in miner. It needs `--address`.
+//! - `--mine`: starts the built-in miner with the node. It needs `--address`.
+//!   The RPC's `start_mining` and `stop_mining` switch it while the node runs.
 //! - `--address <address>`: the address that receives mining rewards. The
 //!   node refuses one the wallet cannot sign for.
 //! - `--threads <n>`: miner threads. The default is half the cores.
@@ -30,12 +31,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use sc_crypto::decode_address;
-use sc_net::{Config, Multiaddr, NodeClient, SystemClock, start};
-use sc_node::mining::{self, MiningStats, wallet_can_sign_for};
-use sc_node::rpc::{MiningInfo, RpcContext};
+use sc_net::{Config, Multiaddr, SystemClock, start};
+use sc_node::mining::wallet_can_sign_for;
+use sc_node::mining_control::MiningControl;
+use sc_node::rpc::RpcContext;
 use sc_node::rpc_server::{self, Cookie, Endpoint, Tls, check_local_address, check_public_address};
 use sc_pow::{ProofOfWork, SharedCaches, Verifier, self_test};
 use sc_primitives::constants::{DEFAULT_RPC_PORT, TESTNET_SEEDS};
@@ -247,28 +248,6 @@ fn start_rpc(context: RpcContext, endpoints: Vec<(SocketAddr, Endpoint)>) -> Res
         .unwrap_or_else(|_| Err("the RPC thread stopped".to_string()))
 }
 
-/// Starts the miner on a thread of its own.
-fn start_miner(node: NodeClient, address: Address, threads: usize, stats: Arc<MiningStats>) {
-    let stop = AtomicBool::new(false);
-    let spawned = std::thread::Builder::new()
-        .name("scarecrow-miner".to_string())
-        .spawn(move || {
-            if let Err(error) = mining::run(
-                &node,
-                address,
-                threads,
-                Arc::new(SystemClock),
-                &stop,
-                &stats,
-            ) {
-                tracing::error!("the miner stopped: {error}");
-            }
-        });
-    if let Err(error) = spawned {
-        tracing::error!("the miner did not start: {error}");
-    }
-}
-
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -324,14 +303,7 @@ fn main() -> ExitCode {
         handle.listen_address()
     );
 
-    let mining = options
-        .address
-        .filter(|_| options.mine)
-        .map(|address| MiningInfo {
-            address,
-            threads: options.threads.unwrap_or_else(default_miner_threads),
-            stats: Arc::new(MiningStats::default()),
-        });
+    let mining = MiningControl::new(handle.client(), Arc::new(SystemClock));
     let context = RpcContext {
         node: handle.client(),
         mining: mining.clone(),
@@ -355,14 +327,11 @@ fn main() -> ExitCode {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }
-    if let Some(mining) = mining {
-        tracing::info!("mining with {} threads", mining.threads);
-        start_miner(
-            handle.client(),
-            mining.address,
-            mining.threads,
-            mining.stats,
-        );
+    if let Some(address) = options.address.filter(|_| options.mine) {
+        let threads = options.threads.unwrap_or_else(default_miner_threads);
+        if let Err(error) = mining.start(address, threads) {
+            tracing::error!("the miner did not start: {error}");
+        }
     }
 
     match handle.wait() {

@@ -117,7 +117,8 @@ The miner uses RandomX's fast mode, which needs about 2 GB of memory, and by
 default half the cores. Rewards go to `--address`, which must be an address
 the wallet can sign for. They unlock after the lock period, and can be spent
 from the block after the one that unlocks them: `scarecrow-cli balance` shows
-both heights.
+both heights. The RPC's `start_mining` and `stop_mining` switch the miner while
+the node runs.
 
 ### RPC
 
@@ -150,7 +151,7 @@ IP address.
 
 | Method | Parameters | Returns |
 | --- | --- | --- |
-| `get_info` | | Best block and share, their difficulties, peer count, whether the node is syncing |
+| `get_info` | | Best block and share, their difficulties, peer count, whether the node is syncing. Also whether the clock seems slow, the RandomX mode in use, and whether the machine has the memory to mine |
 | `get_block` | height or block ID | The block, its transactions and what it paid |
 | `get_share` | share ID | The share |
 | `get_account` | address | Spendable balance, nonce, the next nonce counting the pool, locked amounts with unlock heights |
@@ -158,7 +159,9 @@ IP address.
 | `get_transaction` | transaction ID | Whether it is in the pool, in a block, or unknown |
 | `get_pool` | page, from 0 (default 0) | Up to 500 transactions of the pool, the highest fee per byte first: ID, sender, recipient, amount, fee and size. Also how many there are, and how many pages |
 | `submit_transaction` | Borsh encoding in hex | The transaction ID. Local address only |
-| `get_mining_status` | | Hash rate, shares and blocks found, estimated payout. Local address only |
+| `get_mining_status` | | Hash rate, shares and blocks found, estimated payout, and why the miner ended if it failed. Local address only |
+| `start_mining` | address, threads | Mines to the address, in place of any other miner of the node, and returns the mining status. Local address only |
+| `stop_mining` | | Stops mining, and returns the mining status. Local address only |
 | `subscribe` | | Over WebSocket: new shares, new blocks and best-chain changes |
 
 IDs are hex and addresses Bech32m. Amounts, in wisps, and the nonces of

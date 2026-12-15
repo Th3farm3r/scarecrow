@@ -20,6 +20,9 @@ cargo test --locked --package sc-pow --test randomx -- --ignored
 step "The miner with real RandomX: one share on 1 thread and on many, and one block"
 cargo test --locked --package sc-node --test miner -- --ignored the_search_finds one_node_mines_a_block
 
+step "Mining switched on and off over the RPC, with real RandomX"
+cargo test --locked --package sc-node --test rpc -- --ignored start_mining_runs_the_real_miner
+
 step "The stand-in for RandomX is used by test code only"
 ci/check-fake-pow.sh
 

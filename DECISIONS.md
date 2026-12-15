@@ -2289,3 +2289,46 @@ address, hides none, and may open an IPv6 connection to a peer. Default: the
 code is unchanged, and the guide describes both cases. Making the sentence
 true of every node would cut an ordinary node off from peers that have only
 IPv6.
+
+## Part 22. The changes the apps need
+
+"Scarecrow apps handoff", revision 2, asks for four changes in this
+repository, as its milestone A1. Each entry states the default in force.
+
+### Q125. What `start_mining` does beyond its one line (A1, 2026-12-15)
+
+The page gives `start_mining` an address and a thread count, and no more.
+Defaults:
+
+- It answers at once, with the mining status. The miner needs some seconds to
+  build its dataset before the first hash.
+- While the node mines, the same settings change nothing and other settings
+  replace the miner. `stop_mining` is no error when nothing mines.
+- `stop_mining` answers at once too. The miner ends after its batch of hashes,
+  or once a dataset it is building is complete. A new miner waits for the old
+  one to release its memory, so there are never two datasets.
+- It refuses an address the wallet cannot sign for, no threads, more threads
+  than the machine has, and a machine without the memory, with the new error
+  code 4. `--mine` starts without the last two checks, as before.
+- `get_mining_status` has a new field, `error`: why the miner ended, if it did
+  so by itself. Until now such a miner was still reported as running.
+- It does not wait for the node to be synced. The wallet decides that, as its
+  page says.
+
+### Q126. What the new fields of `get_info` mean (A1, 2026-12-15)
+
+- `clock_warning` is true while more than half of the last 20 shares from
+  peers are over 30 seconds ahead of this machine's clock, the rule behind the
+  warning in the log.
+- "Which RandomX mode is in use" can mean two things, so there are two
+  fields. `randomx_mode` is `fast` while the node mines and `light` otherwise.
+  `randomx_jit` says whether RandomX compiles its programs, without which a
+  node hashes about 18 times slower.
+- `enough_memory_to_mine` compares the memory that is free now with 2,400 MB:
+  the dataset, the cache it is built from, and the threads' own. Memory a
+  miner already holds counts as enough, and the answer is null where the
+  system does not say. A limit set on the process alone, such as systemd's
+  `MemoryMax`, is not seen.
+
+`get_info` is a read method, so a public RPC address shows these fields too.
+They tell a stranger nothing that helps against the node.

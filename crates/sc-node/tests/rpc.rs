@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::{ALICE, BOB, Net, TestClock, local_config, wait_until};
@@ -16,6 +17,7 @@ use jsonrpsee_core::client::{ClientT, Error as ClientError, SubscriptionClientT}
 use jsonrpsee_core::rpc_params;
 use jsonrpsee_http_client::{HeaderMap, HeaderValue, HttpClient, HttpClientBuilder};
 use jsonrpsee_ws_client::WsClientBuilder;
+use sc_node::mining_control::MiningControl;
 use sc_node::rpc::{NOT_FOUND, REJECTED, RpcContext};
 use sc_node::rpc_server::{self, Cookie, Endpoint, Tls};
 use sc_primitives::constants::RPC_COOKIE_FILE;
@@ -39,6 +41,16 @@ fn cookie(name: &str) -> Cookie {
     cookie
 }
 
+/// A miner that computes nothing: it waits until it is stopped.
+fn idle_miner() -> MiningControl {
+    MiningControl::with_miner(|_, _, stop, _| {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    })
+}
+
 /// A server for one node, on a port the system picks.
 struct Served {
     runtime: tokio::runtime::Runtime,
@@ -51,16 +63,27 @@ struct Served {
 impl Served {
     /// The local address, which serves every method.
     fn local(net: &Net, index: usize, cookie: Cookie) -> Served {
+        Served::with_miner(net, index, cookie, idle_miner())
+    }
+
+    /// The local address, for a miner of the test's own.
+    fn with_miner(net: &Net, index: usize, cookie: Cookie, mining: MiningControl) -> Served {
         let authorization = Some(cookie.header_value());
-        Served::new(net, index, Endpoint::Local(cookie), authorization)
+        Served::new(net, index, Endpoint::Local(cookie), authorization, mining)
     }
 
     /// The public address, without TLS.
     fn public(net: &Net, index: usize) -> Served {
-        Served::new(net, index, Endpoint::Public(None), None)
+        Served::new(net, index, Endpoint::Public(None), None, idle_miner())
     }
 
-    fn new(net: &Net, index: usize, endpoint: Endpoint, authorization: Option<String>) -> Served {
+    fn new(
+        net: &Net,
+        index: usize,
+        endpoint: Endpoint,
+        authorization: Option<String>,
+        mining: MiningControl,
+    ) -> Served {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -68,7 +91,7 @@ impl Served {
             .unwrap();
         let context = RpcContext {
             node: net.node(index).client(),
-            mining: None,
+            mining,
         };
         let (address, handle) = runtime
             .block_on(rpc_server::serve(
@@ -185,6 +208,10 @@ fn the_read_methods_report_the_chain() {
     assert_eq!(info["best_block"]["id"], best);
     assert_eq!(info["best_block"]["height"], height);
     assert_eq!(info["best_share"]["id"], net.best_share(0).to_string());
+    assert_eq!(info["clock_warning"], false);
+    assert_eq!(info["randomx_mode"], "light");
+    assert_eq!(info["randomx_jit"], true);
+    assert!(info["enough_memory_to_mine"].is_boolean());
     assert_eq!(info["network"], "testnet");
     assert!(
         info["block_difficulty"]
@@ -261,10 +288,114 @@ fn the_public_address_serves_the_read_methods_only() {
         error_code(served.call("submit_transaction", vec!["00".into()])),
         method_not_found
     );
+    for method in ["get_mining_status", "start_mining", "stop_mining"] {
+        assert_eq!(error_code(served.call(method, vec![])), method_not_found);
+    }
+}
+
+#[test]
+fn mining_is_switched_while_the_node_runs() {
+    let net = Net::start(1);
+    net.mine_blocks(0, *ALICE, 3, &[0]);
+    let served = Served::local(&net, 0, cookie("switch"));
+    let alice = text(&net, &ALICE);
+
+    let status = served.ok("start_mining", vec![alice.clone().into(), 1.into()]);
+    assert_eq!(status["mining"], true);
+    assert_eq!(status["address"], alice);
+    assert_eq!(status["threads"], 1);
+    assert_eq!(status["error"], Value::Null);
+    // Alice mined every share of the window, so the estimate is the pool.
+    let window = served.ok("get_share_window", vec![]);
     assert_eq!(
-        error_code(served.call("get_mining_status", vec![])),
-        method_not_found
+        status["estimated_next_block_payout"],
+        window["next_block_miner_pool"]
     );
+    assert_eq!(served.ok("get_mining_status", vec![]), status);
+    let info = served.ok("get_info", vec![]);
+    assert_eq!(info["randomx_mode"], "fast");
+    assert_eq!(info["enough_memory_to_mine"], true);
+
+    // Another address replaces the first.
+    let bob = text(&net, &BOB);
+    let status = served.ok("start_mining", vec![bob.clone().into(), 1.into()]);
+    assert_eq!(status["address"], bob);
+
+    // Stopping twice is not an error.
+    for _ in 0..2 {
+        let status = served.ok("stop_mining", vec![]);
+        assert_eq!(status["mining"], false);
+        assert_eq!(status["address"], Value::Null);
+    }
+    assert_eq!(served.ok("get_info", vec![])["randomx_mode"], "light");
+}
+
+#[test]
+fn start_mining_takes_its_parameters_by_name_too() {
+    let net = Net::start(1);
+    let served = Served::local(&net, 0, cookie("by-name"));
+    let alice = text(&net, &ALICE);
+    let call = |name: &'static str| {
+        let client = served.client();
+        let address = alice.clone();
+        served.runtime.block_on(async move {
+            let mut params = jsonrpsee_core::params::ObjectParams::new();
+            params.insert("address", address).unwrap();
+            params.insert(name, 1).unwrap();
+            client.request::<Value, _>("start_mining", params).await
+        })
+    };
+    assert_eq!(error_code(call("thread")), -32602);
+    assert_eq!(call("threads").unwrap()["address"], alice);
+    served.ok("stop_mining", vec![]);
+}
+
+#[test]
+fn start_mining_refuses_what_could_not_work() {
+    let net = Net::start(1);
+    let served = Served::local(&net, 0, cookie("refused"));
+    let alice = text(&net, &ALICE);
+    let treasury = text(&net, &sc_crypto::treasury_address());
+    let too_many = std::thread::available_parallelism().unwrap().get() + 1;
+    for params in [
+        vec![],
+        vec![alice.clone().into()],
+        vec![alice.clone().into(), 0.into()],
+        vec![alice.clone().into(), too_many.into()],
+        vec![alice.clone().into(), (-1).into()],
+        vec![alice.clone().into(), "1".into()],
+        vec![alice.into(), 1.into(), 1.into()],
+        vec!["not an address".into(), 1.into()],
+        // The wallet cannot sign for the treasury.
+        vec![treasury.into(), 1.into()],
+    ] {
+        assert_eq!(error_code(served.call("start_mining", params)), -32602);
+    }
+    assert_eq!(served.ok("get_mining_status", vec![])["mining"], false);
+}
+
+/// The real miner, switched through the RPC: it builds the dataset, hashes,
+/// stops, and starts again.
+#[test]
+#[ignore = "builds the 2 GB dataset twice; ci/check.sh runs it"]
+fn start_mining_runs_the_real_miner() {
+    let net = Net::start(1);
+    net.mine_blocks(0, *ALICE, 1, &[0]);
+    let mining = MiningControl::new(net.node(0).client(), net.clock.clone());
+    let served = Served::with_miner(&net, 0, cookie("real"), mining.clone());
+    let alice = text(&net, &ALICE);
+    let threads = std::thread::available_parallelism().unwrap().get();
+    for _ in 0..2 {
+        served.ok("start_mining", vec![alice.clone().into(), threads.into()]);
+        wait_until(120, "the first hashes", || {
+            let state = mining.state();
+            assert_eq!(state.error, None);
+            state.running.unwrap().stats.hashes.load(Ordering::Relaxed) > 0
+        });
+        served.ok("stop_mining", vec![]);
+        wait_until(30, "the miner's end", || !mining.holds_memory());
+        assert_eq!(mining.state().error, None);
+    }
 }
 
 /// A node whose data directory holds a chain of 5,762 blocks mined by
@@ -512,7 +643,7 @@ fn the_server_itself_refuses_addresses_the_options_refuse() {
     for endpoint in [Endpoint::Local(cookie("address")), Endpoint::Public(None)] {
         let context = RpcContext {
             node: net.node(0).client(),
-            mining: None,
+            mining: idle_miner(),
         };
         let served = runtime.block_on(rpc_server::serve(
             "0.0.0.0:0".parse().unwrap(),
@@ -543,7 +674,7 @@ fn the_public_address_serves_the_names_of_its_certificate_over_tls() {
     let (certificate, key, issued) = write_certificate(&dir, &names);
     let net = Net::start(1);
     let tls = Tls::load(&certificate, &key).unwrap();
-    let served = Served::new(&net, 0, Endpoint::Public(Some(tls)), None);
+    let served = Served::new(&net, 0, Endpoint::Public(Some(tls)), None, idle_miner());
 
     // A client that trusts this certificate only.
     let mut roots = rustls::RootCertStore::empty();
