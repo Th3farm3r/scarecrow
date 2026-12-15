@@ -1975,7 +1975,7 @@ small.
 
 Each question states the default in force. Revision 12 keeps the defaults of
 Q88 to Q94 until they are ruled on. Q95 waits for the start time. Q113 to
-Q121 were logged while revision 12 was applied, and Q122 while the rehearsal was prepared.
+Q121 were logged while revision 12 was applied, and Q122 and Q123 while the rehearsal was prepared.
 
 ### Q88. How proof of work is checked off the event loop (revision 9, 2026-12-15)
 
@@ -2224,3 +2224,12 @@ about two minutes, although a block that holds it earlier is valid and
 accepted. Default: unchanged. Checking against the state after the next
 block's release would close the gap, at the cost of a pool that depends on the
 height as well as the state.
+
+### Q123. The key of every state entry is kept for good (revision 12, 2026-12-15)
+
+Found while the rehearsal was prepared. `tree_key_preimages` maps the hash of
+a key in the state tree to the key itself, and pruning never removes a row. A
+lock bucket has a key of its own for each miner and day, so the database keeps
+about 100 bytes per miner per day after the bucket is released. No state root
+depends on it. Default: unchanged, because the growth is small beside the
+shares, which are kept as well.
