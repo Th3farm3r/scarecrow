@@ -91,6 +91,27 @@ pub fn candidate_extends_a_known_block(
     Ok(())
 }
 
+/// Share rule 5, last part: the block the candidate names has its share on
+/// this share's own chain. A block's ID is its share's ID, so the named
+/// block's share must be the parent share or one of its ancestors.
+///
+/// Then any block a best-chain share can name lies on the best share chain,
+/// which is never pruned, and a new node can always check it.
+///
+/// The ancestor lookup walks back from the parent, so [`crate::check_share`]
+/// runs this rule after the proof of work.
+pub fn candidate_block_is_on_the_share_chain(
+    store: &ShareStore,
+    header: &ShareHeader,
+    candidate: &BlockCandidate,
+) -> Result<(), ShareError> {
+    if store.is_on_chain_of(&candidate.prev_block, &header.prev_share) {
+        Ok(())
+    } else {
+        Err(ShareError::PrevBlockNotOnShareChain(candidate.prev_block))
+    }
+}
+
 /// Share rule 2, second half: `share_difficulty` equals the LWMA-1 result
 /// for the parent share.
 pub fn share_difficulty_is_correct(header: &ShareHeader, expected: u128) -> Result<(), ShareError> {

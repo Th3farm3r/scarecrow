@@ -2,7 +2,8 @@
 
 use sc_crypto::share_id;
 use sc_pow::ProofOfWork;
-use sc_primitives::{Hash256, Network, Share};
+use sc_pow::randomx::RandomxError;
+use sc_primitives::{Hash256, Network, Share, ShareHeader};
 
 use crate::error::ShareError;
 use crate::rules;
@@ -65,8 +66,84 @@ impl CheckedShare {
 /// [`precheck_share`] makes one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrecheckedShare {
-    randomx_key: Hash256,
+    job: PowJob,
     cumulative_difficulty: u128,
+}
+
+impl PrecheckedShare {
+    /// The proof-of-work hash the share still needs.
+    pub fn job(&self) -> &PowJob {
+        &self.job
+    }
+
+    /// The proof-of-work hash the share still needs.
+    pub fn into_job(self) -> PowJob {
+        self.job
+    }
+}
+
+/// A proof-of-work hash to compute: a share header with a RandomX key.
+///
+/// [`precheck_share`] makes one with the key the share rules require.
+/// Header sync makes one with [`PowJob::for_header`], before the share chain
+/// behind the header is known. Either way, [`check_share_with_pow`] compares
+/// the key with the one the rules require before it uses the hash.
+///
+/// A job can be sent to another thread, so that a node computes hashes away
+/// from its networking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PowJob {
+    share_id: Hash256,
+    randomx_key: Hash256,
+    header: ShareHeader,
+}
+
+impl PowJob {
+    /// A job for a header under a key the caller derived itself.
+    pub fn for_header(header: &ShareHeader, randomx_key: Hash256) -> PowJob {
+        PowJob {
+            share_id: share_id(header),
+            randomx_key,
+            header: header.clone(),
+        }
+    }
+
+    /// The ID of the share whose hash this is.
+    pub fn share_id(&self) -> &Hash256 {
+        &self.share_id
+    }
+
+    /// Computes the hash.
+    pub fn run(&self, pow: &mut dyn ProofOfWork) -> Result<ComputedPow, RandomxError> {
+        let hash = pow.pow_hash(&self.randomx_key, &self.header)?;
+        Ok(ComputedPow {
+            share_id: self.share_id,
+            randomx_key: self.randomx_key,
+            hash,
+        })
+    }
+}
+
+/// The proof-of-work hash of one share, computed by [`PowJob::run`] and by
+/// nothing else. It names the share and the key, and the share rules check
+/// both before they use the hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputedPow {
+    share_id: Hash256,
+    randomx_key: Hash256,
+    hash: Hash256,
+}
+
+impl ComputedPow {
+    /// The ID of the share whose hash this is.
+    pub fn share_id(&self) -> &Hash256 {
+        &self.share_id
+    }
+
+    /// The hash.
+    pub fn hash(&self) -> &Hash256 {
+        &self.hash
+    }
 }
 
 /// Checks a share against every share rule except the proof of work: the
@@ -130,7 +207,11 @@ pub fn precheck_share(
     }
 
     Ok(PrecheckedShare {
-        randomx_key: prev_block.randomx_key,
+        job: PowJob {
+            share_id: share_id(header),
+            randomx_key: prev_block.randomx_key,
+            header: header.clone(),
+        },
         cumulative_difficulty,
     })
 }
@@ -139,8 +220,10 @@ pub fn precheck_share(
 ///
 /// The rules that only look things up run first, in [`precheck_share`]. The
 /// proof-of-work hash, which costs far more than all of them together, is
-/// computed last and at most once, so a share that breaks a cheap rule costs
-/// this node almost nothing.
+/// computed next and at most once, so a share that breaks a cheap rule costs
+/// this node almost nothing. The rule that the candidate's block lies on the
+/// share's own chain may walk back along the chain, so it runs last, once the
+/// proof of work is known to be good.
 ///
 /// `now` is the node's clock in seconds since the Unix epoch. Only the rule
 /// on timestamps ahead of the clock reads it.
@@ -153,18 +236,54 @@ pub fn check_share(
     pow: &mut dyn ProofOfWork,
 ) -> Result<CheckedShare, ShareError> {
     let prechecked = precheck_share(store, blocks, network, share, now)?;
+    let computed = prechecked
+        .job
+        .run(pow)
+        .map_err(ShareError::ProofOfWorkUnavailable)?;
+    finish_check(store, share, prechecked, &computed)
+}
+
+/// Checks a share against every share rule, as [`check_share`] does, with a
+/// proof-of-work hash computed beforehand from the share's [`PowJob`].
+///
+/// The hash must be for this share and under the key the rules require of it
+/// now. Otherwise the share is refused with
+/// [`ShareError::ProofOfWorkForAnotherShare`].
+pub fn check_share_with_pow(
+    store: &ShareStore,
+    blocks: &dyn KnownBlocks,
+    network: Network,
+    share: &Share,
+    now: u64,
+    computed: &ComputedPow,
+) -> Result<CheckedShare, ShareError> {
+    let prechecked = precheck_share(store, blocks, network, share, now)?;
+    finish_check(store, share, prechecked, computed)
+}
+
+/// The rules that need the proof-of-work hash.
+fn finish_check(
+    store: &ShareStore,
+    share: &Share,
+    prechecked: PrecheckedShare,
+    computed: &ComputedPow,
+) -> Result<CheckedShare, ShareError> {
     let header = &share.header;
+    let job = &prechecked.job;
+    if computed.share_id != job.share_id || computed.randomx_key != job.randomx_key {
+        return Err(ShareError::ProofOfWorkForAnotherShare);
+    }
 
     // Rule 2, first half: the proof of work.
-    let pow_hash = pow
-        .pow_hash(&prechecked.randomx_key, header)
-        .map_err(ShareError::ProofOfWorkUnavailable)?;
-    rules::proof_of_work_meets_share_difficulty(&pow_hash, header)?;
+    rules::proof_of_work_meets_share_difficulty(&computed.hash, header)?;
+
+    // Rule 5, last part: the candidate's block lies on this share's chain.
+    rules::candidate_block_is_on_the_share_chain(store, header, &share.candidate)?;
 
     Ok(CheckedShare {
-        id: share_id(header),
+        id: job.share_id,
         share: share.clone(),
-        pow_hash,
+        pow_hash: computed.hash,
         cumulative_difficulty: prechecked.cumulative_difficulty,
     })
 }

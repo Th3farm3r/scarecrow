@@ -216,6 +216,57 @@ fn after_a_block_the_transactions_it_included_leave_the_pool() {
 }
 
 #[test]
+fn transactions_of_an_undone_block_return_ahead_of_their_senders_later_ones() {
+    let state = funded();
+    let first = transfer(&state, 0, 0, 1_000, fee_at(100));
+    let mut after_first = state.clone();
+    apply_transaction(
+        &mut after_first,
+        &NativeRuntime,
+        &host_settings(),
+        NETWORK,
+        &first,
+    )
+    .unwrap();
+    // A block included the first. The second, which follows it, waits.
+    let second = transfer(&after_first, 0, 1, 1_000, fee_at(100));
+    let mut pool = TxPool::new();
+    pool.insert(second.clone(), &after_first, &NativeRuntime, NETWORK)
+        .unwrap();
+
+    // A reorganization undoes the block: the state is back to before it.
+    pool.restore(vec![first.clone()], &state, &NativeRuntime, NETWORK);
+    let ids: Vec<_> = pool.transactions().map(sc_crypto::transaction_id).collect();
+    assert_eq!(
+        ids,
+        vec![
+            sc_crypto::transaction_id(&first),
+            sc_crypto::transaction_id(&second)
+        ]
+    );
+    let chosen = pool.select(&state, &NativeRuntime, NETWORK, 1_000_000);
+    assert_eq!(chosen, vec![first, second]);
+}
+
+#[test]
+fn a_returned_transaction_that_the_new_chain_includes_does_not_return() {
+    let state = funded();
+    let first = transfer(&state, 0, 0, 1_000, fee_at(100));
+    let mut on_new_chain = state.clone();
+    apply_transaction(
+        &mut on_new_chain,
+        &NativeRuntime,
+        &host_settings(),
+        NETWORK,
+        &first,
+    )
+    .unwrap();
+    let mut pool = TxPool::new();
+    pool.restore(vec![first], &on_new_chain, &NativeRuntime, NETWORK);
+    assert!(pool.is_empty());
+}
+
+#[test]
 fn a_block_takes_the_highest_fee_per_byte_first_and_each_sender_in_nonce_order() {
     let state = funded();
     let mut pool = TxPool::new();

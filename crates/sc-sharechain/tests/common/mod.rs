@@ -17,8 +17,12 @@ use sc_sharechain::{CheckedShare, KnownBlocks, PrevBlock, ShareError, ShareStore
 
 /// The timestamp of the test genesis share.
 pub const START: u64 = 1_800_000_000;
-/// The one block the test world knows.
-pub const KNOWN_BLOCK: Hash256 = Hash256([0xb1; 32]);
+/// The one block the test world knows: the block of the genesis share, so
+/// that it lies on every share chain, as share rule 5 requires of the block
+/// a candidate names. Its height and difficulty below are made up.
+pub fn known_block() -> Hash256 {
+    share_id(&genesis().header)
+}
 /// Its height.
 pub const KNOWN_BLOCK_HEIGHT: u64 = 7;
 /// The block difficulty required of its children.
@@ -48,7 +52,7 @@ pub fn miner(number: u8) -> Address {
 pub fn candidate() -> BlockCandidate {
     BlockCandidate {
         height: KNOWN_BLOCK_HEIGHT + 1,
-        prev_block: KNOWN_BLOCK,
+        prev_block: known_block(),
         tx_root: Hash256([0x71; 32]),
         state_root: Hash256([0x57; 32]),
         block_difficulty: BLOCK_DIFFICULTY,
@@ -101,7 +105,7 @@ impl World {
     pub fn new() -> World {
         let mut blocks = BTreeMap::new();
         blocks.insert(
-            KNOWN_BLOCK,
+            known_block(),
             PrevBlock {
                 height: KNOWN_BLOCK_HEIGHT,
                 next_block_difficulty: BLOCK_DIFFICULTY,

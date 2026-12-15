@@ -148,11 +148,13 @@ fn unsolicited_shares_far_from_the_best_share_are_dropped_unchecked() {
     for _ in 0..70 {
         net.clock.advance(10);
         let now = net.clock.now();
-        shares.push(net.call(builder, move |node| {
+        let share = net.call(builder, move |node| {
             let share = make_share(node, *BOB, now);
             node.submit_share(share.clone()).unwrap();
             share
-        }));
+        });
+        net.wait_for_share(&[builder], sc_crypto::share_id(&share.header));
+        shares.push(share);
     }
     let before = net.call(0, |node| node.stats());
 
@@ -264,11 +266,12 @@ fn the_node_warns_when_most_shares_from_peers_are_far_ahead_of_its_clock() {
         net.clock.advance(10);
         slow.advance(10);
         let now = net.clock.now();
-        net.call(0, move |node| {
+        let id = net.call(0, move |node| {
             let mut share = make_share(node, *ALICE, now + 45);
             share.header.timestamp = now + 45;
-            node.submit_share(share).unwrap();
+            node.submit_share(share).unwrap()
         });
+        net.wait_for_share(&[0], id);
         std::thread::sleep(Duration::from_millis(20));
     }
     wait_until(30, "the warning", || {
@@ -327,4 +330,72 @@ fn nodes_that_dial_each_other_at_once_settle_on_one_connection_each() {
         }
         std::thread::sleep(Duration::from_millis(30));
     }
+}
+
+/// An IPv4 address of this machine that is not loopback: the one it would
+/// send from to a documentation address. Connecting a UDP socket sends no
+/// packet.
+fn local_non_loopback_ip() -> std::net::Ipv4Addr {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket
+        .connect("192.0.2.1:9")
+        .expect("this test needs a network interface with an IPv4 address that is not loopback");
+    match socket.local_addr().unwrap().ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
+        other => panic!("this test needs an IPv4 address that is not loopback, found {other}"),
+    }
+}
+
+#[test]
+fn a_banned_peer_cannot_return_from_the_same_address_under_a_new_peer_id() {
+    // Loopback addresses are never banned, so the nodes use an address of
+    // the machine's network interface.
+    let ip = local_non_loopback_ip();
+    let on_ip = |seeds| {
+        let mut config = local_config(seeds);
+        config.listen = vec![format!("/ip4/{ip}/tcp/0").parse().unwrap()];
+        config
+    };
+    let mut net = Net::start(0);
+    net.add_node_with(on_ip(Vec::new()));
+    let rogue = net.add_node_with(on_ip(vec![net.address_of(0)]));
+    net.wait_fully_connected(&[0, rogue]);
+    net.mine_blocks(0, *ALICE, 1, &[0, rogue]);
+
+    let rogue_id = net.node(rogue).peer_id();
+    let now = net.clock.now();
+    net.call(rogue, move |node| {
+        let share = bad_share(node, now, 0);
+        node.broadcast_share(&share);
+    });
+    wait_until(30, "the ban", || {
+        net.call(0, move |node| node.is_banned(&rogue_id))
+    });
+    assert!(net.call(0, move |node| node.is_address_banned(ip.into())));
+
+    // The same machine comes back with a new peer ID, as a restarted node
+    // has. It is refused, in both directions.
+    let again = net.add_node_with(on_ip(vec![net.address_of(0)]));
+    let again_id = net.node(again).peer_id();
+    assert_ne!(again_id, rogue_id);
+    let again_address = net.address_of(again);
+    net.call(0, move |node| node.dial(again_address));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        !net.call(0, |node| node.connected_peers())
+            .contains(&again_id)
+    );
+    assert!(net.call(again, |node| node.connected_peers()).is_empty());
+
+    // A node on loopback is not refused: the ban is on the address.
+    let mut honest_config = local_config(Vec::new());
+    honest_config.seeds = Vec::new();
+    let honest = net.add_node_with(honest_config);
+    let honest_id = net.node(honest).peer_id();
+    let honest_address = net.address_of(honest);
+    net.call(0, move |node| node.dial(honest_address));
+    wait_until(30, "the loopback node connects", || {
+        net.call(0, |node| node.connected_peers())
+            .contains(&honest_id)
+    });
 }

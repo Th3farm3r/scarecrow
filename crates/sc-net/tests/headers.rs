@@ -5,7 +5,9 @@ mod common;
 
 use common::fake_pow::FakePow;
 use common::{ALICE, Net};
-use sc_net::headers::{HeaderError, check_headers, headers_after, locator};
+use sc_net::headers::{
+    HeaderError, check_headers, check_headers_before_pow, headers_after, locator,
+};
 use sc_primitives::Share;
 
 /// A network of two nodes that never connect: node 0 mines `blocks`
@@ -109,4 +111,26 @@ fn a_header_whose_candidate_does_not_match_its_commitment_is_refused() {
         check_on(&net, 1, headers),
         Err(HeaderError::CommitmentDoesNotMatch(_))
     ));
+}
+
+#[test]
+fn the_checks_before_the_proof_of_work_compute_no_hash_and_give_one_job_a_header() {
+    let net = apart(4);
+    let headers = headers_of(&net, 0, 64);
+    let count = headers.len();
+    let jobs = net.call(1, move |node| {
+        check_headers_before_pow(node.chain(), &headers)
+            .unwrap()
+            .into_iter()
+            .map(|job| job.id)
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(jobs.len(), count);
+    // A header too weak for its block passes these checks: only its hash
+    // tells.
+    let mut weak = headers_of(&net, 0, 64);
+    weak[3].header.nonce = 1;
+    assert!(net.call(1, move |node| {
+        check_headers_before_pow(node.chain(), &weak).is_ok()
+    }));
 }

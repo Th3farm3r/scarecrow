@@ -16,11 +16,9 @@ sc-pow = { workspace = true }
 sc-sharechain = { workspace = true }
 sc-chain = { workspace = true }
 sc-net = { workspace = true }
+sc-crypto = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-
-[dev-dependencies]
-sc-crypto = { workspace = true }
 
 [[bin]]
 name = "scarecrowd"

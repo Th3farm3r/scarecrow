@@ -9,6 +9,7 @@
 //! - [`headers`]: block headers for sync, and the checks on them.
 //! - [`peers`]: the peer list, bans, offences and proof-of-work budgets.
 //! - [`pool`]: the transaction pool.
+//! - [`verify`]: proof-of-work checks on worker threads.
 //! - [`clock`]: the node's clock.
 //! - [`node`]: the node and its event loop.
 
@@ -21,10 +22,12 @@ pub mod node;
 pub mod peers;
 pub mod pool;
 pub mod protocol;
+pub mod verify;
 
 pub use clock::{Clock, SystemClock};
 pub use node::{Config, NetError, Node, NodeHandle, NodeStats, start};
 pub use pool::{PoolError, TxPool};
+pub use verify::{PowFactory, default_workers};
 
 /// The address type the node uses, from libp2p.
 pub use libp2p::{Multiaddr, PeerId};

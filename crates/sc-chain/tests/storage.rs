@@ -392,7 +392,6 @@ fn shares_off_the_best_share_chain_are_pruned_after_7_days() {
     }
     let best = sim.best_share();
     let tip_height = sim.chain.shares().get(&best).unwrap().height();
-    let best_block = sim.best_block();
 
     // A share five below the tip, too deep to be an uncle, and a child of
     // it: neither joins the best share chain. They take no uncles, so they
@@ -403,10 +402,22 @@ fn shares_off_the_best_share_chain_are_pruned_after_7_days() {
         .ancestor_at_height(&best, tip_height - 5)
         .unwrap()
         .id();
-    let mut orphan = sim.make_share(&deep, &best_block, bob().address);
+    // Each names a block on its own share chain: the block its parent's
+    // candidate names.
+    let block_under = |sim: &Sim, share: &Hash256| {
+        sim.chain
+            .shares()
+            .get(share)
+            .unwrap()
+            .share()
+            .candidate
+            .prev_block
+    };
+    let deep_block = block_under(&sim, &deep);
+    let mut orphan = sim.make_share(&deep, &deep_block, bob().address);
     orphan.header.uncles = Default::default();
     let orphan = sim.add_share(&orphan).unwrap();
-    let mut orphan_child = sim.make_share(&orphan, &best_block, bob().address);
+    let mut orphan_child = sim.make_share(&orphan, &deep_block, bob().address);
     orphan_child.header.uncles = Default::default();
     let orphan_child = sim.add_share(&orphan_child).unwrap();
 
@@ -417,7 +428,8 @@ fn shares_off_the_best_share_chain_are_pruned_after_7_days() {
         .parent(sim.chain.shares().get(&best).unwrap())
         .unwrap()
         .id();
-    let mut uncle = sim.make_share(&parent, &best_block, bob().address);
+    let parent_block = block_under(&sim, &parent);
+    let mut uncle = sim.make_share(&parent, &parent_block, bob().address);
     uncle.header.uncles = Default::default();
     let uncle = sim.add_share(&uncle).unwrap();
     assert_eq!(sim.best_share(), best);

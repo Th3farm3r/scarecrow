@@ -2,7 +2,10 @@
 //!
 //! - [`miner`]: the built-in miner. It searches for a nonce with RandomX in
 //!   fast mode and hands what it finds to the chain.
+//! - [`mining`]: the miner on a running node: templates from the node,
+//!   rebuilt when the best share, best block or pool changes.
 
 #![forbid(unsafe_code)]
 
 pub mod miner;
+pub mod mining;

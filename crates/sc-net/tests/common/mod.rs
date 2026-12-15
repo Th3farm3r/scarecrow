@@ -20,9 +20,9 @@ use fake_pow::FakePow;
 use sc_chain::template::{candidate_on, share_header_on};
 use sc_crypto::ml_dsa_44::SigningKey;
 use sc_crypto::{address_from_public_key, block_candidate_id, tx_root};
-use sc_net::{Clock, Config, Multiaddr, Node, NodeHandle, start};
+use sc_net::{Clock, Config, Multiaddr, Node, NodeHandle, PowFactory, start};
 use sc_pow::ProofOfWork;
-use sc_primitives::constants::{GENESIS_TIMESTAMP, SCHEME_ID_ML_DSA_44};
+use sc_primitives::constants::{GENESIS_TIMESTAMP, MAX_BLOCK_SIZE, SCHEME_ID_ML_DSA_44};
 use sc_primitives::{Address, Block, BlockCandidate, Hash256, Network, Share};
 
 /// Simulated hashes a second.
@@ -33,7 +33,12 @@ pub struct TestClock(AtomicU64);
 
 impl TestClock {
     pub fn new() -> Arc<TestClock> {
-        Arc::new(TestClock(AtomicU64::new(GENESIS_TIMESTAMP)))
+        TestClock::at(GENESIS_TIMESTAMP)
+    }
+
+    /// A clock that starts at `now`.
+    pub fn at(now: u64) -> Arc<TestClock> {
+        Arc::new(TestClock(AtomicU64::new(now)))
     }
 
     pub fn advance(&self, seconds: u64) {
@@ -60,14 +65,23 @@ pub static CAROL: LazyLock<Address> = LazyLock::new(|| address(3));
 /// The config of a local test node.
 pub fn local_config(seeds: Vec<Multiaddr>) -> Config {
     let mut config = Config::testnet(None, seeds);
-    config.listen = "/ip4/127.0.0.1/tcp/0".parse().unwrap();
+    config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
     config.tick = Duration::from_millis(100);
+    config.pow_workers = 2;
     config
 }
 
 /// Starts a node with the stand-in for RandomX.
 pub fn start_node(config: Config, clock: &Arc<TestClock>) -> NodeHandle {
-    let pow = Box::new(|| Box::new(FakePow::new()) as Box<dyn ProofOfWork>);
+    start_node_with_pow(
+        config,
+        clock,
+        Arc::new(|| Box::new(FakePow::new()) as Box<dyn ProofOfWork>),
+    )
+}
+
+/// Starts a node with its own proof-of-work checkers.
+pub fn start_node_with_pow(config: Config, clock: &Arc<TestClock>, pow: PowFactory) -> NodeHandle {
     start(config, pow, clock.clone()).expect("a local node starts")
 }
 
@@ -98,7 +112,11 @@ pub struct Net {
 impl Net {
     /// Starts `count` nodes. The first is the seed of all the others.
     pub fn start(count: usize) -> Net {
-        let clock = TestClock::new();
+        Net::start_at(count, TestClock::new())
+    }
+
+    /// Starts `count` nodes on a clock of the test's own.
+    pub fn start_at(count: usize, clock: Arc<TestClock>) -> Net {
         let mut net = Net {
             clock,
             nodes: Vec::new(),
@@ -130,6 +148,27 @@ impl Net {
         let handle = start_node(config, &self.clock);
         self.nodes.push(handle);
         self.nodes.len() - 1
+    }
+
+    /// Starts one more node with its own config and proof-of-work checkers.
+    pub fn add_node_with_pow(&mut self, config: Config, pow: PowFactory) -> usize {
+        let handle = start_node_with_pow(config, &self.clock, pow);
+        self.nodes.push(handle);
+        self.nodes.len() - 1
+    }
+
+    /// Mines a block on node `index`, on its best share and best block, with
+    /// the transactions in its pool, and waits until the node holds it. The
+    /// clock moves on by `seconds`.
+    pub fn mine_block_now(&self, index: usize, miner: Address, seconds: u64) -> Hash256 {
+        self.clock.advance(seconds);
+        let now = self.clock.now();
+        let id = self.call(index, move |node| {
+            let block = make_block(node, miner, now);
+            node.submit_block(block).expect("a mined block is taken")
+        });
+        self.wait_for_share(&[index], id);
+        id
     }
 
     pub fn node(&self, index: usize) -> &NodeHandle {
@@ -188,7 +227,7 @@ impl Net {
         self.clock
             .advance(u64::try_from(share_difficulty / HASH_RATE).unwrap().max(1));
         let now = self.clock.now();
-        self.call(index, move |node| {
+        let mined = self.call(index, move |node| {
             if as_block {
                 let block = make_block(node, miner, now);
                 let id = node.submit_block(block).expect("a mined block is taken");
@@ -201,7 +240,10 @@ impl Net {
                     is_block: false,
                 }
             }
-        })
+        });
+        // The node adds it once its proof of work is checked.
+        self.wait_for_share(&[index], mined.id);
+        mined
     }
 
     /// Mines on node `index` until it holds `count` more blocks.
@@ -265,13 +307,20 @@ pub fn make_share(node: &Node, miner: Address, now: u64) -> Share {
     Share { header, candidate }
 }
 
-/// A block with no transactions on the node's best share and best block,
-/// with a nonce that meets the block difficulty under the stand-in.
+/// A block on the node's best share and best block, with the transactions a
+/// miner would take from its pool, and a nonce that meets the block
+/// difficulty under the stand-in.
 pub fn make_block(node: &Node, miner: Address, now: u64) -> Block {
     let chain = node.chain();
     let parent = chain.best_block();
+    let transactions = node.pool().select(
+        chain.best_state(),
+        chain.runtime(),
+        NETWORK,
+        MAX_BLOCK_SIZE / 2,
+    );
     let mut share_header = share_header_on(chain, chain.best_share(), miner, now).unwrap();
-    let candidate = candidate_on(chain, parent, &share_header, &[]).unwrap();
+    let candidate = candidate_on(chain, parent, &share_header, &transactions).unwrap();
     share_header.block_commitment = block_candidate_id(&candidate);
     share_header.nonce = u64::try_from(
         candidate
@@ -282,9 +331,132 @@ pub fn make_block(node: &Node, miner: Address, now: u64) -> Block {
     Block {
         share_header,
         candidate,
-        transactions: Vec::new(),
+        transactions,
     }
 }
 
 /// The network the tests run on.
 pub const NETWORK: Network = Network::Testnet;
+
+/// The stand-in for RandomX, slowed to about the time a RandomX hash takes
+/// in light mode, so that a test can see what a node does while it checks.
+pub struct SlowPow {
+    inner: FakePow,
+    delay: Duration,
+}
+
+impl SlowPow {
+    pub fn factory(delay: Duration) -> PowFactory {
+        Arc::new(move || {
+            Box::new(SlowPow {
+                inner: FakePow::new(),
+                delay,
+            }) as Box<dyn ProofOfWork>
+        })
+    }
+}
+
+impl ProofOfWork for SlowPow {
+    fn pow_hash(
+        &mut self,
+        key: &Hash256,
+        header: &sc_primitives::ShareHeader,
+    ) -> Result<Hash256, sc_pow::randomx::RandomxError> {
+        std::thread::sleep(self.delay);
+        self.inner.pow_hash(key, header)
+    }
+}
+
+/// The seconds the clock moves on before each block when only blocks are
+/// mined. With the 10 seconds a share's work takes, blocks come every two
+/// minutes, so the block difficulty stays put.
+pub const BLOCK_GAP: u64 = 110;
+
+/// Builds, in `dir`, a chain of `blocks` blocks mined by `miner`, one every
+/// two minutes, with no plain shares, and returns the time of the last.
+/// Rewards unlock at height 5,760, so a chain of 5,762 blocks gives the
+/// miner coins to spend.
+pub fn build_chain_in(dir: &std::path::Path, miner: Address, blocks: u64) -> u64 {
+    use sc_chain::{Chain, NativeRuntime};
+    let mut chain = Chain::open(Box::new(NativeRuntime), dir).expect("a data dir opens");
+    let mut pow = FakePow::new();
+    let mut now = GENESIS_TIMESTAMP;
+    for _ in 0..blocks {
+        let parent_share = chain.best_share();
+        let probe = share_header_on(&chain, parent_share, miner, 0).unwrap();
+        now += BLOCK_GAP + u64::try_from(probe.share_difficulty / HASH_RATE).unwrap();
+        let parent = chain.best_block();
+        let mut share_header = share_header_on(&chain, chain.best_share(), miner, now).unwrap();
+        let candidate = candidate_on(&chain, parent, &share_header, &[]).unwrap();
+        share_header.block_commitment = block_candidate_id(&candidate);
+        share_header.nonce = u64::try_from(
+            candidate
+                .block_difficulty
+                .max(share_header.share_difficulty),
+        )
+        .unwrap();
+        let block = Block {
+            share_header,
+            candidate,
+            transactions: Vec::new(),
+        };
+        chain
+            .add_block(&block, now, &mut pow)
+            .expect("a block on the best block is taken");
+    }
+    now
+}
+
+/// Copies a data directory, which holds files only.
+pub fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// A key for a test address made by [`address`].
+pub fn signing_key(fill: u8) -> SigningKey {
+    SigningKey::from_seed(&[fill; 32]).expect("a seed makes a key")
+}
+
+/// A signed transfer from the address made from `fill`, carrying its key
+/// if the state stores none.
+pub fn transfer(
+    state: &sc_chain::State,
+    fill: u8,
+    nonce: u64,
+    recipient: Address,
+    amount: sc_primitives::Wisps,
+    fee: sc_primitives::Wisps,
+) -> sc_primitives::Transaction {
+    use sc_primitives::constants::{
+        CHAIN_ID_TESTNET, TRANSACTION_SIGNATURE_CONTEXT, TRANSACTION_VERSION,
+    };
+    let key = signing_key(fill);
+    let sender = address(fill);
+    let body = sc_primitives::TransactionBody {
+        version: TRANSACTION_VERSION,
+        chain_id: CHAIN_ID_TESTNET,
+        scheme_id: SCHEME_ID_ML_DSA_44,
+        sender,
+        nonce,
+        recipient,
+        amount,
+        fee,
+        public_key: state
+            .stored_key(&sender)
+            .is_none()
+            .then(|| key.public_key()),
+    };
+    let mut transaction = sc_primitives::Transaction {
+        body,
+        signature: Vec::new(),
+    };
+    transaction.signature = key
+        .sign(&transaction.signing_bytes(), TRANSACTION_SIGNATURE_CONTEXT)
+        .unwrap();
+    transaction
+}

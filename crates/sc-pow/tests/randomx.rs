@@ -13,7 +13,7 @@ use sc_pow::randomx::{
 use sc_pow::self_test::{
     SELF_TEST_HASH, SELF_TEST_INPUT, SELF_TEST_KEY, SelfTestError, check_known_hash,
 };
-use sc_pow::{Verifier, self_test};
+use sc_pow::{SharedCaches, Verifier, self_test};
 use sc_primitives::constants::{CHAIN_ID_TESTNET, RANDOMX_ARGON_SALT, SHARE_VERSION};
 use sc_primitives::{Address, Hash256, ShareHeader, Uncles, encode};
 
@@ -345,6 +345,34 @@ fn the_verifier_keeps_the_two_most_recent_keys() {
     // A dropped key is rebuilt and gives the same hash as before.
     assert_eq!(verifier.hash_bytes(&b, b"input").unwrap(), hash_b);
     assert_eq!(verifier.ready_keys(), vec![c, b]);
+}
+
+#[test]
+fn verifiers_on_several_threads_share_one_cache_per_key() {
+    let (a, b) = (Hash256([1; 32]), Hash256([2; 32]));
+    let expected_a = Verifier::new().hash_bytes(&a, b"input").unwrap();
+    let expected_b = Verifier::new().hash_bytes(&b, b"input").unwrap();
+
+    let caches = SharedCaches::new();
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let caches = caches.clone();
+            std::thread::spawn(move || {
+                let mut verifier = Verifier::sharing(caches);
+                (
+                    verifier.hash_bytes(&a, b"input").unwrap(),
+                    verifier.hash_bytes(&b, b"input").unwrap(),
+                )
+            })
+        })
+        .collect();
+    for thread in threads {
+        assert_eq!(thread.join().unwrap(), (expected_a, expected_b));
+    }
+    // Two keys, so two caches, whatever the number of verifiers.
+    let mut keys = caches.keys();
+    keys.sort();
+    assert_eq!(keys, vec![a, b]);
 }
 
 // --- The hand-written declarations ---------------------------------------------------

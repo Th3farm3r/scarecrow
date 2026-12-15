@@ -12,11 +12,15 @@
 //!   proof of work, and the proof-of-work checks a peer can cause are
 //!   budgeted at 30 a minute. Past the budget they are dropped unchecked,
 //!   with no penalty.
+//! - Proof of work is checked on worker threads ([`crate::verify`]), never
+//!   on the event loop. An item waits for its hash while the node goes on
+//!   with its networking, and a gossip message gets its verdict, and is
+//!   passed on, once the hash is known.
 //! - Shares and blocks that answer the node's own requests are solicited,
 //!   and have no height window or budget.
-//! - A share or block whose proof of work fails bans the peer that sent it
-//!   for 24 hours. Other invalid data counts as an offence, and five
-//!   offences end the connection.
+//! - A share or block whose proof of work fails bans the peer that sent it,
+//!   and its address, for 24 hours. Other invalid data counts as an
+//!   offence, and five offences end the connection.
 //! - A share or block that needs something the node lacks, a parent, an
 //!   uncle or the block its candidate names, waits while the node asks the
 //!   sender for it.
@@ -26,8 +30,12 @@
 //! bodies, and fetches the share chain each block needs. When no peer has a
 //! higher block but one has a higher share, it fetches that peer's recent
 //! share chain. New data then arrives by gossip.
+//!
+//! When a reorganization undoes blocks, their transactions go back into the
+//! pool if they are still valid.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
@@ -48,21 +56,26 @@ use libp2p::{
 };
 use sc_chain::{BlockError, Chain, ChainError, NativeRuntime, StorageError};
 use sc_crypto::{sha3_256, share_id};
-use sc_pow::ProofOfWork;
 use sc_primitives::{Block, Hash256, Network, Share, Transaction};
-use sc_sharechain::ShareError;
+use sc_sharechain::{ComputedPow, KnownBlocks, PowJob, ShareError};
 use tokio::sync::mpsc;
 
 use crate::clock::Clock;
 use crate::codec::Codec;
-use crate::headers::{HeaderError, check_headers, headers_after, locator};
-use crate::peers::{AddressBook, AddressRecord, BanRecord, Bans, MAX_OFFENCES, Peer};
+use crate::headers::{
+    HeaderError, HeaderJob, check_headers_before_pow, header_pow_meets_block_difficulty,
+    headers_after, locator,
+};
+use crate::peers::{
+    AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_OFFENCES, Peer, ip_of,
+};
 use crate::pool::{PoolError, TxPool};
 use crate::protocol::{
     AGENT, Handshake, MAX_BLOCKS_PER_REQUEST, MAX_GOSSIP_BYTES, MAX_HEADERS_PER_REQUEST,
     MAX_PEERS_PER_RESPONSE, MAX_SHARES_PER_REQUEST, PROTOCOL_VERSION, Request, Response,
     blocks_topic, shares_topic, sync_protocol, transactions_topic,
 };
+use crate::verify::{PowDone, PowFactory, PowPool, default_workers};
 
 /// How far, in share heights, an unsolicited share may be from the best
 /// share.
@@ -91,6 +104,19 @@ const HANDSHAKE_DEADLINE_TICKS: u64 = 30;
 /// has them.
 const RECENT_SHARES: u16 = 16;
 
+/// The most proof-of-work hashes the node keeps that were computed ahead of
+/// their share's turn, from headers or from shares it asked for.
+const MAX_VERIFIED_AHEAD: usize = 8192;
+
+/// The most peers whose address the node remembers after they disconnect,
+/// so that a ban decided after the disconnection still covers the address.
+const MAX_DEPARTED: usize = 1024;
+
+/// How many gossip heartbeats a message waiting for its verdict is held.
+/// With the heartbeat of 500 ms, 30 seconds: long enough for the hash to be
+/// computed even when the workers are busy with sync.
+const GOSSIP_HISTORY_HEARTBEATS: usize = 60;
+
 /// Whether a transaction fails authentication whatever the state: a peer
 /// that sends one is at fault. A wrong nonce, a key supplied when one is
 /// stored, or a key missing when none is, can each come from a peer whose
@@ -118,8 +144,8 @@ pub struct Config {
     pub network: Network,
     /// Where the node stores its data, or `None` to hold it in memory.
     pub data_dir: Option<PathBuf>,
-    /// The address to accept connections on.
-    pub listen: Multiaddr,
+    /// The addresses to accept connections on.
+    pub listen: Vec<Multiaddr>,
     /// Seed addresses to dial first.
     pub seeds: Vec<Multiaddr>,
     /// The most connections this node dials.
@@ -128,6 +154,8 @@ pub struct Config {
     pub max_inbound: u32,
     /// How often the node does its housekeeping: dialing, status, sync.
     pub tick: Duration,
+    /// How many worker threads check proof of work.
+    pub pow_workers: usize,
 }
 
 impl Config {
@@ -137,13 +165,16 @@ impl Config {
         Config {
             network: Network::Testnet,
             data_dir,
-            listen: format!("/ip4/0.0.0.0/tcp/{DEFAULT_P2P_PORT}")
-                .parse()
-                .expect("a valid address"),
+            listen: vec![
+                format!("/ip4/0.0.0.0/tcp/{DEFAULT_P2P_PORT}")
+                    .parse()
+                    .expect("a valid address"),
+            ],
             seeds,
             max_outbound: 8,
             max_inbound: 64,
             tick: Duration::from_secs(1),
+            pow_workers: default_workers(),
         }
     }
 }
@@ -178,7 +209,7 @@ impl From<StorageError> for NetError {
 /// Counts of what the node has done, for logs and tests.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeStats {
-    /// Proof-of-work checks spent on shares and blocks from peers.
+    /// Proof-of-work hashes computed for shares, blocks and headers.
     pub pow_checks: u64,
     /// Unsolicited shares and blocks dropped unchecked past a peer's budget.
     pub dropped_over_budget: u64,
@@ -279,6 +310,65 @@ enum Outcome {
     Ignored,
     /// It is invalid. `pow` says whether its proof of work failed.
     Invalid { pow: bool },
+    /// Its proof of work is being checked. What comes of it is decided when
+    /// the hash comes back.
+    Checking,
+    /// Its hash is being computed ahead of its turn. It waits for it.
+    Wait,
+}
+
+/// Where an item came from.
+#[derive(Clone, Debug)]
+enum Source {
+    /// This node mined it.
+    Local,
+    /// A peer sent it by gossip, and the message waits for a verdict.
+    Gossip { peer: PeerId, message: MessageId },
+    /// A peer sent it by gossip, and it waited for something the node
+    /// lacked. Its message was given its verdict then, so the node
+    /// publishes it itself if it is added.
+    GossipWaited { peer: PeerId },
+    /// A peer sent it in answer to this node's request.
+    Sync { peer: PeerId },
+}
+
+impl Source {
+    fn peer(&self) -> Option<PeerId> {
+        match self {
+            Source::Local => None,
+            Source::Gossip { peer, .. } | Source::GossipWaited { peer } | Source::Sync { peer } => {
+                Some(*peer)
+            }
+        }
+    }
+
+    /// Whether the node did not ask for it: the height window and the
+    /// proof-of-work budget apply.
+    fn unsolicited(&self) -> bool {
+        matches!(self, Source::Gossip { .. } | Source::GossipWaited { .. })
+    }
+}
+
+/// A proof-of-work check in progress.
+#[derive(Clone, Debug)]
+enum Check {
+    /// The hash of an item that waits for it. Boxed: an item is large.
+    Item { item: Box<Item>, source: Source },
+    /// The hash of one header of a batch.
+    Header { batch: u64, index: usize },
+    /// A hash computed ahead of its share's turn.
+    Ahead { id: Hash256 },
+}
+
+/// A batch of headers whose hashes are being checked.
+#[derive(Clone, Debug)]
+struct HeaderBatch {
+    peer: PeerId,
+    jobs: Vec<HeaderJob>,
+    computed: Vec<Option<ComputedPow>>,
+    remaining: usize,
+    /// A hash could not be computed on this machine.
+    unavailable: bool,
 }
 
 /// The kind of an outstanding request.
@@ -292,12 +382,11 @@ enum Pending {
     Peers,
 }
 
-/// An item that waits.
+/// An item that waits for something the node lacks.
 #[derive(Clone, Debug)]
 struct Waiting {
     item: Item,
-    from: PeerId,
-    unsolicited: bool,
+    source: Source,
 }
 
 /// A node on the network.
@@ -306,7 +395,7 @@ pub struct Node {
     network: Network,
     chain: Chain,
     pool: TxPool,
-    pow: Box<dyn ProofOfWork>,
+    workers: PowPool,
     clock: Arc<dyn Clock>,
     swarm: Swarm<Behaviour>,
     shares_topic: IdentTopic,
@@ -319,6 +408,13 @@ pub struct Node {
     requests: BTreeMap<OutboundRequestId, (PeerId, Pending)>,
     requested: BTreeSet<Hash256>,
     waiting: Vec<Waiting>,
+    checks: BTreeMap<u64, Check>,
+    next_ticket: u64,
+    in_check: BTreeSet<Hash256>,
+    verified_ahead: BTreeMap<Hash256, ComputedPow>,
+    hashing_ahead: BTreeSet<Hash256>,
+    header_batches: BTreeMap<u64, HeaderBatch>,
+    departed: VecDeque<(PeerId, Multiaddr)>,
     headers_from: Option<PeerId>,
     share_chain_from: Option<PeerId>,
     clock_samples: VecDeque<bool>,
@@ -335,7 +431,7 @@ impl Node {
     fn new(
         config: Config,
         chain: Chain,
-        pow: Box<dyn ProofOfWork>,
+        workers: PowPool,
         clock: Arc<dyn Clock>,
     ) -> Result<Node, NetError> {
         let network = config.network;
@@ -353,6 +449,7 @@ impl Node {
             })
             .max_transmit_size(MAX_GOSSIP_BYTES)
             .heartbeat_interval(Duration::from_millis(500))
+            .history_length(GOSSIP_HISTORY_HEARTBEATS)
             .build()
             .map_err(|error| transport(&error))?;
         let gossip = gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, gossip_config)
@@ -401,9 +498,11 @@ impl Node {
                 .subscribe(topic)
                 .map_err(|error| transport(&error))?;
         }
-        swarm
-            .listen_on(config.listen.clone())
-            .map_err(|error| transport(&error))?;
+        for address in &config.listen {
+            swarm
+                .listen_on(address.clone())
+                .map_err(|error| transport(&error))?;
+        }
 
         let stored_peers = chain
             .storage()
@@ -420,20 +519,15 @@ impl Node {
             .storage()
             .bans()?
             .into_iter()
-            .filter_map(|(peer, record)| {
-                let peer = PeerId::from_bytes(&peer).ok()?;
+            .filter_map(|(target, record)| {
+                let target = sc_primitives::decode::<BanTarget>(&target).ok()?;
                 let record = sc_primitives::decode::<BanRecord>(&record).ok()?;
-                Some((peer, record))
+                Some((target, record))
             })
             .collect();
         let bans = Bans::new(stored_bans);
         let now = clock.now();
-        let banned: Vec<PeerId> = bans
-            .records()
-            .filter(|(_, record)| record.until > now)
-            .map(|(peer, _)| *peer)
-            .collect();
-        for peer in banned {
+        for peer in bans.banned_peers(now) {
             swarm.behaviour_mut().blocked.block_peer(peer);
         }
 
@@ -443,7 +537,7 @@ impl Node {
             network,
             chain,
             pool: TxPool::new(),
-            pow,
+            workers,
             clock,
             swarm,
             shares_topic,
@@ -456,6 +550,13 @@ impl Node {
             requests: BTreeMap::new(),
             requested: BTreeSet::new(),
             waiting: Vec::new(),
+            checks: BTreeMap::new(),
+            next_ticket: 0,
+            in_check: BTreeSet::new(),
+            verified_ahead: BTreeMap::new(),
+            hashing_ahead: BTreeSet::new(),
+            header_batches: BTreeMap::new(),
+            departed: VecDeque::new(),
             headers_from: None,
             share_chain_from: None,
             clock_samples: VecDeque::new(),
@@ -505,6 +606,26 @@ impl Node {
         self.bans.is_banned(peer, self.clock.now())
     }
 
+    /// Whether an IP address is banned now.
+    pub fn is_address_banned(&self, ip: IpAddr) -> bool {
+        self.bans.is_address_banned(ip, self.clock.now())
+    }
+
+    /// The network the node is on.
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
+    /// How many proof-of-work checks are in progress.
+    pub fn checks_in_progress(&self) -> usize {
+        self.checks.len()
+    }
+
+    /// How many worker threads check proof of work.
+    pub fn pow_workers(&self) -> usize {
+        self.workers.workers()
+    }
+
     /// The addresses in the peer list.
     pub fn known_addresses(&self) -> Vec<String> {
         self.book
@@ -538,21 +659,50 @@ impl Node {
         self.paused = false;
     }
 
-    /// Adds a share this node mined and sends it to peers.
+    /// Checks a share this node mined and, once its proof of work is
+    /// checked, adds it and sends it to peers. Returns its ID as soon as the
+    /// rules that need no hash pass. A node checks its own shares like any
+    /// other, because peers ban a node that sends a failed proof of work.
     pub fn submit_share(&mut self, share: Share) -> Result<Hash256, ChainError> {
-        let now = self.clock.now();
-        let id = self.chain.add_share(&share, now, self.pow.as_mut())?;
-        self.publish(Item::Share(share));
-        self.after_change();
-        Ok(id)
+        self.submit(Item::Share(share))
     }
 
-    /// Adds a block this node mined and sends it to peers.
+    /// Checks a block this node mined and, once its proof of work is
+    /// checked, adds it and sends it to peers. See [`Node::submit_share`].
     pub fn submit_block(&mut self, block: Block) -> Result<Hash256, ChainError> {
+        self.submit(Item::Block(block))
+    }
+
+    fn submit(&mut self, item: Item) -> Result<Hash256, ChainError> {
+        let id = item.id();
         let now = self.clock.now();
-        let id = self.chain.add_block(&block, now, self.pow.as_mut())?;
-        self.publish(Item::Block(block));
-        self.after_change();
+        let job = match &item {
+            Item::Share(share) => self
+                .chain
+                .precheck_share(share, now)
+                .map_err(ChainError::Share)?,
+            Item::Block(block) => self
+                .chain
+                .precheck_block(block, now)
+                .map_err(ChainError::Block)?,
+        };
+        match job {
+            Some(job) => self.check_pow(
+                job,
+                Check::Item {
+                    item: Box::new(item),
+                    source: Source::Local,
+                },
+            ),
+            None => {
+                // Held already, or a block whose share is held: no hash is
+                // needed.
+                let outcome = self.finish_item(&item, None)?;
+                if self.judge(item, Source::Local, outcome) {
+                    let _ = self.retry_waiting();
+                }
+            }
+        }
         Ok(id)
     }
 
@@ -603,14 +753,55 @@ impl Node {
         let _ = self.swarm.behaviour_mut().gossip.publish(topic, bytes);
     }
 
-    /// Runs after anything that can change the best block.
+    /// Runs after anything that can change the best block: checks the pool
+    /// against the new state, and puts back the transactions of any blocks
+    /// a reorganization undid.
     fn after_change(&mut self) {
         let best = *self.chain.best_block().id();
-        if best != self.last_best_block {
-            self.last_best_block = best;
+        if best == self.last_best_block {
+            return;
+        }
+        let old = std::mem::replace(&mut self.last_best_block, best);
+        tracing::info!(height = self.chain.best_block().height(), id = %best, "new best block");
+        let returned = self.undone_transactions(&old, &best);
+        if returned.is_empty() {
             self.pool
                 .revalidate(self.chain.best_state(), self.chain.runtime(), self.network);
+        } else {
+            tracing::info!(
+                count = returned.len(),
+                "a reorganization undid blocks; their transactions go back into the pool"
+            );
+            self.pool.restore(
+                returned,
+                self.chain.best_state(),
+                self.chain.runtime(),
+                self.network,
+            );
         }
+    }
+
+    /// The transactions of the blocks on the chain of `old` that are not on
+    /// the chain of `new`, oldest block first.
+    fn undone_transactions(&self, old: &Hash256, new: &Hash256) -> Vec<Transaction> {
+        let blocks = self.chain.blocks();
+        let mut undone = Vec::new();
+        let mut cursor = blocks.get(old);
+        while let Some(block) = cursor {
+            let on_new_chain = blocks
+                .ancestor_at_height(new, block.height())
+                .is_some_and(|ancestor| ancestor.id() == block.id());
+            if on_new_chain {
+                break;
+            }
+            undone.push(block);
+            cursor = blocks.get(&block.block().candidate.prev_block);
+        }
+        undone
+            .into_iter()
+            .rev()
+            .flat_map(|block| block.block().transactions.iter().cloned())
+            .collect()
     }
 
     fn our_handshake(&self) -> Handshake {
@@ -641,13 +832,55 @@ impl Node {
 
     fn ban(&mut self, peer: PeerId) {
         let now = self.clock.now();
-        self.bans.ban(peer, now);
+        // Its other checks may fail after the first one: it is banned once.
+        if self.bans.is_banned(&peer, now) {
+            return;
+        }
+        let address = self
+            .peers
+            .get(&peer)
+            .map(|state| &state.address)
+            .or_else(|| {
+                self.departed
+                    .iter()
+                    .find(|(departed, _)| *departed == peer)
+                    .map(|(_, address)| address)
+            })
+            .and_then(ip_of);
+        self.bans.ban(&peer, address, now);
+        // Its checks still queued are not worth computing.
+        let queued: Vec<u64> = self
+            .checks
+            .iter()
+            .filter(|(_, check)| match check {
+                Check::Item { source, .. } => source.peer() == Some(peer),
+                Check::Header { batch, .. } => self
+                    .header_batches
+                    .get(batch)
+                    .is_some_and(|entry| entry.peer == peer),
+                Check::Ahead { .. } => false,
+            })
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        self.workers.cancel(queued);
         self.stats.bans += 1;
         self.peers_dirty = true;
         self.swarm.behaviour_mut().blocked.block_peer(peer);
         let _ = self.swarm.disconnect_peer_id(peer);
         // Whatever else it sent and is still queued is ignored from now on.
         self.on_disconnected(peer);
+        // Every other peer on that address goes too.
+        if let Some(ip) = address.filter(|ip| self.bans.is_address_banned(*ip, now)) {
+            let same_address: Vec<PeerId> = self
+                .peers
+                .iter()
+                .filter(|(_, state)| ip_of(&state.address) == Some(ip))
+                .map(|(other, _)| *other)
+                .collect();
+            for other in same_address {
+                let _ = self.swarm.disconnect_peer_id(other);
+            }
+        }
         tracing::warn!(%peer, "banned for 24 hours: proof of work failed");
     }
 
@@ -665,23 +898,20 @@ impl Node {
 
     // ---- Shares and blocks ----
 
-    /// Checks an item and adds it if it is valid.
-    fn process(
-        &mut self,
-        item: &Item,
-        from: PeerId,
-        unsolicited: bool,
-    ) -> Result<Outcome, NetError> {
+    /// Runs the checks on an item that need no hash, and sends it for its
+    /// proof-of-work check if they pass.
+    fn process(&mut self, item: &Item, source: &Source) -> Result<Outcome, NetError> {
         let now = self.clock.now();
         let id = item.id();
         let known = match item {
             Item::Share(_) => self.chain.shares().contains(&id),
             Item::Block(_) => self.chain.blocks().get(&id).is_some(),
         };
-        if known {
+        // An item being checked is judged when its hash comes back.
+        if known || self.in_check.contains(&id) {
             return Ok(Outcome::Known);
         }
-        if unsolicited {
+        if source.unsolicited() {
             let best = self.chain.best_share().height();
             if item.share_height().abs_diff(best) > UNSOLICITED_HEIGHT_WINDOW {
                 self.stats.dropped_out_of_window += 1;
@@ -689,20 +919,34 @@ impl Node {
             }
         }
 
-        let precheck = match item {
+        let job = match item {
             Item::Share(share) => self.chain.precheck_share(share, now),
             Item::Block(block) => match self.chain.precheck_block(block, now) {
-                Ok(()) => Ok(()),
+                Ok(job) => Ok(job),
                 Err(BlockError::Share(error)) => Err(error),
                 Err(_) => return Ok(Outcome::Invalid { pow: false }),
             },
         };
-        if let Err(error) = precheck {
-            return Ok(share_error_outcome(&error));
+        let job = match job {
+            Err(error) => return Ok(share_error_outcome(&error)),
+            Ok(job) => job,
+        };
+        let Some(job) = job else {
+            // A block whose share is held: its hash is known.
+            return Ok(self.finish_item(item, None)?);
+        };
+        // A hash computed ahead, from its header or from a share this node
+        // asked for. The share rules check that it is for this share and
+        // under the right key.
+        if let Some(computed) = self.verified_ahead.remove(&id) {
+            return Ok(self.finish_item(item, Some(&computed))?);
+        }
+        if self.hashing_ahead.contains(&id) {
+            return Ok(Outcome::Wait);
         }
 
-        if unsolicited {
-            let Some(peer) = self.peers.get_mut(&from) else {
+        if source.unsolicited() {
+            let Some(peer) = source.peer().and_then(|peer| self.peers.get_mut(&peer)) else {
                 return Ok(Outcome::Dropped);
             };
             if !peer.budget.try_take(now) {
@@ -710,17 +954,48 @@ impl Node {
                 return Ok(Outcome::Dropped);
             }
         }
-        self.stats.pow_checks += 1;
-        let result = match item {
-            Item::Share(share) => self.chain.add_share(share, now, self.pow.as_mut()),
-            Item::Block(block) => self.chain.add_block(block, now, self.pow.as_mut()),
+        self.check_pow(
+            job,
+            Check::Item {
+                item: Box::new(item.clone()),
+                source: source.clone(),
+            },
+        );
+        Ok(Outcome::Checking)
+    }
+
+    /// Sends a job to the workers.
+    fn check_pow(&mut self, job: PowJob, check: Check) {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        if let Check::Item { item, .. } = &check {
+            self.in_check.insert(item.id());
+        }
+        self.workers.submit(ticket, job);
+        self.checks.insert(ticket, check);
+    }
+
+    /// Adds an item whose hash is known, or not needed.
+    fn finish_item(
+        &mut self,
+        item: &Item,
+        computed: Option<&ComputedPow>,
+    ) -> Result<Outcome, StorageError> {
+        let now = self.clock.now();
+        let result = match (item, computed) {
+            (Item::Share(share), Some(computed)) => {
+                self.chain.add_share_with_pow(share, now, computed)
+            }
+            // A share with no hash is one the node holds already.
+            (Item::Share(share), None) => Ok(share_id(&share.header)),
+            (Item::Block(block), computed) => self.chain.add_block_with_pow(block, now, computed),
         };
         match result {
             Ok(_) => {
                 self.after_change();
                 Ok(Outcome::Added)
             }
-            Err(ChainError::Storage(error)) => Err(NetError::Storage(error)),
+            Err(ChainError::Storage(error)) => Err(error),
             Err(ChainError::Share(error)) | Err(ChainError::Block(BlockError::Share(error))) => {
                 Ok(share_error_outcome(&error))
             }
@@ -731,40 +1006,122 @@ impl Node {
         }
     }
 
-    /// Acts on what came of an item from a peer. Returns whether it was
-    /// added.
-    fn settle(&mut self, item: Item, from: PeerId, unsolicited: bool, outcome: &Outcome) -> bool {
-        match outcome {
-            Outcome::Added => true,
-            Outcome::Known | Outcome::Dropped | Outcome::Ignored => false,
-            Outcome::Missing(missing) => {
-                self.fetch(*missing, from);
-                if self.waiting.len() >= MAX_WAITING {
-                    self.waiting.remove(0);
+    /// A hash came back from the workers.
+    fn on_pow_done(&mut self, done: PowDone) -> Result<(), NetError> {
+        let Some(check) = self.checks.remove(&done.ticket) else {
+            return Ok(());
+        };
+        if done.result.is_some() {
+            self.stats.pow_checks += 1;
+        }
+        match check {
+            Check::Item { item, source } => {
+                self.in_check.remove(&item.id());
+                let outcome = match done.result {
+                    Some(Ok(computed)) => self.finish_item(&item, Some(&computed))?,
+                    // A failure on this machine says nothing about the item.
+                    Some(Err(error)) => {
+                        tracing::error!("a proof-of-work hash could not be computed: {error}");
+                        Outcome::Ignored
+                    }
+                    // Its sender was banned while it waited.
+                    None => Outcome::Ignored,
+                };
+                if self.judge(*item, source, outcome) {
+                    self.retry_waiting()?;
                 }
-                self.waiting.push(Waiting {
-                    item,
-                    from,
-                    unsolicited,
-                });
+            }
+            Check::Header { batch, index } => self.on_header_hash(batch, index, done.result),
+            Check::Ahead { id } => {
+                self.hashing_ahead.remove(&id);
+                if let Some(Ok(computed)) = done.result {
+                    if self.verified_ahead.len() >= MAX_VERIFIED_AHEAD {
+                        self.verified_ahead.clear();
+                    }
+                    self.verified_ahead.insert(id, computed);
+                }
+                // Its share may wait for it. If the hash failed here, the
+                // share's own check computes it again.
+                self.retry_one(&id)?;
+            }
+        }
+        self.maybe_sync();
+        Ok(())
+    }
+
+    /// Acts on what came of an item: reports a gossip message's verdict,
+    /// sends on what this node mined, keeps what waits, and judges the
+    /// sender. Returns whether the item was added.
+    fn judge(&mut self, item: Item, mut source: Source, outcome: Outcome) -> bool {
+        if let Source::Gossip { peer, message } = &source {
+            let verdict = match outcome {
+                Outcome::Added => Some(MessageAcceptance::Accept),
+                Outcome::Invalid { .. } => Some(MessageAcceptance::Reject),
+                // The hash comes back in moments: the verdict waits for it.
+                Outcome::Checking => None,
+                // It may wait long, past the time gossip holds the message.
+                // It is not passed on now, and is published if it is added.
+                Outcome::Missing(_) | Outcome::Wait => Some(MessageAcceptance::Ignore),
+                Outcome::Known | Outcome::Dropped | Outcome::Ignored => {
+                    Some(MessageAcceptance::Ignore)
+                }
+            };
+            if let Some(verdict) = verdict {
+                self.swarm
+                    .behaviour_mut()
+                    .gossip
+                    .report_message_validation_result(message, peer, verdict);
+            }
+            if matches!(outcome, Outcome::Missing(_) | Outcome::Wait) {
+                source = Source::GossipWaited { peer: *peer };
+            }
+        }
+        match outcome {
+            Outcome::Added => {
+                if matches!(source, Source::Local | Source::GossipWaited { .. }) {
+                    self.publish(item);
+                }
+                true
+            }
+            Outcome::Known | Outcome::Dropped | Outcome::Ignored | Outcome::Checking => false,
+            Outcome::Missing(missing) => {
+                if let Some(peer) = source.peer() {
+                    self.fetch(missing, peer);
+                }
+                self.keep_waiting(item, source);
                 false
             }
-            Outcome::Invalid { pow: true } => {
-                self.ban(from);
+            Outcome::Wait => {
+                self.keep_waiting(item, source);
                 false
             }
-            Outcome::Invalid { pow: false } => {
-                self.offence(from);
+            Outcome::Invalid { pow } => {
+                match source.peer() {
+                    Some(peer) if pow => self.ban(peer),
+                    Some(peer) => self.offence(peer),
+                    None => tracing::error!("this node made an invalid share or block"),
+                }
                 false
             }
         }
     }
 
+    /// Keeps an item until what it lacks arrives.
+    fn keep_waiting(&mut self, item: Item, source: Source) {
+        if self.waiting.len() >= MAX_WAITING {
+            self.waiting.remove(0);
+        }
+        self.waiting.push(Waiting { item, source });
+    }
+
     /// Asks a peer for something an item needs, unless it was asked for
-    /// already.
+    /// already or is being checked.
     fn fetch(&mut self, missing: Missing, from: PeerId) {
         let id = missing.id();
-        if self.requested.contains(&id) {
+        if self.requested.contains(&id)
+            || self.in_check.contains(&id)
+            || self.hashing_ahead.contains(&id)
+        {
             return;
         }
         let (request, pending) = match missing {
@@ -789,15 +1146,10 @@ impl Node {
             let waiting = std::mem::take(&mut self.waiting);
             let mut progress = false;
             for entry in waiting {
-                let outcome = self.process(&entry.item, entry.from, entry.unsolicited)?;
-                if outcome == Outcome::Added {
+                let outcome = self.process(&entry.item, &entry.source)?;
+                if self.judge(entry.item, entry.source, outcome) {
                     progress = true;
-                    // It reached no one else when it arrived: send it on.
-                    if entry.unsolicited {
-                        self.publish(entry.item.clone());
-                    }
                 }
-                self.settle(entry.item, entry.from, entry.unsolicited, &outcome);
             }
             if !progress {
                 return Ok(());
@@ -805,13 +1157,58 @@ impl Node {
         }
     }
 
+    /// Tries the waiting item with this ID again, and every waiting item if
+    /// it is added: they may build on it.
+    fn retry_one(&mut self, id: &Hash256) -> Result<(), NetError> {
+        let Some(index) = self.waiting.iter().position(|entry| entry.item.id() == *id) else {
+            return Ok(());
+        };
+        let entry = self.waiting.remove(index);
+        let outcome = self.process(&entry.item, &entry.source)?;
+        if self.judge(entry.item, entry.source, outcome) {
+            self.retry_waiting()?;
+        }
+        Ok(())
+    }
+
     /// Takes solicited items, oldest first, then tries waiting items again.
     fn take_solicited(&mut self, items: Vec<Item>, from: PeerId) -> Result<(), NetError> {
+        let source = Source::Sync { peer: from };
+        let mut shares = Vec::new();
         for item in items {
-            let outcome = self.process(&item, from, false)?;
-            self.settle(item, from, false, &outcome);
+            if let Item::Share(share) = &item {
+                shares.push(share.clone());
+            }
+            let outcome = self.process(&item, &source)?;
+            self.judge(item, source.clone(), outcome);
+        }
+        // Shares that wait for their parents can still have their hashes
+        // computed now, on all the workers at once, when the block their
+        // candidate names is known: the key comes from that block.
+        for share in &shares {
+            self.hash_ahead(share);
         }
         self.retry_waiting()
+    }
+
+    /// Computes a share's hash ahead of its turn, if the key is known.
+    fn hash_ahead(&mut self, share: &Share) {
+        let id = share_id(&share.header);
+        if self.chain.shares().contains(&id)
+            || self.in_check.contains(&id)
+            || self.hashing_ahead.contains(&id)
+            || self.verified_ahead.contains_key(&id)
+        {
+            return;
+        }
+        let Some(prev_block) = self.chain.blocks().prev_block(&share.candidate.prev_block) else {
+            return;
+        };
+        self.hashing_ahead.insert(id);
+        self.check_pow(
+            PowJob::for_header(&share.header, prev_block.randomx_key),
+            Check::Ahead { id },
+        );
     }
 
     // ---- Gossip ----
@@ -829,9 +1226,9 @@ impl Node {
             && !self.bans.is_banned(&source, self.clock.now());
         let topic = message.topic;
         let acceptance = if !handshaken {
-            MessageAcceptance::Ignore
+            Some(MessageAcceptance::Ignore)
         } else if topic == self.transactions_topic.hash() {
-            self.on_gossip_transaction(source, &message.data)
+            Some(self.on_gossip_transaction(source, &message.data))
         } else {
             let item = if topic == self.shares_topic.hash() {
                 sc_primitives::decode::<Share>(&message.data).map(Item::Share)
@@ -844,23 +1241,31 @@ impl Node {
             match item {
                 Err(_) => {
                     self.offence(source);
-                    MessageAcceptance::Reject
+                    Some(MessageAcceptance::Reject)
                 }
-                Ok(item) => self.on_gossip_item(source, item)?,
+                Ok(item) => {
+                    // The verdict is given in `judge`, perhaps once the
+                    // hash comes back.
+                    self.on_gossip_item(source, message_id.clone(), item)?;
+                    None
+                }
             }
         };
-        self.swarm
-            .behaviour_mut()
-            .gossip
-            .report_message_validation_result(&message_id, &source, acceptance);
+        if let Some(acceptance) = acceptance {
+            self.swarm
+                .behaviour_mut()
+                .gossip
+                .report_message_validation_result(&message_id, &source, acceptance);
+        }
         Ok(())
     }
 
     fn on_gossip_item(
         &mut self,
         source: PeerId,
+        message: MessageId,
         item: Item,
-    ) -> Result<MessageAcceptance, NetError> {
+    ) -> Result<(), NetError> {
         let now = self.clock.now();
         self.sample_clock(item.timestamp(), now);
         if let Some(peer) = self.peers.get_mut(&source)
@@ -872,16 +1277,15 @@ impl Node {
                     handshake.best_block_height.max(block.candidate.height);
             }
         }
-        let outcome = self.process(&item, source, true)?;
-        let added = self.settle(item, source, true, &outcome);
-        if added {
+        let from = Source::Gossip {
+            peer: source,
+            message,
+        };
+        let outcome = self.process(&item, &from)?;
+        if self.judge(item, from, outcome) {
             self.retry_waiting()?;
         }
-        Ok(match outcome {
-            Outcome::Added => MessageAcceptance::Accept,
-            Outcome::Invalid { .. } => MessageAcceptance::Reject,
-            _ => MessageAcceptance::Ignore,
-        })
+        Ok(())
     }
 
     fn on_gossip_transaction(&mut self, source: PeerId, data: &[u8]) -> MessageAcceptance {
@@ -1106,35 +1510,108 @@ impl Node {
             self.offence(peer);
             return;
         }
-        if headers.is_empty() {
-            return;
-        }
-        match check_headers(&self.chain, &headers, self.pow.as_mut()) {
-            Ok(ids) => {
-                self.stats.pow_checks += ids.len() as u64;
-                let wanted: Vec<Hash256> = ids
-                    .into_iter()
-                    .filter(|id| !self.requested.contains(id))
-                    .collect();
-                for chunk in wanted.chunks(MAX_BLOCKS_PER_REQUEST) {
-                    let chunk = chunk.to_vec();
-                    if self.send_request(
-                        peer,
-                        Request::Blocks(chunk.clone()),
-                        Pending::Blocks(chunk.clone()),
-                    ) {
-                        self.requested.extend(chunk);
-                    }
+        match check_headers_before_pow(&self.chain, &headers) {
+            Ok(jobs) if jobs.is_empty() => {}
+            Ok(jobs) => {
+                // The hashes are computed on the workers. Sync with this
+                // peer goes on once they are all back.
+                let batch = self.next_ticket;
+                let count = jobs.len();
+                for (index, job) in jobs.iter().enumerate() {
+                    self.check_pow(job.job.clone(), Check::Header { batch, index });
                 }
+                self.header_batches.insert(
+                    batch,
+                    HeaderBatch {
+                        peer,
+                        jobs,
+                        computed: vec![None; count],
+                        remaining: count,
+                        unavailable: false,
+                    },
+                );
+                self.headers_from = Some(peer);
             }
-            Err(HeaderError::ProofOfWorkTooWeak(_)) => self.ban(peer),
-            Err(HeaderError::ProofOfWorkUnavailable) => {}
             Err(_) => self.offence(peer),
         }
     }
 
+    /// One hash of a batch of headers came back.
+    fn on_header_hash(
+        &mut self,
+        batch: u64,
+        index: usize,
+        result: Option<Result<ComputedPow, sc_pow::randomx::RandomxError>>,
+    ) {
+        let Some(entry) = self.header_batches.get_mut(&batch) else {
+            return;
+        };
+        match result {
+            Some(Ok(computed)) => entry.computed[index] = Some(computed),
+            // Cancelled because the peer was banned, or not computable here.
+            Some(Err(_)) | None => entry.unavailable = true,
+        }
+        entry.remaining -= 1;
+        if entry.remaining > 0 {
+            return;
+        }
+        let entry = self
+            .header_batches
+            .remove(&batch)
+            .expect("the batch was just found");
+        if self.headers_from == Some(entry.peer) {
+            self.headers_from = None;
+        }
+        if entry.unavailable {
+            // A failure on this machine says nothing about the peer.
+            return;
+        }
+        let mut wanted = Vec::new();
+        for (job, computed) in entry.jobs.iter().zip(&entry.computed) {
+            let computed = computed.as_ref().expect("every hash is back");
+            if let Err(HeaderError::ProofOfWorkTooWeak(_)) =
+                header_pow_meets_block_difficulty(job, computed)
+            {
+                self.ban(entry.peer);
+                return;
+            }
+            // The block's own check uses this hash, so sync computes each
+            // block's hash once.
+            if self.verified_ahead.len() >= MAX_VERIFIED_AHEAD {
+                self.verified_ahead.clear();
+            }
+            self.verified_ahead.insert(job.id, *computed);
+            if !self.requested.contains(&job.id) {
+                wanted.push(job.id);
+            }
+        }
+        for chunk in wanted.chunks(MAX_BLOCKS_PER_REQUEST) {
+            let chunk = chunk.to_vec();
+            if self.send_request(
+                entry.peer,
+                Request::Blocks(chunk.clone()),
+                Pending::Blocks(chunk.clone()),
+            ) {
+                self.requested.extend(chunk);
+            }
+        }
+    }
+
+    /// Whether hashes from sync are still being checked. No new sync
+    /// request goes out until they are back, so that a slow machine is not
+    /// sent the same shares again before it has checked them.
+    fn sync_checks_pending(&self) -> bool {
+        self.checks.values().any(|check| match check {
+            Check::Item { source, .. } => matches!(source, Source::Sync { .. }),
+            Check::Header { .. } | Check::Ahead { .. } => true,
+        })
+    }
+
     /// Starts sync with a peer that is ahead, if none is running.
     fn maybe_sync(&mut self) {
+        if self.sync_checks_pending() {
+            return;
+        }
         let our_block = self.chain.best_block().height();
         let our_share = self.chain.best_share().height();
         if self.headers_from.is_none() && self.requested.is_empty() {
@@ -1182,7 +1659,10 @@ impl Node {
     /// Asks the peer with the highest best share for its newest shares, if
     /// no sync is running.
     fn check_recent_shares(&mut self) {
-        if self.headers_from.is_some() || self.share_chain_from.is_some() {
+        if self.headers_from.is_some()
+            || self.share_chain_from.is_some()
+            || self.sync_checks_pending()
+        {
             return;
         }
         let peer = self
@@ -1207,6 +1687,15 @@ impl Node {
     fn on_connected(&mut self, peer: PeerId, endpoint: ConnectedPoint, connection: ConnectionId) {
         let now = self.clock.now();
         if self.paused || self.bans.is_banned(&peer, now) {
+            let _ = self.swarm.disconnect_peer_id(peer);
+            return;
+        }
+        let remote = match &endpoint {
+            ConnectedPoint::Dialer { address, .. } => address,
+            ConnectedPoint::Listener { send_back_addr, .. } => send_back_addr,
+        };
+        if ip_of(remote).is_some_and(|ip| self.bans.is_address_banned(ip, now)) {
+            tracing::info!(%peer, "refused: its address is banned");
             let _ = self.swarm.disconnect_peer_id(peer);
             return;
         }
@@ -1250,7 +1739,12 @@ impl Node {
     }
 
     fn on_disconnected(&mut self, peer: PeerId) {
-        self.peers.remove(&peer);
+        if let Some(state) = self.peers.remove(&peer) {
+            if self.departed.len() >= MAX_DEPARTED {
+                self.departed.pop_front();
+            }
+            self.departed.push_back((peer, state.address));
+        }
         if self.headers_from == Some(peer) {
             self.headers_from = None;
         }
@@ -1299,6 +1793,9 @@ impl Node {
                 .dialable(self.ticks)
                 .into_iter()
                 .filter(|address| !self.is_in_use(address))
+                .filter(|address| {
+                    ip_of(address).is_none_or(|ip| !self.bans.is_address_banned(ip, now))
+                })
                 .take(free)
                 .collect();
             for address in candidates {
@@ -1363,8 +1860,8 @@ impl Node {
             .waiting
             .iter()
             .filter_map(|entry| {
-                self.missing_for(&entry.item)
-                    .map(|missing| (missing, entry.from))
+                let peer = entry.source.peer()?;
+                self.missing_for(&entry.item).map(|missing| (missing, peer))
             })
             .collect();
         for (missing, from) in needs {
@@ -1383,7 +1880,7 @@ impl Node {
     fn missing_for(&self, item: &Item) -> Option<Missing> {
         let now = self.clock.now();
         let result = match item {
-            Item::Share(share) => self.chain.precheck_share(share, now),
+            Item::Share(share) => self.chain.precheck_share(share, now).map(|_| ()),
             Item::Block(block) => match self.chain.precheck_block(block, now) {
                 Err(BlockError::Share(error)) => Err(error),
                 _ => Ok(()),
@@ -1408,7 +1905,12 @@ impl Node {
         let bans: Vec<(Vec<u8>, Vec<u8>)> = self
             .bans
             .records()
-            .map(|(peer, record)| (peer.to_bytes(), sc_primitives::encode(&record)))
+            .map(|(target, record)| {
+                (
+                    sc_primitives::encode(target),
+                    sc_primitives::encode(&record),
+                )
+            })
             .collect();
         self.chain.storage().save_bans(&bans)?;
         self.peers_dirty = false;
@@ -1469,12 +1971,21 @@ impl Node {
         Ok(())
     }
 
-    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) -> Result<(), NetError> {
+    async fn run(
+        mut self,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut pow_done: mpsc::UnboundedReceiver<PowDone>,
+    ) -> Result<(), NetError> {
         let mut tick = tokio::time::interval(self.config.tick);
         let result = loop {
             tokio::select! {
                 event = self.swarm.select_next_some() => {
                     if let Err(error) = self.on_swarm_event(event) {
+                        break Err(error);
+                    }
+                }
+                Some(done) = pow_done.recv() => {
+                    if let Err(error) = self.on_pow_done(done) {
                         break Err(error);
                     }
                 }
@@ -1505,6 +2016,9 @@ fn share_error_outcome(error: &ShareError) -> Outcome {
         ShareError::TimestampTooFarAhead { .. } => Outcome::Ignored,
         // A failure on this machine says nothing about the share.
         ShareError::ProofOfWorkUnavailable(_) => Outcome::Ignored,
+        // A hash computed ahead under a key this node guessed wrong: its
+        // own mistake, not the sender's.
+        ShareError::ProofOfWorkForAnotherShare => Outcome::Ignored,
         ShareError::ProofOfWorkTooWeak => Outcome::Invalid { pow: true },
         _ => Outcome::Invalid { pow: false },
     }
@@ -1554,11 +2068,11 @@ pub struct NodeHandle {
 /// Starts a node on a thread of its own and returns once it accepts
 /// connections.
 ///
-/// `pow` builds the proof-of-work checker on the node's thread: the RandomX
+/// `pow` builds a proof-of-work checker on each worker thread: a RandomX
 /// verifier in `scarecrowd`, and a stand-in in tests.
 pub fn start(
     config: Config,
-    pow: Box<dyn FnOnce() -> Box<dyn ProofOfWork> + Send>,
+    pow: PowFactory,
     clock: Arc<dyn Clock>,
 ) -> Result<NodeHandle, NetError> {
     let (commands, receiver) = mpsc::unbounded_channel();
@@ -1577,12 +2091,15 @@ pub fn start(
                 }
             };
             runtime.block_on(async move {
+                let (done, pow_done) = mpsc::unbounded_channel();
                 let setup = (|| {
                     let chain = match &config.data_dir {
                         Some(dir) => Chain::open(Box::new(NativeRuntime), dir)?,
                         None => Chain::new(Box::new(NativeRuntime)),
                     };
-                    Node::new(config, chain, pow(), clock)
+                    let workers = PowPool::start(config.pow_workers, pow, done)
+                        .map_err(|error| NetError::Transport(error.to_string()))?;
+                    Node::new(config, chain, workers, clock)
                 })();
                 let mut node = match setup {
                     Ok(node) => node,
@@ -1606,7 +2123,7 @@ pub fn start(
                     }
                 };
                 let _ = ready.send(Ok((node.peer_id(), address)));
-                node.run(receiver).await
+                node.run(receiver, pow_done).await
             })
         })
         .map_err(|error| NetError::Transport(error.to_string()))?;

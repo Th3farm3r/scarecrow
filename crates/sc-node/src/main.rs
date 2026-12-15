@@ -10,30 +10,36 @@
 //!   stored. The default is `.scarecrow/testnet` in the home directory.
 //! - `--seed <address>`: a seed peer, as a multiaddress such as
 //!   `/ip4/192.0.2.1/tcp/28280`. May be repeated.
+//! - `--listen <ip:port>`: an address to accept peers on, such as
+//!   `0.0.0.0:28280` or `[::]:28280`. May be repeated. The default is port
+//!   28280 on every IPv4 interface.
 
 #![forbid(unsafe_code)]
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use sc_net::{Config, Multiaddr, SystemClock, start};
-use sc_pow::{ProofOfWork, Verifier, self_test};
+use sc_pow::{ProofOfWork, SharedCaches, Verifier, self_test};
 
-const USAGE: &str =
-    "usage: scarecrowd [--network testnet] [--data-dir <path>] [--seed <address>]...";
+const USAGE: &str = "usage: scarecrowd [--network testnet] [--data-dir <path>] \
+                     [--seed <address>]... [--listen <ip:port>]...";
 
 /// The options given on the command line.
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
     data_dir: Option<PathBuf>,
     seeds: Vec<Multiaddr>,
+    listen: Vec<Multiaddr>,
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut options = Options {
         data_dir: None,
         seeds: Vec::new(),
+        listen: Vec::new(),
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -55,12 +61,30 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
                     .map_err(|_| format!("{seed} is not a multiaddress"))?;
                 options.seeds.push(address);
             }
+            "--listen" => {
+                let text = value("--listen")?;
+                let address = text
+                    .parse::<SocketAddr>()
+                    .map_err(|_| format!("{text} is not an ip:port address"))?;
+                options.listen.push(listen_address(address));
+            }
             "--version" => return Err(format!("scarecrowd {}", env!("CARGO_PKG_VERSION"))),
             "--help" | "-h" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
     }
     Ok(options)
+}
+
+/// The multiaddress for a TCP socket address.
+fn listen_address(address: SocketAddr) -> Multiaddr {
+    let ip = match address {
+        SocketAddr::V4(v4) => format!("/ip4/{}", v4.ip()),
+        SocketAddr::V6(v6) => format!("/ip6/{}", v6.ip()),
+    };
+    format!("{ip}/tcp/{}", address.port())
+        .parse()
+        .expect("an IP address and a port make a multiaddress")
 }
 
 fn default_data_dir() -> Option<PathBuf> {
@@ -90,8 +114,15 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let config = Config::testnet(Some(data_dir), options.seeds);
-    let pow = Box::new(|| Box::new(Verifier::default()) as Box<dyn ProofOfWork>);
+    let mut config = Config::testnet(Some(data_dir), options.seeds);
+    if !options.listen.is_empty() {
+        config.listen = options.listen;
+    }
+    // The workers share one RandomX cache per key: 256 MB each, whatever
+    // the number of workers.
+    let caches = SharedCaches::new();
+    let pow: sc_net::PowFactory =
+        Arc::new(move || Box::new(Verifier::sharing(caches.clone())) as Box<dyn ProofOfWork>);
     let handle = match start(config, pow, Arc::new(SystemClock)) {
         Ok(handle) => handle,
         Err(error) => {
@@ -137,6 +168,26 @@ mod tests {
         .unwrap();
         assert_eq!(options.data_dir, Some(PathBuf::from("node-a")));
         assert_eq!(options.seeds.len(), 2);
+    }
+
+    #[test]
+    fn listen_addresses_are_read_as_ip_and_port() {
+        let options = parse(args(&[
+            "--listen",
+            "127.0.0.1:28290",
+            "--listen",
+            "[::1]:28291",
+        ]))
+        .unwrap();
+        assert_eq!(
+            options.listen,
+            vec![
+                "/ip4/127.0.0.1/tcp/28290".parse::<Multiaddr>().unwrap(),
+                "/ip6/::1/tcp/28291".parse::<Multiaddr>().unwrap(),
+            ]
+        );
+        assert!(parse(args(&["--listen", "/ip4/127.0.0.1/tcp/1"])).is_err());
+        assert!(parse(args(&["--listen", "localhost:1"])).is_err());
     }
 
     #[test]

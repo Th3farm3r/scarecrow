@@ -20,8 +20,8 @@ use sc_pow::ProofOfWork;
 use sc_primitives::constants::SHARE_PRUNE_AFTER_SECS;
 use sc_primitives::{Block, Hash256, Network, Share};
 use sc_sharechain::{
-    PrunePlan, Retention, ShareError, ShareStore, StoredShare, check_share, precheck_share,
-    rules as share_rules,
+    ComputedPow, PowJob, PrunePlan, Retention, ShareError, ShareStore, StoredShare, check_share,
+    check_share_with_pow, precheck_share, rules as share_rules,
 };
 
 use crate::block_index::{BlockIndex, StoredBlock};
@@ -62,6 +62,16 @@ impl From<StorageError> for ChainError {
     fn from(error: StorageError) -> ChainError {
         ChainError::Storage(error)
     }
+}
+
+/// Where a share's proof-of-work hash comes from.
+enum PowSource<'a> {
+    /// Compute it now.
+    Compute(&'a mut dyn ProofOfWork),
+    /// Computed beforehand from the share's job.
+    Computed(&'a ComputedPow),
+    /// The share is held already, with its hash.
+    AlreadyHeld,
 }
 
 fn corrupt(what: impl fmt::Display) -> StorageError {
@@ -317,29 +327,37 @@ impl Chain {
         Ok(after)
     }
 
-    /// Runs every share rule on a share except the proof of work, and
-    /// changes nothing. The network runs it before it spends a proof-of-work
-    /// check on a share it did not ask for. A share this node already holds
-    /// passes.
-    pub fn precheck_share(&self, share: &Share, now: u64) -> Result<(), ShareError> {
+    /// Runs every share rule on a share that needs no proof-of-work hash,
+    /// and changes nothing. Returns the hash the share still needs, or
+    /// `None` if this node already holds the share. The network runs it
+    /// before it spends a proof-of-work check on a share.
+    pub fn precheck_share(&self, share: &Share, now: u64) -> Result<Option<PowJob>, ShareError> {
         if self.shares.contains(&share_id(&share.header)) {
-            return Ok(());
+            return Ok(None);
         }
-        precheck_share(&self.shares, &self.blocks, self.network, share, now).map(|_| ())
+        precheck_share(&self.shares, &self.blocks, self.network, share, now)
+            .map(|prechecked| Some(prechecked.into_job()))
     }
 
     /// Runs the checks of [`Chain::precheck_share`] on a block's share, and
-    /// the size limit on the block, and changes nothing. A block this node
-    /// already holds passes.
-    pub fn precheck_block(&self, block: &Block, now: u64) -> Result<(), BlockError> {
-        if self.blocks.get(&share_id(&block.share_header)).is_some() {
-            return Ok(());
+    /// the size limit on the block, and changes nothing. Returns the hash
+    /// the block still needs, or `None` if this node already holds the
+    /// block.
+    pub fn precheck_block(&self, block: &Block, now: u64) -> Result<Option<PowJob>, BlockError> {
+        let id = share_id(&block.share_header);
+        if self.blocks.get(&id).is_some() {
+            return Ok(None);
         }
         block_rules::block_is_within_the_size_limit(block)?;
         let share = Share {
             header: block.share_header.clone(),
             candidate: block.candidate.clone(),
         };
+        if self.shares.contains(&id) {
+            // The share is held but the block is not: it still needs the
+            // hash, which the share store kept.
+            return Ok(None);
+        }
         self.precheck_share(&share, now).map_err(BlockError::Share)
     }
 
@@ -354,12 +372,46 @@ impl Chain {
         now: u64,
         pow: &mut dyn ProofOfWork,
     ) -> Result<Hash256, ChainError> {
+        self.add_share_from(share, now, PowSource::Compute(pow))
+    }
+
+    /// Adds a share as [`Chain::add_share`] does, with a proof-of-work hash
+    /// computed beforehand from the job [`Chain::precheck_share`] returned.
+    pub fn add_share_with_pow(
+        &mut self,
+        share: &Share,
+        now: u64,
+        computed: &ComputedPow,
+    ) -> Result<Hash256, ChainError> {
+        self.add_share_from(share, now, PowSource::Computed(computed))
+    }
+
+    fn add_share_from(
+        &mut self,
+        share: &Share,
+        now: u64,
+        pow: PowSource<'_>,
+    ) -> Result<Hash256, ChainError> {
         let id = share_id(&share.header);
         if self.shares.contains(&id) {
             return Ok(id);
         }
-        let checked = check_share(&self.shares, &self.blocks, self.network, share, now, pow)
-            .map_err(ChainError::Share)?;
+        let checked = match pow {
+            PowSource::Compute(pow) => {
+                check_share(&self.shares, &self.blocks, self.network, share, now, pow)
+            }
+            PowSource::Computed(computed) => check_share_with_pow(
+                &self.shares,
+                &self.blocks,
+                self.network,
+                share,
+                now,
+                computed,
+            ),
+            // A share not held has no hash to reuse.
+            PowSource::AlreadyHeld => Err(ShareError::ProofOfWorkForAnotherShare),
+        }
+        .map_err(ChainError::Share)?;
         let stored = self.shares.insert(checked);
         self.retention.note(stored);
         let record = stored
@@ -388,6 +440,32 @@ impl Chain {
         now: u64,
         pow: &mut dyn ProofOfWork,
     ) -> Result<Hash256, ChainError> {
+        self.add_block_from(block, now, PowSource::Compute(pow))
+    }
+
+    /// Adds a block as [`Chain::add_block`] does, with its share's
+    /// proof-of-work hash computed beforehand from the job
+    /// [`Chain::precheck_block`] returned. When the block's share is already
+    /// held, `computed` may be `None`.
+    pub fn add_block_with_pow(
+        &mut self,
+        block: &Block,
+        now: u64,
+        computed: Option<&ComputedPow>,
+    ) -> Result<Hash256, ChainError> {
+        let source = match computed {
+            Some(computed) => PowSource::Computed(computed),
+            None => PowSource::AlreadyHeld,
+        };
+        self.add_block_from(block, now, source)
+    }
+
+    fn add_block_from(
+        &mut self,
+        block: &Block,
+        now: u64,
+        pow: PowSource<'_>,
+    ) -> Result<Hash256, ChainError> {
         let id = share_id(&block.share_header);
         if self.blocks.get(&id).is_some() {
             return Ok(id);
@@ -406,11 +484,17 @@ impl Chain {
             header: header.clone(),
             candidate: candidate.clone(),
         };
-        self.add_share(&share, now, pow)
-            .map_err(|error| match error {
-                ChainError::Share(error) => invalid(BlockError::Share(error)),
-                other => other,
-            })?;
+        let added = match pow {
+            PowSource::AlreadyHeld if self.shares.contains(&id) => Ok(id),
+            PowSource::AlreadyHeld => {
+                Err(ChainError::Share(ShareError::ProofOfWorkForAnotherShare))
+            }
+            pow => self.add_share_from(&share, now, pow),
+        };
+        added.map_err(|error| match error {
+            ChainError::Share(error) => invalid(BlockError::Share(error)),
+            other => other,
+        })?;
         let stored_share = self.shares.get(&id).expect("the share was just added");
         let pow_hash = stored_share
             .pow_hash()

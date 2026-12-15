@@ -3,6 +3,7 @@
 //! offences and its proof-of-work budget.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use libp2p::swarm::ConnectionId;
@@ -132,64 +133,142 @@ impl AddressBook {
     }
 }
 
-/// What the node stores about a banned peer.
+/// What the node stores about a ban.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct BanRecord {
     /// When the ban ends, by the node's clock.
     pub until: u64,
 }
 
-/// The peers the node has banned, by peer ID.
+/// What a ban covers: a peer ID, or the address it came from.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, BorshSerialize, BorshDeserialize)]
+pub enum BanTarget {
+    /// A peer ID, as its bytes.
+    Peer(Vec<u8>),
+    /// An IPv4 address.
+    Ipv4([u8; 4]),
+    /// The first 64 bits of an IPv6 address: one network, as an ISP
+    /// usually gives a customer at least that much.
+    Ipv6Prefix([u8; 8]),
+}
+
+impl BanTarget {
+    /// The target for a peer ID.
+    pub fn peer(peer: &PeerId) -> BanTarget {
+        BanTarget::Peer(peer.to_bytes())
+    }
+
+    /// The target for an IP address, or `None` for a loopback address,
+    /// which is never banned: every node on one machine shares it. An
+    /// IPv4 address written as IPv6 counts as IPv4.
+    pub fn address(ip: IpAddr) -> Option<BanTarget> {
+        let ip = ip.to_canonical();
+        if ip.is_loopback() {
+            return None;
+        }
+        Some(match ip {
+            IpAddr::V4(ip) => BanTarget::Ipv4(ip.octets()),
+            IpAddr::V6(ip) => {
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&ip.octets()[..8]);
+                BanTarget::Ipv6Prefix(prefix)
+            }
+        })
+    }
+}
+
+/// The node's bans, by peer ID and by address.
 ///
-/// A ban holds a peer ID, not an address: nodes behind one address, or on
-/// one machine, are not banned together. A peer that makes a new identity
-/// is a new peer.
+/// A node takes a new peer ID at every start, so a ban on the peer ID alone
+/// would end at a restart. A ban therefore also covers the address the peer
+/// came from: its IPv4 address, or its IPv6 /64 prefix. Loopback addresses
+/// are never banned by address.
 #[derive(Clone, Debug, Default)]
 pub struct Bans {
-    bans: BTreeMap<PeerId, u64>,
+    bans: BTreeMap<BanTarget, u64>,
 }
 
 impl Bans {
     /// The stored bans.
-    pub fn new(stored: Vec<(PeerId, BanRecord)>) -> Bans {
+    pub fn new(stored: Vec<(BanTarget, BanRecord)>) -> Bans {
         Bans {
             bans: stored
                 .into_iter()
-                .map(|(peer, record)| (peer, record.until))
+                .map(|(target, record)| (target, record.until))
                 .collect(),
         }
     }
 
-    /// Bans a peer for [`BAN_SECONDS`].
-    pub fn ban(&mut self, peer: PeerId, now: u64) {
-        self.bans.insert(peer, now.saturating_add(BAN_SECONDS));
+    /// Bans a peer, and the address it came from, for [`BAN_SECONDS`].
+    pub fn ban(&mut self, peer: &PeerId, address: Option<IpAddr>, now: u64) {
+        let until = now.saturating_add(BAN_SECONDS);
+        self.bans.insert(BanTarget::peer(peer), until);
+        if let Some(target) = address.and_then(BanTarget::address) {
+            self.bans.insert(target, until);
+        }
     }
 
-    /// Whether a peer is banned now.
+    /// Whether a peer ID is banned now.
     pub fn is_banned(&self, peer: &PeerId, now: u64) -> bool {
-        self.bans.get(peer).is_some_and(|until| *until > now)
+        self.is_target_banned(&BanTarget::peer(peer), now)
     }
 
-    /// Forgets bans that have ended, and returns the peers they held.
+    /// Whether an address is banned now.
+    pub fn is_address_banned(&self, ip: IpAddr, now: u64) -> bool {
+        BanTarget::address(ip).is_some_and(|target| self.is_target_banned(&target, now))
+    }
+
+    fn is_target_banned(&self, target: &BanTarget, now: u64) -> bool {
+        self.bans.get(target).is_some_and(|until| *until > now)
+    }
+
+    /// Forgets bans that have ended, and returns the peer IDs they held.
     pub fn expire(&mut self, now: u64) -> Vec<PeerId> {
-        let ended: Vec<PeerId> = self
+        let ended: Vec<BanTarget> = self
             .bans
             .iter()
             .filter(|(_, until)| **until <= now)
-            .map(|(peer, _)| *peer)
+            .map(|(target, _)| target.clone())
             .collect();
-        for peer in &ended {
-            self.bans.remove(peer);
+        let mut peers = Vec::new();
+        for target in ended {
+            self.bans.remove(&target);
+            if let BanTarget::Peer(bytes) = target
+                && let Ok(peer) = PeerId::from_bytes(&bytes)
+            {
+                peers.push(peer);
+            }
         }
-        ended
+        peers
+    }
+
+    /// The peer IDs banned now.
+    pub fn banned_peers(&self, now: u64) -> Vec<PeerId> {
+        self.bans
+            .iter()
+            .filter(|(_, until)| **until > now)
+            .filter_map(|(target, _)| match target {
+                BanTarget::Peer(bytes) => PeerId::from_bytes(bytes).ok(),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Every ban, for storage.
-    pub fn records(&self) -> impl Iterator<Item = (&PeerId, BanRecord)> {
+    pub fn records(&self) -> impl Iterator<Item = (&BanTarget, BanRecord)> {
         self.bans
             .iter()
-            .map(|(peer, until)| (peer, BanRecord { until: *until }))
+            .map(|(target, until)| (target, BanRecord { until: *until }))
     }
+}
+
+/// The IP address in a multiaddress, if it has one.
+pub fn ip_of(address: &Multiaddr) -> Option<IpAddr> {
+    address.iter().find_map(|protocol| match protocol {
+        libp2p::multiaddr::Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
+        libp2p::multiaddr::Protocol::Ip6(ip) => Some(IpAddr::V6(ip)),
+        _ => None,
+    })
 }
 
 /// A peer's budget of proof-of-work checks for shares and blocks the node
@@ -272,11 +351,48 @@ mod tests {
     fn a_ban_lasts_24_hours() {
         let peer = PeerId::random();
         let mut bans = Bans::new(Vec::new());
-        bans.ban(peer, 1_000);
+        bans.ban(&peer, None, 1_000);
         assert!(bans.is_banned(&peer, 1_000 + BAN_SECONDS - 1));
         assert!(!bans.is_banned(&peer, 1_000 + BAN_SECONDS));
         assert_eq!(bans.expire(1_000 + BAN_SECONDS), vec![peer]);
         assert_eq!(bans.records().count(), 0);
+    }
+
+    #[test]
+    fn a_ban_covers_the_ipv4_address_the_peer_came_from() {
+        let mut bans = Bans::new(Vec::new());
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        bans.ban(&PeerId::random(), Some(ip), 1_000);
+        assert!(bans.is_address_banned(ip, 1_001));
+        // Written as IPv6, it is the same address.
+        assert!(bans.is_address_banned("::ffff:192.0.2.7".parse().unwrap(), 1_001));
+        assert!(!bans.is_address_banned("192.0.2.8".parse().unwrap(), 1_001));
+        assert!(!bans.is_address_banned(ip, 1_000 + BAN_SECONDS));
+    }
+
+    #[test]
+    fn a_ban_covers_the_ipv6_slash_64_the_peer_came_from() {
+        let mut bans = Bans::new(Vec::new());
+        bans.ban(
+            &PeerId::random(),
+            Some("2001:db8:1:2::5".parse().unwrap()),
+            1_000,
+        );
+        assert!(bans.is_address_banned("2001:db8:1:2:ffff::9".parse().unwrap(), 1_001));
+        assert!(!bans.is_address_banned("2001:db8:1:3::5".parse().unwrap(), 1_001));
+    }
+
+    #[test]
+    fn a_loopback_address_is_never_banned() {
+        let mut bans = Bans::new(Vec::new());
+        let peer = PeerId::random();
+        bans.ban(&peer, Some("127.0.0.1".parse().unwrap()), 1_000);
+        bans.ban(&PeerId::random(), Some("::1".parse().unwrap()), 1_000);
+        assert!(!bans.is_address_banned("127.0.0.1".parse().unwrap(), 1_001));
+        assert!(!bans.is_address_banned("127.0.0.2".parse().unwrap(), 1_001));
+        assert!(!bans.is_address_banned("::1".parse().unwrap(), 1_001));
+        // The peer ID is banned all the same.
+        assert!(bans.is_banned(&peer, 1_001));
     }
 
     #[test]

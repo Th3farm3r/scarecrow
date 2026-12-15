@@ -152,11 +152,11 @@ fn a_wrong_block_difficulty_is_rejected() {
 }
 
 #[test]
-fn the_candidate_may_build_on_any_known_block() {
-    // A second known block, lower than the first. Nothing says it is the tip
-    // or on the best chain.
+fn the_candidate_may_build_on_any_known_block_on_its_share_chain() {
+    // A second known block, whose share is the parent: lower than the
+    // first block's height here, and not the tip of anything.
     let (mut world, ids) = world_with_chain(1);
-    let other = Hash256([0xb2; 32]);
+    let other = ids[1];
     world.blocks.0.insert(
         other,
         sc_sharechain::PrevBlock {
@@ -173,6 +173,88 @@ fn the_candidate_may_build_on_any_known_block() {
     assert!(world.check(&share).is_ok());
     // The hash is computed under the key of the block the candidate names.
     assert_eq!(world.pow.last_key, Some(Hash256([0x4c; 32])));
+}
+
+#[test]
+fn a_candidate_on_a_known_block_off_the_share_chain_is_rejected_after_the_hash() {
+    // A known block whose share is not an ancestor of the new share.
+    let (mut world, ids) = world_with_chain(2);
+    let side = world.child_of(&ids[1], miner(3), START + 15);
+    let checked = world.check(&side).unwrap();
+    let side = *checked.id();
+    world.store.insert(checked);
+    world.blocks.0.insert(
+        side,
+        sc_sharechain::PrevBlock {
+            height: 2,
+            next_block_difficulty: 777,
+            randomx_key: Hash256([0x4c; 32]),
+        },
+    );
+    let mut share = world.child_of(&ids[2], miner(2), START + 30);
+    share.candidate.prev_block = side;
+    share.candidate.height = 3;
+    share.candidate.block_difficulty = 777;
+    seal(&mut share);
+    let hashes = world.pow.hashes;
+    assert_eq!(
+        world.check(&share).map(|_| ()),
+        Err(ShareError::PrevBlockNotOnShareChain(side))
+    );
+    // The rule walks the chain, so it ran only after the proof of work.
+    assert_eq!(world.pow.hashes, hashes + 1);
+}
+
+#[test]
+fn a_hash_computed_for_another_share_is_not_accepted() {
+    let (mut world, ids) = world_with_chain(1);
+    let share = world.child_of(&ids[1], miner(2), START + 20);
+    let other = world.child_of(&ids[1], miner(3), START + 21);
+    let job_for_other = sc_sharechain::precheck_share(
+        &world.store,
+        &world.blocks,
+        sc_primitives::Network::Testnet,
+        &other,
+        world.now,
+    )
+    .unwrap()
+    .into_job();
+    let computed = job_for_other.run(&mut world.pow).unwrap();
+    assert_eq!(
+        sc_sharechain::check_share_with_pow(
+            &world.store,
+            &world.blocks,
+            sc_primitives::Network::Testnet,
+            &share,
+            world.now,
+            &computed,
+        )
+        .map(|_| ()),
+        Err(ShareError::ProofOfWorkForAnotherShare)
+    );
+    // With its own hash the same share passes.
+    let own = sc_sharechain::precheck_share(
+        &world.store,
+        &world.blocks,
+        sc_primitives::Network::Testnet,
+        &share,
+        world.now,
+    )
+    .unwrap()
+    .into_job()
+    .run(&mut world.pow)
+    .unwrap();
+    assert!(
+        sc_sharechain::check_share_with_pow(
+            &world.store,
+            &world.blocks,
+            sc_primitives::Network::Testnet,
+            &share,
+            world.now,
+            &own,
+        )
+        .is_ok()
+    );
 }
 
 // --- Rule 2: difficulty and proof of work ------------------------------------------

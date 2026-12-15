@@ -52,8 +52,8 @@ pub type StoredBan = (Vec<u8>, Vec<u8>);
 pub const DATABASE_FILE: &str = "chain.redb";
 
 /// The storage format this code writes. A database in another format is
-/// refused.
-pub const STORAGE_FORMAT: u32 = 2;
+/// refused. Format 3 stores bans by peer ID and by address.
+pub const STORAGE_FORMAT: u32 = 3;
 
 /// How many of the newest blocks of the best chain keep their state
 /// reachable without a replay from genesis.

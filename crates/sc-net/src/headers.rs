@@ -16,6 +16,7 @@ use sc_pow::{ProofOfWork, meets_difficulty, randomx_key_height};
 use sc_primitives::constants::BLOCK_DIFFICULTY_WINDOW;
 use sc_primitives::{Hash256, Share};
 use sc_sharechain::rules::commitment_matches_candidate;
+use sc_sharechain::{ComputedPow, PowJob};
 
 /// Why a batch of headers was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,13 +111,28 @@ pub fn headers_after(chain: &Chain, locator: &[Hash256], max: u16) -> Vec<Share>
     headers
 }
 
-/// Checks a batch of headers, oldest first, and returns the IDs of those
-/// this node does not have yet. Headers it already has are skipped.
-pub fn check_headers(
+/// One new header whose proof of work is still to be checked.
+#[derive(Clone, Debug)]
+pub struct HeaderJob {
+    /// The block's ID.
+    pub id: Hash256,
+    /// The hash to compute, under the key the block's height requires.
+    pub job: PowJob,
+    /// The difficulty the hash must meet.
+    pub block_difficulty: u128,
+}
+
+/// Checks a batch of headers, oldest first, on everything but their proof of
+/// work, and returns a job for each header this node does not have yet.
+/// Headers it already has are skipped.
+///
+/// The checks are linkage, the candidate commitment, and the block
+/// difficulty from LWMA-1 over the headers so far. Each costs a lookup or
+/// two, so a batch costs almost nothing before its hashes are computed.
+pub fn check_headers_before_pow(
     chain: &Chain,
     headers: &[Share],
-    pow: &mut dyn ProofOfWork,
-) -> Result<Vec<Hash256>, HeaderError> {
+) -> Result<Vec<HeaderJob>, HeaderError> {
     let new: Vec<&Share> = headers
         .iter()
         .skip_while(|header| chain.blocks().get(&share_id(&header.header)).is_some())
@@ -134,7 +150,7 @@ pub fn check_headers(
     let mut window = chain.blocks().difficulty_window(start);
     let mut previous_id = *start.id();
     let mut previous_height = start.height();
-    let mut ids = Vec::new();
+    let mut jobs = Vec::new();
     for header in new {
         let id = share_id(&header.header);
         let candidate = &header.candidate;
@@ -159,12 +175,11 @@ pub fn check_headers(
             .ancestor_at_height(start.id(), key_height)
             .ok_or(HeaderError::KeyUnknown(id))?
             .id();
-        let pow_hash = pow
-            .pow_hash(&key, &header.header)
-            .map_err(|_| HeaderError::ProofOfWorkUnavailable)?;
-        if !meets_difficulty(&pow_hash, candidate.block_difficulty) {
-            return Err(HeaderError::ProofOfWorkTooWeak(id));
-        }
+        jobs.push(HeaderJob {
+            id,
+            job: PowJob::for_header(&header.header, key),
+            block_difficulty: candidate.block_difficulty,
+        });
 
         window.push(WindowEntry {
             timestamp: header.header.timestamp,
@@ -175,7 +190,39 @@ pub fn check_headers(
         }
         previous_id = id;
         previous_height = candidate.height;
-        ids.push(id);
+    }
+    Ok(jobs)
+}
+
+/// The last check on a header: its proof-of-work hash meets the block
+/// difficulty.
+pub fn header_pow_meets_block_difficulty(
+    job: &HeaderJob,
+    computed: &ComputedPow,
+) -> Result<(), HeaderError> {
+    if computed.share_id() != &job.id || !meets_difficulty(computed.hash(), job.block_difficulty) {
+        return Err(HeaderError::ProofOfWorkTooWeak(job.id));
+    }
+    Ok(())
+}
+
+/// Checks a batch of headers, oldest first, and returns the IDs of those
+/// this node does not have yet: [`check_headers_before_pow`], then each
+/// hash, computed here with `pow`.
+pub fn check_headers(
+    chain: &Chain,
+    headers: &[Share],
+    pow: &mut dyn ProofOfWork,
+) -> Result<Vec<Hash256>, HeaderError> {
+    let jobs = check_headers_before_pow(chain, headers)?;
+    let mut ids = Vec::new();
+    for job in jobs {
+        let computed = job
+            .job
+            .run(pow)
+            .map_err(|_| HeaderError::ProofOfWorkUnavailable)?;
+        header_pow_meets_block_difficulty(&job, &computed)?;
+        ids.push(job.id);
     }
     Ok(ids)
 }

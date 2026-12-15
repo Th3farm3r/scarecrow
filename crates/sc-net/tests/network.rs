@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{ALICE, BOB, CAROL, Net};
+use std::time::{Duration, Instant};
+
+use common::{ALICE, BOB, CAROL, Net, local_config, wait_until};
 use sc_chain::state_root::state_root;
 use sc_primitives::Hash256;
 
@@ -241,12 +243,13 @@ fn a_new_node_syncs_from_genesis_past_the_pruning_limit_and_reaches_the_same_tip
     let orphan = net.call(0, |node| {
         let chain = node.chain();
         let tip = chain.best_share();
-        let deep = *chain
+        let deep = chain
             .shares()
             .ancestor_at_height(tip.id(), tip.height() - 5)
-            .unwrap()
-            .id();
-        (deep, *chain.best_block().id())
+            .unwrap();
+        // Its candidate must build on a block on its own share chain: the
+        // one `deep`'s candidate named.
+        (*deep.id(), deep.share().candidate.prev_block)
     });
     let now = sc_net::Clock::now(net.clock.as_ref());
     let orphan_id = net.call(0, move |node| {
@@ -269,6 +272,7 @@ fn a_new_node_syncs_from_genesis_past_the_pruning_limit_and_reaches_the_same_tip
         node.submit_share(sc_primitives::Share { header, candidate })
             .unwrap()
     });
+    net.wait_for_share(&[0], orphan_id);
     net.mine_blocks(1, *BOB, 3, &all);
 
     // A week passes, and mining goes on.
@@ -292,4 +296,150 @@ fn a_new_node_syncs_from_genesis_past_the_pruning_limit_and_reaches_the_same_tip
     assert_eq!(best_chain(&net, newcomer), best_chain(&net, 0));
     let roots = |index: usize| net.call(index, |node| state_root(node.chain().best_state()));
     assert_eq!(roots(newcomer), roots(0));
+}
+
+#[test]
+fn a_node_stays_connected_to_its_peers_while_it_checks_a_long_run_of_shares_during_sync() {
+    let mut net = Net::start(2);
+    net.wait_fully_connected(&[0, 1]);
+    net.mine_blocks(0, *ALICE, 15, &[0, 1]);
+    let shares = net.call(0, |node| node.chain().best_share().height());
+
+    // A slow newcomer: each check takes 100 ms, eight times a RandomX hash
+    // in light mode on a desktop, and it has two worker threads.
+    let mut config = local_config(vec![net.address_of(0), net.address_of(1)]);
+    config.pow_workers = 2;
+    let newcomer =
+        net.add_node_with_pow(config, common::SlowPow::factory(Duration::from_millis(100)));
+    let peers = [net.node(0).peer_id(), net.node(1).peer_id()];
+    wait_until(30, "the newcomer connects", || {
+        let connected = net.call(newcomer, |node| node.connected_peers());
+        peers.iter().all(|peer| connected.contains(peer))
+    });
+
+    // While it syncs, it answers at once and keeps both peers.
+    let target = net.best_share(0);
+    let mut slowest = Duration::ZERO;
+    let mut busy_samples = 0;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let asked = Instant::now();
+        let (connected, has_tip, checking) = net.call(newcomer, move |node| {
+            (
+                node.connected_peers(),
+                node.chain().shares().contains(&target),
+                node.checks_in_progress(),
+            )
+        });
+        slowest = slowest.max(asked.elapsed());
+        if checking > 0 {
+            busy_samples += 1;
+        }
+        assert!(
+            peers.iter().all(|peer| connected.contains(peer)),
+            "the newcomer lost a peer during sync"
+        );
+        if has_tip {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let report = net.call(newcomer, |node| {
+                format!(
+                    "share {} block {} stats {:?} checking {}",
+                    node.chain().best_share().height(),
+                    node.chain().best_block().height(),
+                    node.stats(),
+                    node.checks_in_progress()
+                )
+            });
+            panic!("timed out waiting for sync: {report}, tip at {shares}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    net.wait_agree(&[0, 1, newcomer], 30);
+    let checked = net.call(newcomer, |node| node.stats().pow_checks);
+    assert!(
+        checked >= shares,
+        "the newcomer checked {checked} hashes for {shares} shares"
+    );
+    // Checking took about nine seconds, and the node was seen at it, yet it
+    // answered every question within a second. A node that checked even
+    // one batch of shares on its event loop would take seconds to answer.
+    assert!(
+        busy_samples >= 5,
+        "the node was seen checking {busy_samples} times"
+    );
+    assert!(
+        slowest < Duration::from_secs(1),
+        "the node took {slowest:?} to answer while it checked shares"
+    );
+}
+
+#[test]
+fn a_transaction_in_a_block_undone_by_a_reorganization_returns_to_the_pool_and_is_mined_again() {
+    // Rewards unlock after 5,760 blocks. Both nodes start from one chain of
+    // 5,762 blocks mined by Alice, built once and copied.
+    let base = std::env::temp_dir().join(format!("scarecrow-test-reorg-{}", std::process::id()));
+    let built = base.join("built");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&built).unwrap();
+    let last = common::build_chain_in(&built, *ALICE, 5_762);
+    let mut net = Net::start_at(0, common::TestClock::at(last));
+    let mut node_with = |name: &str| {
+        let dir = base.join(name);
+        common::copy_dir(&built, &dir);
+        let mut config = local_config(Vec::new());
+        config.data_dir = Some(dir);
+        net.add_node_with(config)
+    };
+    let (a, b) = (node_with("a"), node_with("b"));
+    assert_eq!(net.best_block(a), net.best_block(b));
+    assert!(net.call(a, |node| node.connected_peers().is_empty()));
+
+    // Apart, node A takes Alice's transfer and mines it into a block.
+    let transfer = net.call(a, |node| {
+        common::transfer(node.chain().best_state(), 1, 0, *BOB, 1_000_000, 1_000_000)
+    });
+    let transfer_id = sc_crypto::transaction_id(&transfer);
+    net.call(a, move |node| node.submit_transaction(transfer))
+        .expect("the transfer enters the pool");
+    let block_a = net.mine_block_now(a, *ALICE, common::BLOCK_GAP);
+    let in_block = |index: usize, block: Hash256| {
+        net.call(index, move |node| {
+            node.chain()
+                .blocks()
+                .get(&block)
+                .unwrap()
+                .block()
+                .transactions
+                .iter()
+                .any(|tx| sc_crypto::transaction_id(tx) == transfer_id)
+        })
+    };
+    assert!(in_block(a, block_a));
+    assert!(!net.call(a, move |node| node.pool().contains(&transfer_id)));
+
+    // Node B, which never saw it, mines two blocks: a heavier chain.
+    net.mine_block_now(b, *CAROL, common::BLOCK_GAP);
+    let tip_b = net.mine_block_now(b, *CAROL, common::BLOCK_GAP);
+
+    // They meet. A takes B's chain, which undoes A's block, and the
+    // transfer goes back into A's pool.
+    let address_a = net.address_of(a);
+    net.call(b, move |node| node.dial(address_a));
+    wait_until(60, "node A reorganizes to node B's chain", || {
+        net.best_block(a) == tip_b
+    });
+    wait_until(10, "the transfer returns to the pool", || {
+        net.call(a, move |node| node.pool().contains(&transfer_id))
+    });
+
+    // It is mined again, on the chain both nodes now follow.
+    let again = net.mine_block_now(a, *ALICE, common::BLOCK_GAP);
+    assert!(in_block(a, again));
+    net.wait_agree(&[a, b], 30);
+    assert!(in_block(b, again));
+    assert!(!net.call(a, move |node| node.pool().contains(&transfer_id)));
+    drop(net);
+    let _ = std::fs::remove_dir_all(&base);
 }

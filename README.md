@@ -24,8 +24,8 @@ Milestone 6 of 7 is complete. Built and tested so far:
   best chain, written in one transaction per block, with share pruning;
 - networking: the handshake, gossip of shares, blocks and transactions, sync
   from genesis, the transaction pool, peer scoring and bans, the stored peer
-  list, and the `scarecrowd` options for the network, the data directory and
-  seed peers.
+  list, proof-of-work checks on worker threads, and the `scarecrowd` options
+  for the network, the data directory, seed peers and listen addresses.
 
 `scarecrowd` joins the network, syncs and relays, but does not mine or serve
 RPC yet: those are the last milestone. The repository names no public seed
@@ -39,8 +39,11 @@ scarecrowd --network testnet --data-dir <path> --seed /ip4/<address>/tcp/28280
 
 `--network testnet` is the only network. `--data-dir` defaults to
 `.scarecrow/testnet` in the home directory. `--seed` may be given more than
-once. The node listens for peers on TCP port 28280, keeps at most 8 outbound
-and 64 inbound connections, and logs to standard error.
+once. The node listens for peers on TCP port 28280 on every IPv4 interface;
+`--listen <ip:port>`, which may be repeated, chooses other addresses, such
+as `--listen [::]:28280` for IPv6. It keeps at most 8 outbound and 64
+inbound connections, checks proof of work on half the cores, at most four,
+and logs to standard error.
 
 ## Layout
 
@@ -52,7 +55,7 @@ and 64 inbound connections, and logs to standard error.
 | `sc-runtime` | The pure transaction function and its rules: amount, fee, recipient and balance |
 | `sc-sharechain` | Share validation, uncles, the payout window, the shares a node knows, share storage and pruning |
 | `sc-chain` | Host rules and host state, rewards and the lock schedule, the state root, the genesis block, block validation, fork choice, block templates, the database and the stored state tree |
-| `sc-net` | The handshake, gossip, sync, peer scoring and bans, the peer list and the transaction pool |
+| `sc-net` | The handshake, gossip, sync, peer scoring and bans, the peer list, the transaction pool and the proof-of-work workers |
 | `sc-node` | The `scarecrowd` binary, miner and RPC |
 | `sc-wallet` | The `scarecrow-cli` binary |
 

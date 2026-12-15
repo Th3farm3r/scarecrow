@@ -18,7 +18,9 @@ Entries are dated. All dates are UTC.
 - [Part 10. Questions settled by revision 6](#part-10-questions-settled-by-revision-6)
 - [Part 11. Rulings from revision 7 of the specification](#part-11-rulings-from-revision-7-of-the-specification)
 - [Part 12. Questions settled by revision 7](#part-12-questions-settled-by-revision-7)
-- [Part 13. Open questions](#part-13-open-questions)
+- [Part 13. Rulings from revision 9 of the specification](#part-13-rulings-from-revision-9-of-the-specification)
+- [Part 14. Questions settled by revision 9](#part-14-questions-settled-by-revision-9)
+- [Part 15. Open questions](#part-15-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -1281,12 +1283,100 @@ seam asks. `scarecrowd` still prints its version. `Chain::open(data_dir)` is
 what its `--data-dir` option will call when networking gives the program
 something to run.
 
-## Part 13. Open questions
+## Part 13. Rulings from revision 9 of the specification
 
-Each question states the default in force. Questions logged at milestone 6
-are added here.
+Revision 9 of the specification, dated 2026-12-14, answers the milestone 6
+report and adds what milestone 7 must build for two apps that follow it.
+Everything in this part is settled and is now written into the
+specification itself.
+
+### R26. A share names only a block on its own share chain (Q68)
+
+Q68 is fixed with a tighter share rule, not with more storage. Its cause was
+the milestone 0 default that let a share's candidate name any known valid
+block.
+
+- Share rule 5 now reads: a share's candidate must name as `prev_block` a
+  known valid block whose share is an ancestor of this share, with the next
+  height and the correct block difficulty. That block need not be the most
+  recent one among the ancestors.
+- Any block a best-chain share can name then lies on the best share chain,
+  which is never pruned, so a new node can always check it. Pruning stays as
+  milestone 5 built it.
+- Block rule 6 is implied by the new rule, and stays as a safeguard.
+- Shares that could never become valid blocks, such as shares on a private
+  share chain that name the public block, are now rejected as shares. The
+  private-share-chain test shows this.
+- One share must not force a walk of the whole share chain before its proof
+  of work is known: the check runs after the proof-of-work check, or costs a
+  few lookups.
+
+### R27. Four defaults of milestone 6 change
+
+- **Q70.** A ban also covers the peer's IP address, or its /64 prefix for
+  IPv6, because a node takes a new peer ID at every start. Loopback
+  addresses are never banned by address, so local tests still work. Node
+  identity stays a new key at every start.
+- **Q75.** When a reorganization undoes a block, its transactions go back
+  into the pool if they are still valid.
+- **Q81.** `scarecrowd` gains `--listen <ip:port>`, repeatable. The default
+  stays port 28280 on every interface.
+- **Q84.** Proof of work is checked on a small pool of worker threads, never
+  on the networking event loop.
+
+Three network tests are added: a banned peer cannot return from the same
+address under a new peer ID; a node stays connected to its peers while it
+checks a long run of shares during sync; and a transaction in a block undone
+by a reorganization returns to the pool and is mined again.
+
+### R28. The fifteen other defaults stand
+
+Q69, Q71 to Q74, Q76 to Q80, Q82, Q83 and Q85 to Q87 stand as taken. Peer
+exchange stays unchecked for phase 1. The main network will need protection
+against a node being surrounded by one operator's peers.
+
+### R29. Measure before other milestone 7 work
+
+Milestone 7 ends with the public test network, which needs seed servers.
+Before other milestone 7 work, one node's peak memory and CPU are measured
+with real RandomX, while it follows local miners for an hour and while a new
+node syncs from genesis. The figures go in a short note, from which the seed
+servers are sized.
+
+### R30. Additions for milestone 7
+
+Two apps follow milestone 7 in a second repository: a graphical wallet that
+runs its own node and miner, and a block explorer called the Barn. Milestone
+7 builds what they need from this repository.
+
+- **Recovery phrase.** A wallet starts from 32 bytes of random entropy, shown
+  once as a 24-word phrase in the BIP39 English encoding. Only BIP39's word
+  encoding and checksum are used, not its seed derivation. The key for
+  address number *i* comes from ML-DSA-44 key generation with a 32-byte seed:
+  HKDF-SHA3-256 with the entropy as input key material,
+  `scarecrow/wallet/v1` as salt, and *i* as a 4-byte little-endian integer as
+  info. The key file stays encrypted under a passphrase, and the phrase is
+  never written to disk. The CLI wallet and the graphical wallet use the same
+  derivation.
+- **RPC for the apps.** Read methods cover blocks with their transactions,
+  shares, the payout window, accounts with their lock buckets, the pool and a
+  transaction's status. A WebSocket subscription reports new blocks, new
+  shares and changes of best chain. The node keeps no address index.
+  `--rpc-public` serves read methods on a second address; submitting
+  transactions and every mining method stay on the local address only.
+- **Portability.** The node will be bundled into Windows and macOS apps.
+  Linux-only code is avoided wherever a portable option exists, and any place
+  where none does is logged here.
+
+## Part 14. Questions settled by revision 9
+
+Each of these was logged at milestone 6 with the default below. Revision 9
+rules on all of them: Q68 by R26, Q70, Q75, Q81 and Q84 change by R27, and
+the other fifteen stand by R28. The text of each is kept as it was logged.
 
 ### Q68. Pruning can leave a side block that a new node cannot check (milestone 6, 2026-12-14). A finding that may change the specification
+
+> Ruling: fixed by R26 with a tighter share rule; pruning is unchanged.
 
 The retention rule keeps the best share chain and its uncles, and prunes
 other shares after 7 days. A stored block on a side chain keeps its own
@@ -1313,6 +1403,8 @@ comes from is not the one the peer listens on. A peer on another chain ID or
 protocol version is disconnected.
 
 ### Q70. Bans are by peer ID only (milestone 6, 2026-12-14)
+
+> Ruling: changed by R27. A ban also covers the IP address, or the /64 prefix for IPv6; loopback is never banned by address.
 
 Default: a ban names a libp2p peer ID, and lasts 24 hours, as R24 says. The
 node does not ban IP addresses: that would ban every node behind one
@@ -1354,6 +1446,8 @@ compute the hash again. Sync therefore hashes each block twice. This is the
 simplest course that keeps the block rules as the only way in.
 
 ### Q75. The transaction pool (milestone 6, 2026-12-14)
+
+> Ruling: changed by R27. Transactions of a block undone by a reorganization go back into the pool if still valid. The rest stands.
 
 R25 sets the cap (16 MB), the check against current state and eviction by
 lowest fee per byte. Default:
@@ -1423,6 +1517,8 @@ one closed does not count against the peer.
 
 ### Q81. No option for the peer-to-peer listen address (milestone 6, 2026-12-14)
 
+> Ruling: changed by R27. `--listen <ip:port>`, repeatable, is added.
+
 The specification gives `scarecrowd` the options `--network`, `--data-dir`
 and `--seed`. Default: the node listens on port 28280 of every interface,
 and there is no option to change it. Tests set the address in the node's
@@ -1441,6 +1537,8 @@ Default: `scarecrowd` handles no signals. Every database write is atomic
 to 10 ticks of changes to the peer list.
 
 ### Q84. Where proof of work is checked (milestone 6, 2026-12-14)
+
+> Ruling: changed by R27. Proof of work is checked on a small pool of worker threads.
 
 Default: proof-of-work checks run on the node's event loop, one at a time.
 The budget bounds what peers can make it spend. A thread pool for checks can
@@ -1465,3 +1563,97 @@ and `foldhash` is under the Zlib licence. Default: `deny.toml` allows Zlib.
 It is permissive, approved by the OSI, and compatible with shipping the
 workspace under MIT or Apache-2.0. The other choice would be to replace
 gossipsub, which the specification names.
+
+## Part 15. Open questions
+
+Each question states the default in force. Questions logged at milestone 7
+are added here.
+
+### Q88. How proof of work is checked off the event loop (revision 9, 2026-12-15)
+
+R27 moves proof-of-work checks to worker threads. Defaults:
+
+- The node first runs every rule that needs no hash. It then sends the job
+  to the workers and goes on with its networking. When the hash comes back,
+  the node finishes the share rules with it and adds the item. The share
+  rules check that the hash is for that share and under the key the rules
+  require, so a hash from a worker cannot be used for another share.
+- The node uses half the cores for its workers, at least one and at most
+  four. The workers share one RandomX cache per key, so more workers cost
+  little memory: about 2 MB each beyond the 256 MB cache. `scarecrowd` has
+  no option for the number: `--threads` belongs to the miner.
+- A share or block from gossip gets its verdict, and is passed on, once its
+  hash is known. Gossip now holds a message 30 seconds, not 2.5, so that
+  the verdict comes in time even when the workers are busy with sync. A
+  gossip item that waits for a missing parent is given "ignore" at once, as
+  at milestone 6, and published by the node when it is added.
+- A share or block this node mined is checked the same way before it is
+  published, because peers ban a node that sends a failed proof of work.
+  `submit_share` and `submit_block` therefore return the ID once the cheap
+  rules pass, and the item is added a moment later.
+- When a ban takes effect, the banned peer's checks still queued are
+  cancelled. Further failures from a peer already banned do not ban it
+  again.
+- The node's count of proof-of-work checks now counts hashes computed.
+
+### Q89. Sync computes hashes ahead, and each once (revision 9, 2026-12-15)
+
+Checking shares one at a time, each waiting for its parent, would use one
+worker however many there are. Defaults:
+
+- Header sync computes the hashes of a batch of headers on all the workers
+  at once, after the checks that need no hash. The blocks are requested
+  once all the hashes are back and good.
+- A share that arrives in answer to a request has its hash computed at once
+  if the block its candidate names is known, before its parent is added.
+- A hash computed ahead is kept, up to 8,192 of them, and used when its
+  share's turn comes. A block therefore has its hash computed once during
+  sync, not twice as Q74 described.
+- A hash computed ahead is computed before the cheap rules run on its share.
+  Only shares and headers the node asked for are hashed ahead, so a peer can
+  cause at most one request's worth.
+- No new sync request goes out while hashes from the last one are still
+  being checked, so that a slow machine is not sent the same shares again.
+
+### Q90. What an address ban covers (revision 9, 2026-12-15)
+
+R27 extends a ban to the peer's IP address, or its /64 prefix for IPv6.
+Defaults:
+
+- The address is the one the connection came from, or the one dialed. If
+  the peer has already disconnected, the node uses the address it last had,
+  from a list of the last 1,024 peers that left.
+- An IPv4 address written as IPv6 counts as the IPv4 address.
+- A ban closes the connections of every other peer on that address, refuses
+  new connections from it, and stops the node from dialing it.
+- Loopback addresses are never banned by address. A node behind a shared
+  address, such as a carrier's NAT, is banned with the peer that failed.
+- The stored bans are keyed by peer ID or address, so the storage format
+  becomes 3 and a milestone 6 database is refused. Delete the data
+  directory to start again.
+- The test of R27 needs an IPv4 address on the test machine that is not
+  loopback. It finds one by connecting a UDP socket to a documentation
+  address, which sends nothing, and fails with a plain message if there is
+  none.
+
+### Q91. How transactions return after a reorganization (revision 9, 2026-12-15)
+
+R27 returns to the pool the transactions of blocks that a reorganization
+undoes. Defaults:
+
+- After the best block changes, the node walks back from the old best block
+  to the first block that is also on the new chain. The blocks it passes
+  were undone.
+- Their transactions and those already in the pool are inserted again, each
+  sender's in nonce order, against the new best state. Those that are no
+  longer valid are dropped, for example those the new chain includes.
+- Returned transactions are not sent to peers again. Peers saw them when
+  they were first sent.
+
+### Q92. The listen address (revision 9, 2026-12-15)
+
+R27 adds `--listen <ip:port>`. Defaults: the value is an IPv4 address and
+port, or an IPv6 address in brackets and a port, such as `[::]:28280`. Host
+names are refused. With no `--listen`, the node listens on port 28280 on
+every IPv4 interface, as at milestone 6. Listening on IPv6 too takes
+`--listen 0.0.0.0:28280 --listen [::]:28280`.

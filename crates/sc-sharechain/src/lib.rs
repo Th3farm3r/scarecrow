@@ -27,7 +27,8 @@ pub mod weights;
 pub mod window;
 
 pub use check::{
-    CheckedShare, KnownBlocks, PrecheckedShare, PrevBlock, check_share, precheck_share,
+    CheckedShare, ComputedPow, KnownBlocks, PowJob, PrecheckedShare, PrevBlock, check_share,
+    check_share_with_pow, precheck_share,
 };
 pub use error::ShareError;
 pub use persist::StorageError;

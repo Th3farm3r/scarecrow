@@ -80,6 +80,9 @@ pub struct TxPool {
     by_sender: BTreeMap<Address, BTreeMap<u64, Hash256>>,
     bytes: usize,
     capacity: usize,
+    /// Counts the changes to the pool, so a miner can tell that its
+    /// template is out of date.
+    generation: u64,
 }
 
 impl Default for TxPool {
@@ -102,6 +105,7 @@ impl TxPool {
             by_sender: BTreeMap::new(),
             bytes: 0,
             capacity,
+            generation: 0,
         }
     }
 
@@ -118,6 +122,11 @@ impl TxPool {
     /// The encoded size of everything in the pool.
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// A number that grows whenever the pool changes.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Whether the pool holds the transaction with this ID.
@@ -183,6 +192,7 @@ impl TxPool {
         self.entries.insert(id, Entry { transaction, size });
         self.by_sender.entry(sender).or_default().insert(nonce, id);
         self.bytes += size;
+        self.generation += 1;
 
         while self.bytes > self.capacity {
             let lowest = *self
@@ -222,6 +232,7 @@ impl TxPool {
                 && let Some(entry) = self.entries.remove(&removed)
             {
                 self.bytes -= entry.size;
+                self.generation += 1;
             }
         }
         if queued.is_empty() {
@@ -250,6 +261,46 @@ impl TxPool {
         for id in invalid {
             self.evict_with_successors(&id);
         }
+    }
+
+    /// Puts back the transactions of blocks that a reorganization undid,
+    /// after a new best block, and checks every transaction against the new
+    /// state.
+    ///
+    /// The returned transactions and those already in the pool are inserted
+    /// again, each sender's in nonce order, so a sender whose transaction
+    /// returns keeps the later ones it had queued. Those that are no longer
+    /// valid, for example because the new chain includes them, are dropped.
+    pub fn restore(
+        &mut self,
+        returned: Vec<Transaction>,
+        state: &State,
+        runtime: &dyn Runtime,
+        network: Network,
+    ) {
+        let mut all: Vec<Transaction> = returned;
+        all.extend(
+            std::mem::take(&mut self.entries)
+                .into_values()
+                .map(|entry| entry.transaction),
+        );
+        self.by_sender.clear();
+        self.bytes = 0;
+        self.generation += 1;
+        // Stable, so between two transactions with the same sender and
+        // nonce the returned one comes first.
+        all.sort_by_key(|transaction| (transaction.body.sender, transaction.body.nonce));
+        for transaction in all {
+            let _ = self.insert(transaction, state, runtime, network);
+        }
+    }
+
+    /// Every transaction in the pool, each sender's in nonce order.
+    pub fn transactions(&self) -> impl Iterator<Item = &Transaction> {
+        self.by_sender
+            .values()
+            .flat_map(|queued| queued.values())
+            .map(|id| &self.entries[id].transaction)
     }
 
     /// Transactions for a block, up to `max_bytes` of them: the highest fee

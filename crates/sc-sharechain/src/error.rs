@@ -95,6 +95,12 @@ pub enum ShareError {
     UncleAlreadyIncluded(Hash256),
     /// The chain's cumulative difficulty would pass the 128-bit limit.
     CumulativeDifficultyOverflows,
+    /// The candidate names a block whose share is not an ancestor of this
+    /// share.
+    PrevBlockNotOnShareChain(Hash256),
+    /// A proof-of-work hash computed beforehand was for another share, or
+    /// under another key.
+    ProofOfWorkForAnotherShare,
 }
 
 impl fmt::Display for ShareError {
@@ -163,6 +169,15 @@ impl fmt::Display for ShareError {
             }
             ShareError::CumulativeDifficultyOverflows => {
                 write!(f, "cumulative difficulty passes the 128-bit limit")
+            }
+            ShareError::PrevBlockNotOnShareChain(id) => {
+                write!(f, "the candidate's block {id} is not on this share's chain")
+            }
+            ShareError::ProofOfWorkForAnotherShare => {
+                write!(
+                    f,
+                    "the proof-of-work hash given is for another share or key"
+                )
             }
         }
     }
