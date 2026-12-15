@@ -4,26 +4,63 @@
 #[path = "../../sc-net/tests/common/mod.rs"]
 mod common;
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::{ALICE, BOB, Net, TestClock, local_config, wait_until};
 use jsonrpsee::server::ServerHandle;
 use jsonrpsee_core::client::{ClientT, Error as ClientError, SubscriptionClientT};
 use jsonrpsee_core::rpc_params;
-use jsonrpsee_http_client::{HttpClient, HttpClientBuilder};
+use jsonrpsee_http_client::{HeaderMap, HeaderValue, HttpClient, HttpClientBuilder};
 use jsonrpsee_ws_client::WsClientBuilder;
-use sc_node::rpc::{self, Access, NOT_FOUND, REJECTED, RpcContext};
+use sc_node::rpc::{NOT_FOUND, REJECTED, RpcContext};
+use sc_node::rpc_server::{self, Cookie, Endpoint, Tls};
+use sc_primitives::constants::RPC_COOKIE_FILE;
 use serde_json::Value;
+use tokio_rustls::rustls;
+
+/// A new, empty directory.
+fn temp(name: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("scarecrow-test-rpc-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A token, and the directory it was written to, which is deleted again.
+fn cookie(name: &str) -> Cookie {
+    let dir = temp(name);
+    let cookie = Cookie::create(&dir).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    cookie
+}
 
 /// A server for one node, on a port the system picks.
 struct Served {
     runtime: tokio::runtime::Runtime,
     address: std::net::SocketAddr,
+    /// The value of the Authorization header its own client sends.
+    authorization: Option<String>,
     _handle: ServerHandle,
 }
 
 impl Served {
-    fn new(net: &Net, index: usize, access: Access) -> Served {
+    /// The local address, which serves every method.
+    fn local(net: &Net, index: usize, cookie: Cookie) -> Served {
+        let authorization = Some(cookie.header_value());
+        Served::new(net, index, Endpoint::Local(cookie), authorization)
+    }
+
+    /// The public address, without TLS.
+    fn public(net: &Net, index: usize) -> Served {
+        Served::new(net, index, Endpoint::Public(None), None)
+    }
+
+    fn new(net: &Net, index: usize, endpoint: Endpoint, authorization: Option<String>) -> Served {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -34,19 +71,37 @@ impl Served {
             mining: None,
         };
         let (address, handle) = runtime
-            .block_on(rpc::serve("127.0.0.1:0".parse().unwrap(), context, access))
+            .block_on(rpc_server::serve(
+                "127.0.0.1:0".parse().unwrap(),
+                context,
+                endpoint,
+            ))
             .unwrap();
         Served {
             runtime,
             address,
+            authorization,
             _handle: handle,
         }
     }
 
     fn client(&self) -> HttpClient {
+        let headers = self.authorization.iter().map(|value| {
+            (
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(value).unwrap(),
+            )
+        });
         HttpClientBuilder::default()
+            .set_headers(HeaderMap::from_iter(headers))
             .build(format!("http://{}", self.address))
             .unwrap()
+    }
+
+    /// The whole answer to a `get_info` sent by hand with these headers, so
+    /// that a test can send what no client library would.
+    fn raw(&self, headers: &[(&str, &str)]) -> String {
+        raw_get_info(TcpStream::connect(self.address).unwrap(), headers)
     }
 
     fn call(&self, method: &str, params: Vec<Value>) -> Result<Value, ClientError> {
@@ -78,11 +133,51 @@ fn text(net: &Net, address: &sc_primitives::Address) -> String {
     sc_crypto::encode_address(sc_primitives::Network::Testnet, address)
 }
 
+/// An amount: a decimal string of wisps, never a JSON number.
+fn wisps(value: &Value) -> u64 {
+    value
+        .as_str()
+        .expect("an amount is a string")
+        .parse()
+        .unwrap()
+}
+
+fn raw_get_info(mut stream: impl Read + Write, headers: &[(&str, &str)]) -> String {
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"get_info"}"#;
+    let mut request = format!(
+        "POST / HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+         Connection: close\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str(&format!("\r\n{body}"));
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    // The far end may close a TLS stream without saying so first.
+    let _ = stream.read_to_string(&mut answer);
+    answer
+}
+
+#[track_caller]
+fn assert_status(answer: &str, status: u16) {
+    assert!(
+        answer.starts_with(&format!("HTTP/1.1 {status} ")),
+        "expected {status}, got {answer}"
+    );
+    // Whatever the answer, no other site's page may read it.
+    assert!(
+        !answer.to_ascii_lowercase().contains("access-control-"),
+        "{answer}"
+    );
+}
+
 #[test]
 fn the_read_methods_report_the_chain() {
     let net = Net::start(1);
     net.mine_blocks(0, *ALICE, 3, &[0]);
-    let served = Served::new(&net, 0, Access::Local);
+    let served = Served::local(&net, 0, cookie("read"));
     let best = net.best_block(0).to_string();
     let height = net.best_height(0);
 
@@ -108,9 +203,9 @@ fn the_read_methods_report_the_chain() {
     assert_eq!(payouts["miners"].as_array().unwrap().len(), 1);
     assert_eq!(payouts["miners"][0]["address"], text(&net, &ALICE));
     assert_eq!(payouts["unlocks_at_height"], 5_760);
-    let reward = payouts["reward"].as_u64().unwrap();
+    let reward = wisps(&payouts["reward"]);
     assert_eq!(
-        payouts["miners"][0]["amount"].as_u64().unwrap() + payouts["treasury"].as_u64().unwrap(),
+        wisps(&payouts["miners"][0]["amount"]) + wisps(&payouts["treasury"]),
         reward
     );
     let by_id = served.ok("get_block", vec![best.clone().into()]);
@@ -129,12 +224,12 @@ fn the_read_methods_report_the_chain() {
 
     // Alice's rewards are locked until height 5,760.
     let account = served.ok("get_account", vec![text(&net, &ALICE).into()]);
-    assert_eq!(account["balance"], 0);
+    assert_eq!(account["balance"], "0");
     let locked = account["locked"].as_array().unwrap();
     assert_eq!(locked.len(), 1);
     assert_eq!(locked[0]["day"], 0);
     assert_eq!(locked[0]["unlocks_at_height"], 5_760);
-    assert!(locked[0]["amount"].as_u64().unwrap() > 0);
+    assert!(wisps(&locked[0]["amount"]) > 0);
 
     let window = served.ok("get_share_window", vec![]);
     let miners = window["miners"].as_array().unwrap();
@@ -153,7 +248,7 @@ fn the_read_methods_report_the_chain() {
 #[test]
 fn the_public_address_serves_the_read_methods_only() {
     let net = Net::start(1);
-    let served = Served::new(&net, 0, Access::Public);
+    let served = Served::public(&net, 0);
     served.ok("get_info", vec![]);
     served.ok("get_pool", vec![]);
     let method_not_found = -32601;
@@ -170,10 +265,7 @@ fn the_public_address_serves_the_read_methods_only() {
 /// A node whose data directory holds a chain of 5,762 blocks mined by
 /// Alice, whose first rewards are spendable. Returns the directory to delete.
 fn funded_net(name: &str) -> (Net, usize, std::path::PathBuf) {
-    let dir =
-        std::env::temp_dir().join(format!("scarecrow-test-rpc-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = temp(name);
     let last = common::build_chain_in(&dir, *ALICE, 5_762);
     let mut net = Net::start_at(0, TestClock::at(last));
     let mut config = local_config(Vec::new());
@@ -185,7 +277,7 @@ fn funded_net(name: &str) -> (Net, usize, std::path::PathBuf) {
 #[test]
 fn a_submitted_transaction_is_in_the_pool_then_in_a_block() {
     let (net, node, dir) = funded_net("submit");
-    let served = Served::new(&net, node, Access::Local);
+    let served = Served::local(&net, node, cookie("submit-token"));
 
     let transfer = net.call(node, |node| {
         common::transfer(node.chain().best_state(), 1, 0, *BOB, 1_000_000, 1_000_000)
@@ -196,9 +288,14 @@ fn a_submitted_transaction_is_in_the_pool_then_in_a_block() {
 
     let status = served.ok("get_transaction", vec![id.clone()]);
     assert_eq!(status["status"], "pool");
-    assert_eq!(status["transaction"]["amount"], 1_000_000);
+    assert_eq!(status["transaction"]["amount"], "1000000");
     let pool = served.ok("get_pool", vec![]);
     assert_eq!(pool[0]["id"], id);
+
+    // The account's own nonce has not moved, and the next one counts the pool.
+    let alice = served.ok("get_account", vec![text(&net, &ALICE).into()]);
+    assert_eq!(alice["nonce"], 0);
+    assert_eq!(alice["next_nonce"], 1);
 
     // The same nonce again is refused, with the reason.
     let again = net.call(node, |node| {
@@ -223,9 +320,10 @@ fn a_submitted_transaction_is_in_the_pool_then_in_a_block() {
     assert_eq!(shown["transactions"][0]["raw"], raw);
 
     let bob = served.ok("get_account", vec![text(&net, &BOB).into()]);
-    assert_eq!(bob["balance"], 1_000_000);
+    assert_eq!(bob["balance"], "1000000");
     let alice = served.ok("get_account", vec![text(&net, &ALICE).into()]);
     assert_eq!(alice["nonce"], 1);
+    assert_eq!(alice["next_nonce"], 1);
     assert_eq!(alice["key_stored"], true);
 
     let unknown = served.ok("get_transaction", vec![format!("{:064x}", 7).into()]);
@@ -237,7 +335,7 @@ fn a_submitted_transaction_is_in_the_pool_then_in_a_block() {
 #[test]
 fn subscribe_reports_new_shares_blocks_and_best_chain_changes() {
     let net = Net::start(1);
-    let served = Served::new(&net, 0, Access::Public);
+    let served = Served::public(&net, 0);
     let url = format!("ws://{}", served.address);
     let mut subscription = served.runtime.block_on(async {
         let client = WsClientBuilder::default().build(url).await.unwrap();
@@ -269,4 +367,211 @@ fn subscribe_reports_new_shares_blocks_and_best_chain_changes() {
     assert_eq!(seen[2]["type"], "best_chain");
     assert_eq!(seen[2]["best"]["id"], block);
     assert_eq!(seen[2]["undone"], 0);
+}
+
+#[test]
+fn the_full_rpc_refuses_a_request_without_the_token() {
+    let net = Net::start(1);
+    let served = Served::local(&net, 0, cookie("token"));
+    let token = served.authorization.clone().unwrap();
+    let host = served.address.to_string();
+
+    let answer = served.raw(&[("Host", &host), ("Authorization", &token)]);
+    assert_status(&answer, 200);
+    assert!(answer.contains("best_block"), "{answer}");
+
+    assert_status(&served.raw(&[("Host", &host)]), 401);
+    let wrong = format!("Bearer {}", "0".repeat(64));
+    let half = &token[..token.len() - 1];
+    let bare = token.strip_prefix("Bearer ").unwrap();
+    for given in [wrong.as_str(), half, bare, "Bearer ", ""] {
+        let answer = served.raw(&[("Host", &host), ("Authorization", given)]);
+        assert_status(&answer, 401);
+        assert!(!answer.contains("best_block"), "{answer}");
+    }
+    // The right token beside a wrong one is not a token.
+    let answer = served.raw(&[
+        ("Host", &host),
+        ("Authorization", &token),
+        ("Authorization", &wrong),
+    ]);
+    assert_status(&answer, 401);
+}
+
+#[test]
+fn a_websocket_to_the_full_rpc_needs_the_token_too() {
+    let net = Net::start(1);
+    let served = Served::local(&net, 0, cookie("websocket"));
+    let url = format!("ws://{}", served.address);
+    let token = served.authorization.clone().unwrap();
+    served.runtime.block_on(async {
+        assert!(WsClientBuilder::default().build(&url).await.is_err());
+        let headers = HeaderMap::from_iter([(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&token).unwrap(),
+        )]);
+        let client = WsClientBuilder::default()
+            .set_headers(headers)
+            .build(&url)
+            .await
+            .unwrap();
+        let info: Value = client.request("get_info", rpc_params![]).await.unwrap();
+        assert_eq!(info["network"], "testnet");
+    });
+}
+
+#[test]
+fn every_address_refuses_a_host_header_that_names_another_site() {
+    let net = Net::start(1);
+    let local = Served::local(&net, 0, cookie("host"));
+    let public = Served::public(&net, 0);
+    for served in [&local, &public] {
+        let token = served.authorization.clone().unwrap_or_default();
+        let ask = |host: &str| served.raw(&[("Host", host), ("Authorization", &token)]);
+        for host in [
+            served.address.to_string().as_str(),
+            "localhost",
+            "LOCALHOST:28281",
+            "127.0.0.1",
+            "[::1]:28281",
+        ] {
+            assert_status(&ask(host), 200);
+        }
+        for host in [
+            "node.example",
+            "node.example:28281",
+            "localhost.node.example",
+            "127.0.0.1.node.example",
+            "localhost@192.0.2.1",
+            "node.example@localhost",
+            "192.0.2.1:28281",
+            "0.0.0.0:28281",
+        ] {
+            assert_status(&ask(host), 403);
+        }
+        // A good name does not make up for a bad one beside it.
+        let both = served.raw(&[
+            ("Host", "localhost"),
+            ("Host", "node.example"),
+            ("Authorization", &token),
+        ]);
+        assert!(!both.contains("best_block"), "{both}");
+        let none = served.raw(&[("Authorization", &token)]);
+        assert!(!none.contains("best_block"), "{none}");
+    }
+}
+
+#[test]
+fn each_start_writes_a_new_token_that_only_the_owner_can_read() {
+    let dir = temp("cookie");
+    let path = dir.join(RPC_COOKIE_FILE);
+    // A file left readable to everyone does not pass its permissions on.
+    std::fs::write(&path, "old").unwrap();
+    std::fs::write(dir.join(format!("{RPC_COOKIE_FILE}.new")), "old").unwrap();
+
+    let first = Cookie::create(&dir).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(first.header_value(), format!("Bearer {written}"));
+    assert_eq!(written.len(), 64);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let second = Cookie::create(&dir).unwrap();
+    assert_ne!(first.header_value(), second.header_value());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_server_itself_refuses_addresses_the_options_refuse() {
+    let net = Net::start(1);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for endpoint in [Endpoint::Local(cookie("address")), Endpoint::Public(None)] {
+        let context = RpcContext {
+            node: net.node(0).client(),
+            mining: None,
+        };
+        let served = runtime.block_on(rpc_server::serve(
+            "0.0.0.0:0".parse().unwrap(),
+            context,
+            endpoint,
+        ));
+        assert_eq!(
+            served.err().map(|error| error.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+    }
+}
+
+/// Writes a self-signed certificate for these names, and its key.
+fn write_certificate(dir: &Path, names: &[&str]) -> (PathBuf, PathBuf, rcgen::Certificate) {
+    let names: Vec<String> = names.iter().map(ToString::to_string).collect();
+    let made = rcgen::generate_simple_self_signed(names).unwrap();
+    let (certificate, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    std::fs::write(&certificate, made.cert.pem()).unwrap();
+    std::fs::write(&key, made.signing_key.serialize_pem()).unwrap();
+    (certificate, key, made.cert)
+}
+
+#[test]
+fn the_public_address_serves_the_names_of_its_certificate_over_tls() {
+    let dir = temp("tls");
+    let names = ["barn.example", "*.barn.example", "192.0.2.1"];
+    let (certificate, key, issued) = write_certificate(&dir, &names);
+    let net = Net::start(1);
+    let tls = Tls::load(&certificate, &key).unwrap();
+    let served = Served::new(&net, 0, Endpoint::Public(Some(tls)), None);
+
+    // A client that trusts this certificate only.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(issued.der().clone()).unwrap();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let config = Arc::new(config);
+    let ask = |host: &str| {
+        let name = "barn.example".try_into().unwrap();
+        let connection = rustls::ClientConnection::new(config.clone(), name).unwrap();
+        let stream = TcpStream::connect(served.address).unwrap();
+        raw_get_info(
+            rustls::StreamOwned::new(connection, stream),
+            &[("Host", host)],
+        )
+    };
+    for host in [
+        "barn.example",
+        "barn.example:443",
+        "www.barn.example",
+        "192.0.2.1",
+    ] {
+        let answer = ask(host);
+        assert_status(&answer, 200);
+        assert!(answer.contains("best_block"), "{answer}");
+    }
+    for host in ["node.example", "barn.example.node.example", "192.0.2.2"] {
+        assert_status(&ask(host), 403);
+    }
+
+    // Plain HTTP gets no answer from it.
+    let plain = served.raw(&[("Host", "barn.example")]);
+    assert!(!plain.contains("best_block"), "{plain}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_certificate_without_its_own_key_is_refused() {
+    let (one, two) = (temp("tls-one"), temp("tls-two"));
+    let (certificate, key, _) = write_certificate(&one, &["barn.example"]);
+    let (_, other_key, _) = write_certificate(&two, &["barn.example"]);
+    assert!(Tls::load(&certificate, &key).is_ok());
+    assert!(Tls::load(&certificate, &other_key).is_err());
+    assert!(Tls::load(&key, &key).is_err());
+    assert!(Tls::load(&one.join("missing.pem"), &key).is_err());
+    std::fs::remove_dir_all(one).unwrap();
+    std::fs::remove_dir_all(two).unwrap();
 }

@@ -10,7 +10,8 @@ use std::process::{Command, Output, Stdio};
 
 use common::{Net, TestClock, local_config};
 use sc_crypto::encode_address;
-use sc_node::rpc::{self, Access, RpcContext};
+use sc_node::rpc::RpcContext;
+use sc_node::rpc_server::{self, Cookie, Endpoint};
 use sc_primitives::Network;
 use sc_wallet::keys::wallet_key;
 use sc_wallet::phrase::from_phrase;
@@ -28,6 +29,7 @@ fn address(index: u32) -> String {
 struct Cli {
     wallet: PathBuf,
     rpc: String,
+    data_dir: PathBuf,
 }
 
 impl Cli {
@@ -37,6 +39,8 @@ impl Cli {
             .arg(&self.wallet)
             .arg("--rpc")
             .arg(&self.rpc)
+            .arg("--data-dir")
+            .arg(&self.data_dir)
             .args(args)
             .env("SCARECROW_PASSPHRASE", "test passphrase")
             .stdin(Stdio::piped())
@@ -78,7 +82,7 @@ fn temp(name: &str) -> PathBuf {
     dir
 }
 
-fn serve(net: &Net, index: usize) -> (tokio::runtime::Runtime, String) {
+fn serve(net: &Net, index: usize, cookie: Cookie) -> (tokio::runtime::Runtime, String) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -89,10 +93,10 @@ fn serve(net: &Net, index: usize) -> (tokio::runtime::Runtime, String) {
         mining: None,
     };
     let (bound, handle) = runtime
-        .block_on(rpc::serve(
+        .block_on(rpc_server::serve(
             "127.0.0.1:0".parse().unwrap(),
             context,
-            Access::Local,
+            Endpoint::Local(cookie),
         ))
         .unwrap();
     // The server runs as long as the runtime.
@@ -106,6 +110,7 @@ fn a_new_wallet_shows_its_phrase_once_and_the_phrase_restores_it() {
     let first = Cli {
         wallet: dir.join("first.dat"),
         rpc: "http://127.0.0.1:1".to_string(),
+        data_dir: dir.clone(),
     };
     let shown = first.ok(&["new-wallet"], "");
     let words: Vec<&str> = shown
@@ -136,6 +141,7 @@ fn a_new_wallet_shows_its_phrase_once_and_the_phrase_restores_it() {
     let restored = Cli {
         wallet: dir.join("restored.dat"),
         rpc: first.rpc.clone(),
+        data_dir: dir.clone(),
     };
     let output = restored.ok(&["restore"], &format!("{}\n", words.join(" ")));
     assert!(output.contains(address_line), "{output}");
@@ -154,12 +160,13 @@ fn restore_new_address_balance_send_and_history_work_against_a_node() {
     let last = common::build_chain_in(&data, miner, 5_762);
     let mut net = Net::start_at(0, TestClock::at(last));
     let mut config = local_config(Vec::new());
-    config.data_dir = Some(data);
+    config.data_dir = Some(data.clone());
     let node = net.add_node_with(config);
-    let (_runtime, url) = serve(&net, node);
-    let cli = Cli {
+    let (_runtime, url) = serve(&net, node, Cookie::create(&data).unwrap());
+    let mut cli = Cli {
         wallet: dir.join("wallet.dat"),
         rpc: url,
+        data_dir: data.clone(),
     };
 
     let output = cli.ok(&["restore", "--addresses", "2"], &format!("{PHRASE}\n"));
@@ -205,6 +212,62 @@ fn restore_new_address_balance_send_and_history_work_against_a_node() {
         "{history}"
     );
     assert!(history.contains("mined"), "{history}");
+
+    // Two sends from one address wait in the pool together, and one block
+    // takes both.
+    for _ in 0..2 {
+        let output = cli.ok(&["send", &address(1), "0.25"], "");
+        assert!(
+            output.starts_with("Sent 0.25 straw from address 0"),
+            "{output}"
+        );
+    }
+    assert_eq!(net.call(node, |node| node.pool().len()), 2);
+    net.mine_block_now(node, miner, common::BLOCK_GAP);
+    assert!(net.call(node, |node| node.pool().is_empty()));
+    let balance = cli.ok(&["balance"], "");
+    assert!(
+        balance.contains(&format!("{}  2 straw spendable", address(1))),
+        "{balance}"
+    );
+
+    // A transfer in the pool takes most of address 0, though its balance does
+    // not show it yet. The node refuses another like it, and says why.
+    let rest = net.call(node, move |node| node.chain().best_state().balance(&miner));
+    let most = sc_wallet::transfer::format_straw(rest - 10_000_000);
+    cli.ok(&["send", &address(2), &most], "");
+    let error = cli.fails(&["send", &address(2), &most], "");
+    assert!(error.contains("the node refused the transfer"), "{error}");
+    // A smaller one comes from address 1 instead. These are its first two
+    // transfers: only the first may carry its key, and one block takes both.
+    for _ in 0..2 {
+        let output = cli.ok(&["send", &address(2), "0.5"], "");
+        assert!(
+            output.starts_with("Sent 0.5 straw from address 1"),
+            "{output}"
+        );
+    }
+    assert_eq!(net.call(node, |node| node.pool().len()), 3);
+    net.mine_block_now(node, miner, common::BLOCK_GAP);
+    assert!(net.call(node, |node| node.pool().is_empty()));
+
+    // The wallet says so when it has no token, has another node's, or is
+    // pointed at another machine.
+    cli.data_dir = dir.join("elsewhere");
+    let error = cli.fails(&["balance"], "");
+    assert!(error.contains("token could not be read"), "{error}");
+    std::fs::create_dir_all(&cli.data_dir).unwrap();
+    Cookie::create(&cli.data_dir).unwrap();
+    let error = cli.fails(&["balance"], "");
+    assert!(error.contains("refused the token"), "{error}");
+    let url = std::mem::replace(&mut cli.rpc, "http://192.0.2.1:28281".to_string());
+    let error = cli.fails(&["balance"], "");
+    assert!(
+        error.contains("not an http:// URL of a loopback"),
+        "{error}"
+    );
+    cli.rpc = url;
+    cli.data_dir = data;
 
     // More than the wallet holds is refused before anything is sent.
     let error = cli.fails(&["send", &address(1), "1000000"], "");

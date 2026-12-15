@@ -4,10 +4,13 @@
 //!   fast mode and hands what it finds to the chain.
 //! - [`mining`]: the miner on a running node: templates from the node,
 //!   rebuilt when the best share, best block or pool changes.
-//! - [`rpc`]: the JSON-RPC interface, over HTTP and WebSocket.
+//! - [`rpc`]: the JSON-RPC methods and what they return.
+//! - [`rpc_server`]: the addresses that serve them, over HTTP and WebSocket,
+//!   and who may call them.
 
 #![forbid(unsafe_code)]
 
 pub mod miner;
 pub mod mining;
 pub mod rpc;
+pub mod rpc_server;

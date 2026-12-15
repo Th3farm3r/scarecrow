@@ -134,6 +134,16 @@ impl TxPool {
         self.entries.contains_key(id)
     }
 
+    /// The nonce the next transaction of `sender` must carry, counting its
+    /// transactions in the pool. `state_nonce` is its nonce in the state
+    /// after the best block.
+    pub fn next_nonce(&self, sender: &Address, state_nonce: u64) -> u64 {
+        self.by_sender
+            .get(sender)
+            .and_then(|queued| queued.keys().next_back())
+            .map_or(state_nonce, |last| last.saturating_add(1))
+    }
+
     /// The state with the sender's pooled transactions applied, and the
     /// nonce the sender's next transaction must carry.
     fn state_for_sender(

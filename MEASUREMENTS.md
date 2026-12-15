@@ -64,7 +64,8 @@ raising them.
 
 ### Seed servers
 
-A seed server needs 1 GB of memory and 2 cores. The second core keeps it
-answering while new nodes sync from it; the node never checks proof of work
+A seed server gets 2 GB of memory and 2 cores (R34 in DECISIONS.md). These
+figures alone would fit in 1 GB; the rest leaves room for the chain to grow
+over the test network's life. The second core keeps it answering while new nodes sync from it; the node never checks proof of work
 on its networking thread. Disk use was not measured here, and the chain of
 one hour is too short to show its growth.

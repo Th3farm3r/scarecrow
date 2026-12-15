@@ -24,6 +24,9 @@ pub const ADDRESS_PREFIX_MAINNET: &str = "scrw";
 pub const DEFAULT_P2P_PORT: u16 = 28280;
 /// Default RPC port.
 pub const DEFAULT_RPC_PORT: u16 = 28281;
+/// The file in the node's data directory that holds the token the full RPC
+/// asks for. The node writes a new one at each start.
+pub const RPC_COOKIE_FILE: &str = "rpc-cookie";
 
 // --- Versions -----------------------------------------------------------
 

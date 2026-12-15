@@ -1,17 +1,17 @@
-//! The JSON-RPC interface, over HTTP and WebSocket on one port.
+//! The JSON-RPC methods and what they return.
 //!
 //! The local address serves every method. The public address, if there is
 //! one, serves the read methods only: submitting transactions and every
-//! mining method stay local.
+//! mining method stay local. [`crate::rpc_server`] serves them.
 //!
 //! Conventions:
 //!
 //! - IDs, roots and raw bytes are lower-case hex. Addresses are in their
 //!   Bech32m text form.
-//! - Amounts in wisps, heights, nonces and timestamps are JSON numbers. All
-//!   the wisps that will ever exist fit below 2^53 for decades, so a
-//!   JavaScript client reads them exactly.
-//! - Difficulties and weights are 128-bit, so they are decimal strings.
+//! - Amounts are decimal strings of wisps, because JavaScript reads a JSON
+//!   number exactly only up to 2^53. Difficulties and weights, which are
+//!   128-bit, are decimal strings too.
+//! - Heights, nonces, sizes, counts and timestamps are JSON numbers.
 //! - A method that names something unknown fails with code [`NOT_FOUND`].
 //!   A transaction the node refuses fails with code [`REJECTED`] and the
 //!   reason as the message.
@@ -20,10 +20,9 @@
 //! Every method runs on the node's thread, between its networking steps, so
 //! each does a bounded amount of work.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use jsonrpsee::server::{RpcModule, Server, ServerHandle};
+use jsonrpsee::server::RpcModule;
 use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{PendingSubscriptionSink, SubscriptionMessage};
 use sc_chain::emission::block_rewards;
@@ -87,6 +86,16 @@ pub enum Access {
 
 // ---- What the methods return ----
 
+/// An amount in wisps, written as a decimal string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Amount(pub u64);
+
+impl Serialize for Amount {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&self.0)
+    }
+}
+
 /// A block or share named by height and ID.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct Tip {
@@ -129,9 +138,9 @@ pub struct TransactionView {
     /// Its recipient.
     pub recipient: String,
     /// The amount, in wisps.
-    pub amount: u64,
+    pub amount: Amount,
     /// The fee, in wisps.
-    pub fee: u64,
+    pub fee: Amount,
     /// The sender's nonce.
     pub nonce: u64,
     /// Its encoded size in bytes.
@@ -211,11 +220,11 @@ pub struct BlockView {
 #[derive(Clone, Debug, Serialize)]
 pub struct PayoutsView {
     /// The newly issued reward, in wisps.
-    pub reward: u64,
+    pub reward: Amount,
     /// The fees of its transactions, in wisps.
-    pub fees: u64,
+    pub fees: Amount,
     /// What the treasury receives, unlocked.
-    pub treasury: u64,
+    pub treasury: Amount,
     /// The height at which the miners' payouts unlock.
     pub unlocks_at_height: u64,
     /// Each miner's payout, locked, in address order.
@@ -228,7 +237,7 @@ pub struct Payout {
     /// The miner's address.
     pub address: String,
     /// The amount, in wisps.
-    pub amount: u64,
+    pub amount: Amount,
 }
 
 /// A locked bucket of rewards.
@@ -237,7 +246,7 @@ pub struct LockedBucket {
     /// The day the rewards were paid: the block height divided by 720.
     pub day: u64,
     /// The amount, in wisps.
-    pub amount: u64,
+    pub amount: Amount,
     /// The block height that releases it.
     pub unlocks_at_height: u64,
 }
@@ -248,11 +257,15 @@ pub struct AccountView {
     /// The address.
     pub address: String,
     /// The spendable balance, in wisps.
-    pub balance: u64,
-    /// The nonce its next transaction must carry.
+    pub balance: Amount,
+    /// Its nonce in the state after the best block: how many transactions
+    /// it has sent.
     pub nonce: u64,
-    /// Whether its public key is stored, so its next transaction need not
-    /// carry it.
+    /// The nonce its next transaction must carry, counting its transactions
+    /// in the pool. When it is above 0, the public key is stored or on its
+    /// way in the pool, and the next transaction must not carry it.
+    pub next_nonce: u64,
+    /// Whether its public key is stored in the state after the best block.
     pub key_stored: bool,
     /// Its locked rewards, oldest first.
     pub locked: Vec<LockedBucket>,
@@ -268,7 +281,7 @@ pub struct WindowMiner {
     /// Its weight in the window.
     pub weight: String,
     /// What it would receive from the next block's miner pool, before fees.
-    pub next_block_payout: u64,
+    pub next_block_payout: Amount,
 }
 
 /// The answer to `get_share_window`.
@@ -280,7 +293,7 @@ pub struct ShareWindowView {
     /// The sum of the weights.
     pub total_weight: String,
     /// The next block's miner pool before fees, in wisps.
-    pub next_block_miner_pool: u64,
+    pub next_block_miner_pool: Amount,
     /// The miners, in address order.
     pub miners: Vec<WindowMiner>,
 }
@@ -302,7 +315,7 @@ pub struct MiningStatus {
     pub blocks_found: u64,
     /// What the address would receive from the next block's miner pool,
     /// before fees, by its weight in the payout window now.
-    pub estimated_next_block_payout: u64,
+    pub estimated_next_block_payout: Amount,
 }
 
 /// The answer to `get_transaction`.
@@ -440,8 +453,8 @@ fn transaction_view(network: Network, transaction: &Transaction) -> TransactionV
         id: transaction_id(transaction).to_string(),
         sender: encode_address(network, &transaction.body.sender),
         recipient: encode_address(network, &transaction.body.recipient),
-        amount: transaction.body.amount,
-        fee: transaction.body.fee,
+        amount: Amount(transaction.body.amount),
+        fee: Amount(transaction.body.fee),
         nonce: transaction.body.nonce,
         size: raw.len(),
         carries_key: transaction.body.public_key.is_some(),
@@ -522,15 +535,15 @@ fn block_payouts(chain: &Chain, stored: &StoredBlock) -> Option<PayoutsView> {
         divide_miner_pool(rewards.miner_pool, &weights, block.share_header.miner).ok()?
     };
     Some(PayoutsView {
-        reward: rewards.reward,
-        fees,
-        treasury: rewards.treasury,
+        reward: Amount(rewards.reward),
+        fees: Amount(fees),
+        treasury: Amount(rewards.treasury),
         unlocks_at_height: maturity_height(bucket_day(stored.height())),
         miners: miners
             .into_iter()
             .map(|(address, amount)| Payout {
                 address: encode_address(chain.network(), &address),
-                amount,
+                amount: Amount(amount),
             })
             .collect(),
     })
@@ -627,19 +640,21 @@ pub fn share(node: &Node, id: Hash256) -> Result<ShareView, ErrorObjectOwned> {
 pub fn account(node: &Node, address: Address) -> AccountView {
     let chain = node.chain();
     let state = chain.best_state();
+    let nonce = state.nonce(&address);
     let locked = state
         .lock_ledger()
         .filter(|(_, owner, _)| **owner == address)
         .map(|(day, _, amount)| LockedBucket {
             day,
-            amount,
+            amount: Amount(amount),
             unlocks_at_height: maturity_height(day),
         })
         .collect();
     AccountView {
         address: encode_address(chain.network(), &address),
-        balance: state.balance(&address),
-        nonce: state.nonce(&address),
+        balance: Amount(state.balance(&address)),
+        nonce,
+        next_nonce: node.pool().next_nonce(&address, nonce),
         key_stored: state.stored_key(&address).is_some(),
         locked,
         at_height: chain.best_block().height(),
@@ -693,13 +708,13 @@ pub fn share_window(node: &Node) -> Result<ShareWindowView, ErrorObjectOwned> {
             id: best.id().to_string(),
         },
         total_weight: total.to_string(),
-        next_block_miner_pool: pool,
+        next_block_miner_pool: Amount(pool),
         miners: rows
             .into_iter()
             .map(|(address, weight, payout)| WindowMiner {
                 address: encode_address(chain.network(), &address),
                 weight: weight.to_string(),
-                next_block_payout: payout,
+                next_block_payout: Amount(payout),
             })
             .collect(),
     })
@@ -718,7 +733,7 @@ pub fn mining_status(
             hash_rate: 0,
             shares_found: 0,
             blocks_found: 0,
-            estimated_next_block_payout: 0,
+            estimated_next_block_payout: Amount(0),
         });
     };
     let chain = node.chain();
@@ -735,7 +750,7 @@ pub fn mining_status(
         hash_rate: mining.stats.hash_rate(),
         shares_found: mining.stats.shares.load(ordering) + mining.stats.blocks.load(ordering),
         blocks_found: mining.stats.blocks.load(ordering),
-        estimated_next_block_payout: estimate,
+        estimated_next_block_payout: Amount(estimate),
     })
 }
 
@@ -803,7 +818,7 @@ pub fn submit(node: &mut Node, raw: &str) -> Result<String, ErrorObjectOwned> {
         .map_err(|error| ErrorObjectOwned::owned(REJECTED, error.to_string(), None::<()>))
 }
 
-// ---- The module and the servers ----
+// ---- The module ----
 
 async fn on_node<R: Send + 'static>(
     context: &RpcContext,
@@ -902,17 +917,4 @@ pub fn module(context: RpcContext, access: Access) -> RpcModule<RpcContext> {
             .expect(register);
     }
     module
-}
-
-/// Starts serving `access`'s methods on `address`. Returns the address it
-/// listens on, which tells the port when `address` asked for any.
-pub async fn serve(
-    address: SocketAddr,
-    context: RpcContext,
-    access: Access,
-) -> std::io::Result<(SocketAddr, ServerHandle)> {
-    let server = Server::builder().build(address).await?;
-    let bound = server.local_addr()?;
-    let handle = server.start(module(context, access));
-    Ok((bound, handle))
 }

@@ -14,10 +14,14 @@
 //! - `--address <address>`: the address that receives mining rewards. The
 //!   node refuses one the wallet cannot sign for.
 //! - `--threads <n>`: miner threads. The default is half the cores.
-//! - `--rpc-bind <ip:port>`: the RPC address, which serves every method.
-//!   The default is `127.0.0.1:28281`.
+//! - `--rpc-bind <ip:port>`: the RPC address, which serves every method to
+//!   callers that hold the token in the data directory. Loopback addresses
+//!   only. The default is `127.0.0.1:28281`.
 //! - `--rpc-public <ip:port>`: a second RPC address that serves the read
-//!   methods only, for an explorer. Off by default.
+//!   methods only, for an explorer. Off by default. An address that is not
+//!   loopback needs the next two options.
+//! - `--rpc-public-cert <file>`, `--rpc-public-key <file>`: the TLS
+//!   certificate chain and key of `--rpc-public`, both PEM.
 
 #![forbid(unsafe_code)]
 
@@ -30,7 +34,8 @@ use std::sync::atomic::AtomicBool;
 use sc_crypto::decode_address;
 use sc_net::{Config, Multiaddr, NodeClient, SystemClock, start};
 use sc_node::mining::{self, MiningStats, wallet_can_sign_for};
-use sc_node::rpc::{self, Access, MiningInfo, RpcContext};
+use sc_node::rpc::{MiningInfo, RpcContext};
+use sc_node::rpc_server::{self, Cookie, Endpoint, Tls, check_local_address, check_public_address};
 use sc_pow::{ProofOfWork, SharedCaches, Verifier, self_test};
 use sc_primitives::constants::DEFAULT_RPC_PORT;
 use sc_primitives::{Address, Network};
@@ -38,7 +43,9 @@ use sc_primitives::{Address, Network};
 const USAGE: &str = "usage: scarecrowd [--network testnet] [--data-dir <path>] \
                      [--seed <address>]... [--listen <ip:port>]... \
                      [--mine --address <address> [--threads <n>]] \
-                     [--rpc-bind <ip:port>] [--rpc-public <ip:port>]";
+                     [--rpc-bind <ip:port>] \
+                     [--rpc-public <ip:port> \
+                     [--rpc-public-cert <file> --rpc-public-key <file>]]";
 
 /// The options given on the command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -51,6 +58,8 @@ struct Options {
     threads: Option<usize>,
     rpc_bind: SocketAddr,
     rpc_public: Option<SocketAddr>,
+    rpc_public_cert: Option<PathBuf>,
+    rpc_public_key: Option<PathBuf>,
 }
 
 fn socket_address(name: &str, text: &str) -> Result<SocketAddr, String> {
@@ -68,6 +77,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         threads: None,
         rpc_bind: SocketAddr::from(([127, 0, 0, 1], DEFAULT_RPC_PORT)),
         rpc_public: None,
+        rpc_public_cert: None,
+        rpc_public_key: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -121,6 +132,12 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--rpc-public" => {
                 options.rpc_public = Some(socket_address("--rpc-public", &value("--rpc-public")?)?);
             }
+            "--rpc-public-cert" => {
+                options.rpc_public_cert = Some(PathBuf::from(value("--rpc-public-cert")?));
+            }
+            "--rpc-public-key" => {
+                options.rpc_public_key = Some(PathBuf::from(value("--rpc-public-key")?));
+            }
             "--version" => return Err(format!("scarecrowd {}", env!("CARGO_PKG_VERSION"))),
             "--help" | "-h" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown option {other}\n{USAGE}")),
@@ -131,6 +148,18 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     }
     if !options.mine && (options.address.is_some() || options.threads.is_some()) {
         return Err("--address and --threads are miner options: give --mine too".to_string());
+    }
+    check_local_address(options.rpc_bind)?;
+    if options.rpc_public_cert.is_some() != options.rpc_public_key.is_some() {
+        return Err("--rpc-public-cert and --rpc-public-key go together".to_string());
+    }
+    let has_tls = options.rpc_public_cert.is_some();
+    match options.rpc_public {
+        Some(address) => check_public_address(address, has_tls)?,
+        None if has_tls => {
+            return Err("--rpc-public-cert and --rpc-public-key need --rpc-public".to_string());
+        }
+        None => {}
     }
     Ok(options)
 }
@@ -159,17 +188,7 @@ fn default_miner_threads() -> usize {
 
 /// Starts the RPC servers on a thread of their own. Returns once they
 /// listen, or with the reason they cannot.
-fn start_rpc(
-    context: RpcContext,
-    local: SocketAddr,
-    public: Option<SocketAddr>,
-) -> Result<(), String> {
-    if !local.ip().is_loopback() {
-        tracing::warn!(
-            "--rpc-bind {local} is not a loopback address: anyone who can reach it can submit \
-             transactions and read the miner's status. --rpc-public serves the read methods only"
-        );
-    }
+fn start_rpc(context: RpcContext, endpoints: Vec<(SocketAddr, Endpoint)>) -> Result<(), String> {
     let (ready, started) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("scarecrow-rpc".to_string())
@@ -187,12 +206,15 @@ fn start_rpc(
             };
             runtime.block_on(async move {
                 let mut handles = Vec::new();
-                let mut addresses = vec![(local, Access::Local)];
-                addresses.extend(public.map(|address| (address, Access::Public)));
-                for (address, access) in addresses {
-                    match rpc::serve(address, context.clone(), access).await {
+                for (address, endpoint) in endpoints {
+                    let serves = match &endpoint {
+                        Endpoint::Local(_) => "every method, with the token",
+                        Endpoint::Public(None) => "the read methods",
+                        Endpoint::Public(Some(_)) => "the read methods, over TLS",
+                    };
+                    match rpc_server::serve(address, context.clone(), endpoint).await {
                         Ok((bound, handle)) => {
-                            tracing::info!("RPC ({access:?} methods) on {bound}");
+                            tracing::info!("RPC on {bound}: {serves}");
                             handles.push(handle);
                         }
                         Err(error) => {
@@ -252,12 +274,22 @@ fn main() -> ExitCode {
         eprintln!("no data directory: give --data-dir");
         return ExitCode::FAILURE;
     };
+    let tls = match (&options.rpc_public_cert, &options.rpc_public_key) {
+        (Some(certificate), Some(key)) => match Tls::load(certificate, key) {
+            Ok(tls) => Some(tls),
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => None,
+    };
     if let Err(error) = self_test() {
         eprintln!("RandomX self-test failed: {error}");
         return ExitCode::FAILURE;
     }
 
-    let mut config = Config::testnet(Some(data_dir), options.seeds.clone());
+    let mut config = Config::testnet(Some(data_dir.clone()), options.seeds.clone());
     if !options.listen.is_empty() {
         config.listen = options.listen.clone();
     }
@@ -292,7 +324,22 @@ fn main() -> ExitCode {
         node: handle.client(),
         mining: mining.clone(),
     };
-    if let Err(error) = start_rpc(context, options.rpc_bind, options.rpc_public) {
+    // The node holds the data directory by now, so this never replaces the
+    // token of another node that runs on it.
+    let cookie = match Cookie::create(&data_dir) {
+        Ok(cookie) => cookie,
+        Err(error) => {
+            eprintln!("the RPC token could not be written to the data directory: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut endpoints = vec![(options.rpc_bind, Endpoint::Local(cookie))];
+    endpoints.extend(
+        options
+            .rpc_public
+            .map(|address| (address, Endpoint::Public(tls))),
+    );
+    if let Err(error) = start_rpc(context, endpoints) {
         eprintln!("{error}");
         return ExitCode::FAILURE;
     }
@@ -415,10 +462,33 @@ mod tests {
             "--rpc-bind",
             "127.0.0.1:9000",
             "--rpc-public",
-            "0.0.0.0:9001",
+            "127.0.0.1:9001",
         ]))
         .unwrap();
         assert_eq!(options.rpc_bind, "127.0.0.1:9000".parse().unwrap());
-        assert_eq!(options.rpc_public, Some("0.0.0.0:9001".parse().unwrap()));
+        assert_eq!(options.rpc_public, Some("127.0.0.1:9001".parse().unwrap()));
+    }
+
+    #[test]
+    fn the_full_rpc_is_refused_on_an_address_that_is_not_loopback() {
+        for address in ["0.0.0.0:28281", "192.0.2.1:28281", "[::]:28281"] {
+            let error = parse(args(&["--rpc-bind", address])).unwrap_err();
+            assert!(error.contains("not a loopback address"), "{error}");
+        }
+        assert!(parse(args(&["--rpc-bind", "[::1]:28281"])).is_ok());
+    }
+
+    #[test]
+    fn the_public_rpc_needs_a_certificate_and_key_away_from_loopback() {
+        let public = ["--rpc-public", "0.0.0.0:9001"];
+        let error = parse(args(&public)).unwrap_err();
+        assert!(error.contains("--rpc-public-cert"), "{error}");
+        let cert = ["--rpc-public-cert", "cert.pem"];
+        let key = ["--rpc-public-key", "key.pem"];
+        assert!(parse(args(&[public, cert].concat())).is_err());
+        assert!(parse(args(&[public, key].concat())).is_err());
+        assert!(parse(args(&[public, cert, key].concat())).is_ok());
+        // Without --rpc-public they would silently do nothing.
+        assert!(parse(args(&[cert, key].concat())).is_err());
     }
 }

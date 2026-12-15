@@ -26,7 +26,11 @@ Exact versions of everything, including indirect dependencies, are in
 | Logs | `tracing` | 0.1.44 | MIT | `sc-net`, `sc-node` | The logging facade libp2p and `jmt` already use, so all logs go one way. |
 | Log output | `tracing-subscriber` | 0.3.24, default features off; features `fmt`, `std`, `ansi` | MIT | `sc-node` | Prints the logs of `scarecrowd` to standard error. No filter, file or network output. |
 | RPC server | `jsonrpsee` | 0.26.2, default features off; feature `server` | MIT | `sc-node` | JSON-RPC 2.0 over HTTP and WebSocket on one port, with subscriptions, which `subscribe` needs. Runs on `tokio`, which the node already uses. Widely used, by Polkadot among others. |
-| RPC client | `jsonrpsee-http-client` and `jsonrpsee-core`, feature `client` | 0.26.2, default features off | MIT | `sc-wallet` | The same project's HTTP client. Used directly rather than through `jsonrpsee`, because that turns on TLS, which brings `rustls` and a root certificate bundle under a licence `deny.toml` does not allow. The wallet talks to a local node over plain HTTP and needs none of it. |
+| RPC client | `jsonrpsee-http-client` and `jsonrpsee-core`, feature `client` | 0.26.2, default features off | MIT | `sc-wallet` | The same project's HTTP client. Used directly rather than through `jsonrpsee`, because that turns on TLS, which brings `rustls` and a root certificate bundle under a licence `deny.toml` does not allow. The wallet talks to a node on a loopback address over plain HTTP and needs none of it. |
+| RPC requests | `http` | 1.6.0 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | The types of `hyper` and `jsonrpsee` for headers, hosts and URLs. Reads the Host header, and checks that the wallet's URL is a loopback one. Already in the build through them. |
+| RPC checks | `tower` | 0.5.3, default features off; feature `util` | MIT | `sc-node` | The service interface of `jsonrpsee`'s server. Puts the Host and token checks in front of it. Already in the build through it. |
+| TLS for `--rpc-public` | `tokio-rustls`, with `rustls` | 0.26.6 and 0.23.49, default features off; feature `aws_lc_rs` | MIT or Apache-2.0; `rustls` also ISC | `sc-node` | The standard Rust TLS library. Runs on the `aws-lc-rs` the node already links, so it adds no second cryptography library. Server side only: no root certificates. See Q108. |
+| Names in a certificate | `rustls-webpki` | 0.103.17, default features off; feature `std` | ISC | `sc-node` | Tells whether the certificate of `--rpc-public` is for the name in a Host header, as a TLS client would. `rustls` brings it. See Q107. |
 | RPC values | `serde` | 1.0.230, feature `derive` | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | Turns the RPC's views into JSON and back. `jsonrpsee` is built on it. |
 | JSON | `serde_json` | 1.0.157 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | The JSON `jsonrpsee` uses. Was test-only until milestone 7. |
 | Hex | `hex` | 0.4.3 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | IDs and raw transactions travel as hex in the RPC. Already in the build through `jmt`. |
@@ -34,7 +38,7 @@ Exact versions of everything, including indirect dependencies, are in
 | Key seeds | `hkdf` (RustCrypto) | 0.13.0 | MIT or Apache-2.0 | `sc-wallet` | HKDF, named in the specification, over `sha3` 0.12. Brings `hmac` 0.13.0. The wallet uses `SimpleHkdf`, the form that works with any hash, because `sha3` 0.12 does not offer the interface the faster form needs. The output is the same RFC 5869 HKDF, as the independent vectors show. See Q100. |
 | Key file key | `argon2` (RustCrypto) | 0.6.0, default features off; feature `alloc` | MIT or Apache-2.0 | `sc-wallet` | Argon2id, named in the specification. Brings `blake2` 0.11 and `base64ct`. |
 | Key file encryption | `chacha20poly1305` (RustCrypto) | 0.11.0, default features off; feature `alloc` | MIT or Apache-2.0 | `sc-wallet` | XChaCha20-Poly1305, named in the specification. The 24-byte nonce can be random without a counter. |
-| Random numbers | `getrandom` | 0.4.4 | MIT or Apache-2.0 | `sc-wallet` | The operating system's random source, for the entropy, the salt and the nonce. Works on Linux, macOS and Windows. |
+| Random numbers | `getrandom` | 0.4.4 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | The operating system's random source, for the RPC token and for the wallet's entropy, salt and nonce. Works on Linux, macOS and Windows. |
 | Passphrase entry | `rpassword` | 7.5.5 | Apache-2.0 | `sc-wallet` | Reads the passphrase from the terminal without showing it, on Unix and Windows. Brings `rtoolbox`, by the same author. |
 | Wiping secrets | `zeroize` | 1.9.2 | MIT or Apache-2.0 | `sc-wallet` | Clears the entropy, key seeds, phrase and passphrase from memory when they are dropped. Already in the build through the RustCrypto crates. |
 
@@ -54,7 +58,9 @@ and for the wallet `bip39`, `hkdf`, `argon2`, `chacha20poly1305`,
 `getrandom`, `rpassword` and `zeroize`. `sc-node` now also depends on
 `sc-crypto`, and `sc-wallet` on `sc-primitives` and `sc-crypto`. `tokio`
 gains `rt-multi-thread` and `net` in `sc-node`, for the RPC server's
-runtime.
+runtime. Revision 10 added `tokio-rustls`, `rustls-webpki`, `http`, `tower`
+and `getrandom` to `sc-node`, and `http` to `sc-wallet`, for the RPC's
+security.
 
 `jsonrpsee`'s server brings `hyper`, `http`, `tower` and `soketto`, its
 WebSocket library. None of them touches consensus: the RPC reads the node
@@ -91,6 +97,7 @@ These are never linked into a binary.
 | Reading test vectors | `serde_json` | 1.0.157 | MIT or Apache-2.0 | `sc-crypto` and `sc-wallet` tests | Reads the NIST, Wycheproof and wallet vector files, which are JSON. |
 | Key cross-check | `ml-dsa` (RustCrypto) | exactly 0.1.3 | MIT or Apache-2.0 | `sc-wallet` tests | Each wallet key seed is turned into a key by both ML-DSA-44 libraries, which must agree. |
 | RPC clients | `jsonrpsee-http-client`, `jsonrpsee-ws-client` and `jsonrpsee-core`, default features off | 0.26.2 | MIT | `sc-node` tests | Call the RPC over HTTP, and `subscribe` over WebSocket, without TLS. |
+| Certificates | `rcgen` | 0.14.12, default features off; features `aws_lc_rs`, `pem` | MIT or Apache-2.0 | `sc-node` tests | Makes the self-signed certificates of the TLS tests as they run, so no private key is in the repository. By the authors of `rustls`. |
 
 ## Test vectors
 

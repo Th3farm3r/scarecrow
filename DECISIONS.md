@@ -20,7 +20,9 @@ Entries are dated. All dates are UTC.
 - [Part 12. Questions settled by revision 7](#part-12-questions-settled-by-revision-7)
 - [Part 13. Rulings from revision 9 of the specification](#part-13-rulings-from-revision-9-of-the-specification)
 - [Part 14. Questions settled by revision 9](#part-14-questions-settled-by-revision-9)
-- [Part 15. Open questions](#part-15-open-questions)
+- [Part 15. Rulings from revision 10 of the specification](#part-15-rulings-from-revision-10-of-the-specification)
+- [Part 16. Questions settled by revision 10](#part-16-questions-settled-by-revision-10)
+- [Part 17. Open questions](#part-17-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -1564,138 +1566,65 @@ It is permissive, approved by the OSI, and compatible with shipping the
 workspace under MIT or Apache-2.0. The other choice would be to replace
 gossipsub, which the specification names.
 
-## Part 15. Open questions
+## Part 15. Rulings from revision 10 of the specification
 
-Each question states the default in force. Questions logged at milestone 7
-are added here.
+Revision 10 of the specification, dated 2026-12-15, answers the milestone 7
+report. Milestone 7's code stands, with the RPC tightened. Everything in
+this part is settled and is now written into the specification itself. The
+public test network waits for the answers to Q95.
 
-### Q88. How proof of work is checked off the event loop (revision 9, 2026-12-15)
+### R31. RPC security
 
-R27 moves proof-of-work checks to worker threads. Defaults:
+Leaving TLS out of the RPC clients is right for loopback. The real risks are
+other programs and web pages calling the node, and RPC that crosses a
+network in plain text.
 
-- The node first runs every rule that needs no hash. It then sends the job
-  to the workers and goes on with its networking. When the hash comes back,
-  the node finishes the share rules with it and adds the item. The share
-  rules check that the hash is for that share and under the key the rules
-  require, so a hash from a worker cannot be used for another share.
-- The node uses half the cores for its workers, at least one and at most
-  four. The workers share one RandomX cache per key, so more workers cost
-  little memory: about 2 MB each beyond the 256 MB cache. `scarecrowd` has
-  no option for the number: `--threads` belongs to the miner.
-- A share or block from gossip gets its verdict, and is passed on, once its
-  hash is known. Gossip now holds a message 30 seconds, not 2.5, so that
-  the verdict comes in time even when the workers are busy with sync. A
-  gossip item that waits for a missing parent is given "ignore" at once, as
-  at milestone 6, and published by the node when it is added.
-- A share or block this node mined is checked the same way before it is
-  published, because peers ban a node that sends a failed proof of work.
-  `submit_share` and `submit_block` therefore return the ID once the cheap
-  rules pass, and the item is added a moment later.
-- When a ban takes effect, the banned peer's checks still queued are
-  cancelled. Further failures from a peer already banned do not ban it
-  again.
-- The node's count of proof-of-work checks now counts hashes computed.
+- **Cookie token.** At each start the node writes a random token to a file
+  in the data directory, readable by its owner only. The full RPC refuses
+  every request without it. The CLI and the apps read the file.
+- **Browser attacks.** Every RPC address refuses a request whose Host header
+  is not a name or address it serves, and sends no CORS headers, so a web
+  page cannot reach the node through DNS rebinding or a cross-site request.
+- **No plain text across a network.** `--rpc-bind` accepts loopback
+  addresses only. `--rpc-public` on any other address requires a TLS
+  certificate and key, given with `--rpc-public-cert` and
+  `--rpc-public-key`. Otherwise it is bound to loopback behind a reverse
+  proxy that holds them.
+- **Remote nodes later.** When a wallet connects to a node on another
+  machine, it will verify the certificate with the operating system's trust
+  store or a pinned fingerprint, never with a bundled root list. Nothing
+  does so in phase 1.
 
-### Q89. Sync computes hashes ahead, and each once (revision 9, 2026-12-15)
+Two network tests are added: the RPC refuses a request without the token and
+one whose Host header names another site; and a non-loopback `--rpc-bind`,
+and a non-loopback `--rpc-public` without a certificate, stop the node at
+start.
 
-Checking shares one at a time, each waiting for its parent, would use one
-worker however many there are. Defaults:
+### R32. Three defaults of milestone 7 change
 
-- Header sync computes the hashes of a batch of headers on all the workers
-  at once, after the checks that need no hash. The blocks are requested
-  once all the hashes are back and good.
-- A share that arrives in answer to a request has its hash computed at once
-  if the block its candidate names is known, before its parent is added.
-- A hash computed ahead is kept, up to 8,192 of them, and used when its
-  share's turn comes. A block therefore has its hash computed once during
-  sync, not twice as Q74 described.
-- A hash computed ahead is computed before the cheap rules run on its share.
-  Only shares and headers the node asked for are hashed ahead, so a peer can
-  cause at most one request's worth.
-- No new sync request goes out while hashes from the last one are still
-  being checked, so that a slow machine is not sent the same shares again.
+- **Q96.** Amounts in the RPC are decimal strings of wisps, not JSON
+  numbers. JavaScript reads a JSON number exactly only up to 2^53, which is
+  about 90 million straw, and the Barn and the wallet's interface are
+  JavaScript.
+- **Q99.** A `--rpc-bind` that is not loopback is refused, not warned about.
+- **Q102.** `get_account` also returns the next nonce counting the pool's
+  transactions, and the CLI uses it, so several sends from one address can
+  wait in the pool together.
 
-### Q90. What an address ban covers (revision 9, 2026-12-15)
+### R33. Seven defaults of milestone 7 stand
 
-R27 extends a ban to the peer's IP address, or its /64 prefix for IPv6.
-Defaults:
+Q97, Q98, Q100, Q101, Q103, Q104 and Q105 stand as taken.
 
-- The address is the one the connection came from, or the one dialed. If
-  the peer has already disconnected, the node uses the address it last had,
-  from a list of the last 1,024 peers that left.
-- An IPv4 address written as IPv6 counts as the IPv4 address.
-- A ban closes the connections of every other peer on that address, refuses
-  new connections from it, and stops the node from dialing it.
-- Loopback addresses are never banned by address. A node behind a shared
-  address, such as a carrier's NAT, is banned with the peer that failed.
-- The stored bans are keyed by peer ID or address, so the storage format
-  becomes 3 and a milestone 6 database is refused. Delete the data
-  directory to start again.
-- The test of R27 needs an IPv4 address on the test machine that is not
-  loopback. It finds one by connecting a UDP socket to a documentation
-  address, which sends nothing, and fails with a plain message if there is
-  none.
+### R34. Seed servers get 2 GB of memory and 2 cores
 
-### Q91. How transactions return after a reorganization (revision 9, 2026-12-15)
+That leaves room for the chain to grow over the test network's life. It
+replaces the 1 GB that MEASUREMENTS.md first gave.
 
-R27 returns to the pool the transactions of blocks that a reorganization
-undoes. Defaults:
+## Part 16. Questions settled by revision 10
 
-- After the best block changes, the node walks back from the old best block
-  to the first block that is also on the new chain. The blocks it passes
-  were undone.
-- Their transactions and those already in the pool are inserted again, each
-  sender's in nonce order, against the new best state. Those that are no
-  longer valid are dropped, for example those the new chain includes.
-- Returned transactions are not sent to peers again. Peers saw them when
-  they were first sent.
-
-### Q92. The listen address (revision 9, 2026-12-15)
-
-R27 adds `--listen <ip:port>`. Defaults: the value is an IPv4 address and
-port, or an IPv6 address in brackets and a port, such as `[::]:28280`. Host
-names are refused. With no `--listen`, the node listens on port 28280 on
-every IPv4 interface, as at milestone 6. Listening on IPv6 too takes
-`--listen 0.0.0.0:28280 --listen [::]:28280`.
-
-### Q93. The mining loop comes before the measurement (milestone 7, 2026-12-15)
-
-R29 asks for a node's memory and CPU while it follows local miners, before
-other milestone 7 work. `scarecrowd` could not mine yet. Default: the loop
-that mines on a running node was written first, in the `sc-node` library
-(`mining`), and the measurement runs two mining nodes with it.
-`scarecrowd --mine` uses the same loop. The loop takes the pool's
-transactions, highest fee per byte first and each sender's in nonce order,
-and builds a new template when the best share, the best block or the pool
-changes. It checks for a change after each batch of 256 hashes a thread.
-
-### Q94. The measurement program runs on Linux only (milestone 7, 2026-12-15)
-
-The portability rule asks that every place without a portable option be
-logged. Default: the measurement program, `crates/sc-node/examples/measure.rs`,
-reads a process's peak memory and CPU time from `/proc`, which only Linux
-has. The standard library offers no portable way to read another process's
-memory. It is a tool for sizing seed servers, which run Linux, and no part
-of the node or the wallet depends on it.
-
-### Q95. The public network's start time, genesis note and seeds (milestone 7, 2026-12-15)
-
-The public network's genesis takes the announced start as its timestamp, and
-its note includes the ID of a recent Bitcoin block. The specification gives
-neither, and the seed list needs hosts that are not named yet. **Needs an
-answer: the start time, the Bitcoin block, and the seed addresses.**
-Defaults until then:
-
-- The genesis stays as it is: 2026-12-14 00:00 UTC, with the note
-  `Scarecrow test network, phase 1.` Changing either changes the genesis ID
-  and its independent vectors, and nodes on the old genesis cannot talk to
-  nodes on the new one. That is acceptable, as the test network can be
-  reset, but it is done once, with the real values.
-- The note is planned as `Scarecrow test network, phase 1. Bitcoin <height>
-  <block ID>.`, with the block ID in its usual byte-reversed hex form.
-- `scarecrowd` has no built-in seed list. A node finds peers through
-  `--seed` only. When the seed hosts are named, their addresses become the
-  default for `--seed`.
+Each of these was logged at milestone 7 with the default below. Revision 10
+rules on all of them: Q96, Q99 and Q102 change by R31 and R32, and the other
+seven stand by R33. The text of each is kept as it was logged.
 
 ### Q96. RPC conventions (milestone 7, 2026-12-15)
 
@@ -1893,3 +1822,238 @@ no portable option logged. Review at milestone 7:
   as Git Bash.
 - Only Linux was built and tested. macOS and Windows builds are not checked
   by anything yet.
+
+## Part 17. Open questions
+
+Each question states the default in force. Revision 10 does not mention Q88
+to Q94, which were logged while revision 9 was applied, so they stay here.
+Q95 waits for an answer.
+
+### Q88. How proof of work is checked off the event loop (revision 9, 2026-12-15)
+
+R27 moves proof-of-work checks to worker threads. Defaults:
+
+- The node first runs every rule that needs no hash. It then sends the job
+  to the workers and goes on with its networking. When the hash comes back,
+  the node finishes the share rules with it and adds the item. The share
+  rules check that the hash is for that share and under the key the rules
+  require, so a hash from a worker cannot be used for another share.
+- The node uses half the cores for its workers, at least one and at most
+  four. The workers share one RandomX cache per key, so more workers cost
+  little memory: about 2 MB each beyond the 256 MB cache. `scarecrowd` has
+  no option for the number: `--threads` belongs to the miner.
+- A share or block from gossip gets its verdict, and is passed on, once its
+  hash is known. Gossip now holds a message 30 seconds, not 2.5, so that
+  the verdict comes in time even when the workers are busy with sync. A
+  gossip item that waits for a missing parent is given "ignore" at once, as
+  at milestone 6, and published by the node when it is added.
+- A share or block this node mined is checked the same way before it is
+  published, because peers ban a node that sends a failed proof of work.
+  `submit_share` and `submit_block` therefore return the ID once the cheap
+  rules pass, and the item is added a moment later.
+- When a ban takes effect, the banned peer's checks still queued are
+  cancelled. Further failures from a peer already banned do not ban it
+  again.
+- The node's count of proof-of-work checks now counts hashes computed.
+
+### Q89. Sync computes hashes ahead, and each once (revision 9, 2026-12-15)
+
+Checking shares one at a time, each waiting for its parent, would use one
+worker however many there are. Defaults:
+
+- Header sync computes the hashes of a batch of headers on all the workers
+  at once, after the checks that need no hash. The blocks are requested
+  once all the hashes are back and good.
+- A share that arrives in answer to a request has its hash computed at once
+  if the block its candidate names is known, before its parent is added.
+- A hash computed ahead is kept, up to 8,192 of them, and used when its
+  share's turn comes. A block therefore has its hash computed once during
+  sync, not twice as Q74 described.
+- A hash computed ahead is computed before the cheap rules run on its share.
+  Only shares and headers the node asked for are hashed ahead, so a peer can
+  cause at most one request's worth.
+- No new sync request goes out while hashes from the last one are still
+  being checked, so that a slow machine is not sent the same shares again.
+
+### Q90. What an address ban covers (revision 9, 2026-12-15)
+
+R27 extends a ban to the peer's IP address, or its /64 prefix for IPv6.
+Defaults:
+
+- The address is the one the connection came from, or the one dialed. If
+  the peer has already disconnected, the node uses the address it last had,
+  from a list of the last 1,024 peers that left.
+- An IPv4 address written as IPv6 counts as the IPv4 address.
+- A ban closes the connections of every other peer on that address, refuses
+  new connections from it, and stops the node from dialing it.
+- Loopback addresses are never banned by address. A node behind a shared
+  address, such as a carrier's NAT, is banned with the peer that failed.
+- The stored bans are keyed by peer ID or address, so the storage format
+  becomes 3 and a milestone 6 database is refused. Delete the data
+  directory to start again.
+- The test of R27 needs an IPv4 address on the test machine that is not
+  loopback. It finds one by connecting a UDP socket to a documentation
+  address, which sends nothing, and fails with a plain message if there is
+  none.
+
+### Q91. How transactions return after a reorganization (revision 9, 2026-12-15)
+
+R27 returns to the pool the transactions of blocks that a reorganization
+undoes. Defaults:
+
+- After the best block changes, the node walks back from the old best block
+  to the first block that is also on the new chain. The blocks it passes
+  were undone.
+- Their transactions and those already in the pool are inserted again, each
+  sender's in nonce order, against the new best state. Those that are no
+  longer valid are dropped, for example those the new chain includes.
+- Returned transactions are not sent to peers again. Peers saw them when
+  they were first sent.
+
+### Q92. The listen address (revision 9, 2026-12-15)
+
+R27 adds `--listen <ip:port>`. Defaults: the value is an IPv4 address and
+port, or an IPv6 address in brackets and a port, such as `[::]:28280`. Host
+names are refused. With no `--listen`, the node listens on port 28280 on
+every IPv4 interface, as at milestone 6. Listening on IPv6 too takes
+`--listen 0.0.0.0:28280 --listen [::]:28280`.
+
+### Q93. The mining loop comes before the measurement (milestone 7, 2026-12-15)
+
+R29 asks for a node's memory and CPU while it follows local miners, before
+other milestone 7 work. `scarecrowd` could not mine yet. Default: the loop
+that mines on a running node was written first, in the `sc-node` library
+(`mining`), and the measurement runs two mining nodes with it.
+`scarecrowd --mine` uses the same loop. The loop takes the pool's
+transactions, highest fee per byte first and each sender's in nonce order,
+and builds a new template when the best share, the best block or the pool
+changes. It checks for a change after each batch of 256 hashes a thread.
+
+### Q94. The measurement program runs on Linux only (milestone 7, 2026-12-15)
+
+The portability rule asks that every place without a portable option be
+logged. Default: the measurement program, `crates/sc-node/examples/measure.rs`,
+reads a process's peak memory and CPU time from `/proc`, which only Linux
+has. The standard library offers no portable way to read another process's
+memory. It is a tool for sizing seed servers, which run Linux, and no part
+of the node or the wallet depends on it.
+
+### Q95. The public network's start time, genesis note and seeds (milestone 7, 2026-12-15)
+
+The public network's genesis takes the announced start as its timestamp, and
+its note includes the ID of a recent Bitcoin block. The specification gives
+neither, and the seed list needs hosts that are not named yet. **Needs an
+answer: the start time, the Bitcoin block, and the seed addresses.**
+Defaults until then:
+
+- The genesis stays as it is: 2026-12-14 00:00 UTC, with the note
+  `Scarecrow test network, phase 1.` Changing either changes the genesis ID
+  and its independent vectors, and nodes on the old genesis cannot talk to
+  nodes on the new one. That is acceptable, as the test network can be
+  reset, but it is done once, with the real values.
+- The note is planned as `Scarecrow test network, phase 1. Bitcoin <height>
+  <block ID>.`, with the block ID in its usual byte-reversed hex form.
+- `scarecrowd` has no built-in seed list. A node finds peers through
+  `--seed` only. When the seed hosts are named, their addresses become the
+  default for `--seed`.
+
+### Q106. How the token travels (revision 10, 2026-12-15)
+
+R31 names a token in a file, but not the file or how a request carries it.
+Defaults:
+
+- The token is 32 bytes from the operating system's random source, written
+  as 64 hex digits to `rpc-cookie` in the data directory. Each start writes
+  a new file and renames it into place. The file stays when the node stops,
+  and the token in it is then worth nothing.
+- A request carries it as `Authorization: Bearer <token>`, over HTTP and at
+  the start of a WebSocket. A request without it gets HTTP status 401, and
+  one with the wrong Host header gets 403, before the RPC reads either.
+- The node writes the file only after it has opened the database, so a
+  second node started on the same directory fails without replacing the
+  first node's token.
+- The JavaScript of a web page cannot set that header on a WebSocket. An app
+  whose interface is a web page must therefore hold the connection in its
+  own native part, which also keeps the token out of the page.
+- On Unix the file is readable by its owner only. Windows has no such mode,
+  as for the key file (Q105): the default data directory is in the user's
+  profile, which is private by default.
+
+### Q107. Which names a public address serves (revision 10, 2026-12-15)
+
+R31 refuses a Host header that is not a name the address serves, but no
+option names them. Defaults:
+
+- On a loopback address: `localhost` and every loopback address, with any
+  port.
+- With a certificate: also the names and IP addresses the certificate is
+  for, wildcards included. The check is the one a TLS client makes, from
+  `rustls-webpki`.
+- A reverse proxy in front of a loopback address must therefore send a
+  loopback Host header to the node. nginx does so by default when
+  `proxy_pass` names the loopback address. Caddy needs `header_up Host
+  {upstream_hostport}`.
+
+### Q108. TLS on the public address (revision 10, 2026-12-15)
+
+Defaults:
+
+- TLS 1.3 only, through `rustls` on the `aws-lc-rs` the node already uses
+  for signatures, so no second cryptography library is added for it. Every
+  current browser speaks TLS 1.3.
+- The certificate file holds the PEM chain, the server's own certificate
+  first. The node reads both files once, before it starts, and stops if they
+  cannot be read or do not belong together. A renewed certificate takes a
+  restart.
+- Either option without the other, or both without `--rpc-public`, is
+  refused. With a certificate, a loopback `--rpc-public` speaks TLS too.
+- `jsonrpsee`'s server has no TLS, so `rpc_server` accepts the connections
+  and hands them to it, for all the addresses alike.
+
+### Q109. A web page can open a WebSocket to the public address (revision 10, 2026-12-15)
+
+The Host check and the missing CORS headers stop a page of another site from
+reading HTTP answers. Browsers do not apply CORS to a WebSocket, so such a
+page can still open one to `--rpc-public` and read what it serves. The full
+RPC is not affected, because it needs the token. Default: this is allowed.
+The address serves public chain data to anyone, it is off by default, and an
+explorer's own page may be served from another name. What a page could learn
+is that this computer runs a node, its peer count and its pool. Refusing a
+WebSocket whose Origin header names another host would close it.
+
+### Q110. How the CLI finds the token, and sends again (revision 10, 2026-12-15)
+
+Defaults:
+
+- `scarecrow-cli` gains `--data-dir <path>`, the node's data directory, to
+  find the token. It defaults to `.scarecrow/testnet` in the home directory,
+  as the node's own does.
+- `--rpc` takes an `http://` URL of a loopback address only. With any other,
+  the CLI would send the token across a network in plain text.
+- `get_account` gives the new value as `next_nonce`, beside `nonce`, which
+  stays the nonce in the state after the best block. A transfer carries the
+  public key exactly when `next_nonce` is 0.
+- A balance does not show what the sender's transfers in the pool will take.
+  The CLI still picks the first address whose balance covers the amount and
+  fee. If the node refuses the transfer, the CLI tries the next address that
+  could pay, and reports the node's reason if none is left.
+
+### Q111. `get_pool` fails on a very full pool (revision 10, 2026-12-15)
+
+Found while revision 10 was applied. `jsonrpsee` limits an answer to 10 MB.
+`get_pool` returns each transaction in full, in hex, so past about 1,800
+waiting transfers it answers with an error instead of the list. The pool
+holds up to 16 MB, about 6,000 transfers. Nothing in this repository calls
+`get_pool`, but the Barn will. Default: unchanged, because the fix changes
+the method's form. The simplest is to leave `raw` out of `get_pool`:
+`get_transaction` returns it for any one transaction.
+
+### Q112. A share's nonce is still a JSON number (revision 10, 2026-12-15)
+
+R32 changes amounts only. The `nonce` of a share, in `get_share` and
+`get_block`, has the same weakness: it is any 64-bit number the miner chose.
+This node's miner counts up from 0, so its nonces stay small, but another
+miner's may pass 2^53, and JavaScript would then read it wrongly and could
+not compute the share's ID again. Default: unchanged. A decimal string, as
+for amounts, would fix it. An account's nonce counts transactions and stays
+small.

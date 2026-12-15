@@ -1,7 +1,7 @@
 //! `scarecrow-cli`: the Scarecrow command-line wallet.
 //!
 //! ```text
-//! scarecrow-cli [--wallet <path>] [--rpc <url>] <command>
+//! scarecrow-cli [--wallet <path>] [--rpc <url>] [--data-dir <path>] <command>
 //!
 //!   new-wallet               create a wallet and show its recovery phrase once
 //!   restore                  rebuild a wallet from its recovery phrase
@@ -13,7 +13,9 @@
 //!
 //! The wallet file defaults to `.scarecrow/testnet-wallet.dat` in the home
 //! directory, apart from the node's data so that resetting the node keeps
-//! it. The node's RPC defaults to `http://127.0.0.1:28281`.
+//! it. The node's RPC defaults to `http://127.0.0.1:28281`. The wallet reads
+//! the token the RPC asks for from the node's data directory, which defaults
+//! to `.scarecrow/testnet` in the home directory, as the node's own does.
 //!
 //! The passphrase is asked for on the terminal. For scripts, the
 //! `SCARECROW_PASSPHRASE` environment variable gives it instead.
@@ -27,7 +29,7 @@ use std::process::ExitCode;
 
 use sc_crypto::{decode_address, encode_address};
 use sc_primitives::Network;
-use sc_wallet::client::{Client, DEFAULT_RPC_URL};
+use sc_wallet::client::{Client, ClientError, DEFAULT_RPC_URL};
 use sc_wallet::keyfile::{self, WalletContents};
 use sc_wallet::keys::wallet_key;
 use sc_wallet::phrase::{Entropy, from_phrase, to_phrase};
@@ -36,7 +38,8 @@ use zeroize::Zeroizing;
 
 const NETWORK: Network = Network::Testnet;
 
-const USAGE: &str = "usage: scarecrow-cli [--wallet <path>] [--rpc <url>] <command>
+const USAGE: &str = "usage: scarecrow-cli [--wallet <path>] [--rpc <url>] [--data-dir <path>] \
+                     <command>
 
 commands:
   new-wallet               create a wallet and show its recovery phrase once
@@ -54,19 +57,18 @@ const PASSPHRASE_VARIABLE: &str = "SCARECROW_PASSPHRASE";
 struct Options {
     wallet: PathBuf,
     rpc: String,
+    /// The node's data directory.
+    data_dir: PathBuf,
     command: Vec<String>,
 }
 
-fn default_wallet() -> Option<PathBuf> {
-    Some(
-        std::env::home_dir()?
-            .join(".scarecrow")
-            .join("testnet-wallet.dat"),
-    )
+fn in_scarecrow_dir(name: &str) -> Option<PathBuf> {
+    Some(std::env::home_dir()?.join(".scarecrow").join(name))
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut wallet = None;
+    let mut data_dir = None;
     let mut rpc = DEFAULT_RPC_URL.to_string();
     let mut args = args.into_iter();
     let mut command = Vec::new();
@@ -74,6 +76,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         match arg.as_str() {
             "--wallet" => wallet = Some(PathBuf::from(args.next().ok_or("--wallet needs a path")?)),
             "--rpc" => rpc = args.next().ok_or("--rpc needs a URL")?,
+            "--data-dir" => {
+                data_dir = Some(PathBuf::from(args.next().ok_or("--data-dir needs a path")?));
+            }
             "--help" | "-h" => return Err(USAGE.to_string()),
             "--version" => return Err(format!("scarecrow-cli {}", env!("CARGO_PKG_VERSION"))),
             _ => {
@@ -86,11 +91,15 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         return Err(USAGE.to_string());
     }
     let wallet = wallet
-        .or_else(default_wallet)
+        .or_else(|| in_scarecrow_dir("testnet-wallet.dat"))
         .ok_or("no home directory: give --wallet")?;
+    let data_dir = data_dir
+        .or_else(|| in_scarecrow_dir("testnet"))
+        .ok_or("no home directory: give --data-dir")?;
     Ok(Options {
         wallet,
         rpc,
+        data_dir,
         command,
     })
 }
@@ -136,6 +145,10 @@ fn store(
 ) -> Result<(), String> {
     let bytes = keyfile::seal(contents, passphrase).map_err(|error| error.to_string())?;
     keyfile::save(&options.wallet, &bytes, replace).map_err(|error| error.to_string())
+}
+
+fn connect(options: &Options) -> Result<Client, String> {
+    Client::new(&options.rpc, &options.data_dir).map_err(|error| error.to_string())
 }
 
 fn address_text(entropy: &Entropy, index: u32) -> String {
@@ -220,7 +233,7 @@ fn new_address(options: &Options) -> Result<(), String> {
 
 fn balance(options: &Options) -> Result<(), String> {
     let (contents, _) = open(options)?;
-    let client = Client::new(&options.rpc).map_err(|error| error.to_string())?;
+    let client = connect(options)?;
     let info = client.info().map_err(|error| error.to_string())?;
     let mut spendable = 0u128;
     let mut locked = 0u128;
@@ -268,22 +281,31 @@ fn send(options: &Options, args: &[String]) -> Result<(), String> {
         .map_err(|error| format!("{recipient} is not an address: {error}"))?;
     let amount = parse_straw(amount).map_err(|error| error.to_string())?;
     let (contents, _) = open(options)?;
-    let client = Client::new(&options.rpc).map_err(|error| error.to_string())?;
+    let client = connect(options)?;
 
-    // The first address that can pay the amount and its fee alone.
+    // The first address that can pay the amount and its fee alone. Transfers
+    // still in the pool are not in the balance. If they leave too little, the
+    // node refuses this one, and the next address is tried.
+    let mut refused = None;
     for index in 0..contents.addresses {
         let key = wallet_key(&contents.entropy, index);
         let text = encode_address(NETWORK, &key.address);
         let account = client.account(&text).map_err(|error| error.to_string())?;
-        let fee = minimum_fee(!account.key_stored);
+        let carries_key = account.next_carries_key();
+        let fee = minimum_fee(carries_key);
         if u128::from(account.balance) < u128::from(amount) + u128::from(fee) {
             continue;
         }
         let transaction =
-            signed_transfer(&key, account.nonce, account.key_stored, recipient, amount);
-        let id = client
-            .submit(&transaction)
-            .map_err(|error| error.to_string())?;
+            signed_transfer(&key, account.next_nonce, !carries_key, recipient, amount);
+        let id = match client.submit(&transaction) {
+            Ok(id) => id,
+            Err(error @ ClientError::Refused { .. }) => {
+                refused = Some(format!("the node refused the transfer: {error}"));
+                continue;
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         println!(
             "Sent {} straw from address {index}, fee {} straw. Transaction {id}",
             format_straw(amount),
@@ -291,10 +313,12 @@ fn send(options: &Options, args: &[String]) -> Result<(), String> {
         );
         return Ok(());
     }
-    Err(format!(
-        "no address of this wallet holds {} straw plus the fee",
-        format_straw(amount)
-    ))
+    Err(refused.unwrap_or_else(|| {
+        format!(
+            "no address of this wallet holds {} straw plus the fee",
+            format_straw(amount)
+        )
+    }))
 }
 
 fn history(options: &Options, args: &[String]) -> Result<(), String> {
@@ -309,7 +333,7 @@ fn history(options: &Options, args: &[String]) -> Result<(), String> {
     let ours: BTreeSet<String> = (0..contents.addresses)
         .map(|index| address_text(&contents.entropy, index))
         .collect();
-    let client = Client::new(&options.rpc).map_err(|error| error.to_string())?;
+    let client = connect(options)?;
     let tip = client
         .info()
         .map_err(|error| error.to_string())?

@@ -63,16 +63,37 @@ balance` shows when.
 ### RPC
 
 The node serves JSON-RPC 2.0 over HTTP and WebSocket on
-`127.0.0.1:28281`, or the address `--rpc-bind <ip:port>` gives. That address
-serves every method. `--rpc-public <ip:port>` opens a second address that
-serves the read methods only.
+`127.0.0.1:28281`, or the loopback address `--rpc-bind <ip:port>` gives. That
+address serves every method, to callers that hold the node's token. The node
+writes a new token at each start to `rpc-cookie` in its data directory, and
+each request carries it:
+
+```
+curl -H "Authorization: Bearer $(cat <data-dir>/rpc-cookie)" \
+    -H "Content-Type: application/json" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"get_info"}' http://127.0.0.1:28281
+```
+
+`--rpc-public <ip:port>` opens a second address that serves the read methods
+only, without a token. Unless it is a loopback address, it needs a TLS
+certificate and key, both PEM:
+
+```
+scarecrowd --rpc-public 0.0.0.0:443 \
+    --rpc-public-cert <file> --rpc-public-key <file>
+```
+
+Every address refuses a request whose Host header it does not serve: a
+loopback address serves loopback names, and a certificate adds the names it
+is for. A reverse proxy in front of a loopback address must send a loopback
+Host header.
 
 | Method | Parameters | Returns |
 | --- | --- | --- |
 | `get_info` | | Best block and share, their difficulties, peer count, whether the node is syncing |
 | `get_block` | height or block ID | The block, its transactions and what it paid |
 | `get_share` | share ID | The share |
-| `get_account` | address | Spendable balance, next nonce, locked amounts with unlock heights |
+| `get_account` | address | Spendable balance, nonce, the next nonce counting the pool, locked amounts with unlock heights |
 | `get_share_window` | | The payout window, summed by miner |
 | `get_transaction` | transaction ID | Whether it is in the pool, in a block, or unknown |
 | `get_pool` | | The transactions in the pool |
@@ -80,9 +101,9 @@ serves the read methods only.
 | `get_mining_status` | | Hash rate, shares and blocks found, estimated payout. Local address only |
 | `subscribe` | | Over WebSocket: new shares, new blocks and best-chain changes |
 
-IDs are hex and addresses Bech32m. Amounts are wisps. The node keeps no
-index by address: an app builds its own from blocks. DECISIONS.md, Q96 to
-Q99, has the details.
+IDs are hex and addresses Bech32m. Amounts are decimal strings of
+wisps. The node keeps no index by address: an app builds its own from
+blocks. DECISIONS.md has the details: R31, R32, Q96 to Q99 and Q106 to Q112.
 
 ## The wallet
 
@@ -99,7 +120,9 @@ scarecrow-cli history [--from <height>]
 never stored, and it is the only way to restore the wallet. The wallet file,
 `.scarecrow/testnet-wallet.dat` in the home directory unless `--wallet`
 names another, is encrypted under a passphrase. The wallet talks to the node
-at `http://127.0.0.1:28281` unless `--rpc` names another.
+at `http://127.0.0.1:28281` unless `--rpc` names another loopback address,
+and reads the node's token from its data directory: give `--data-dir` if the
+node has its own.
 
 ## Layout
 
