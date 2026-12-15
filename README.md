@@ -8,7 +8,8 @@ The coin is called straw. One straw divides into 100,000,000 wisps.
 
 ## Status
 
-Milestone 6 of 7 is complete. Built and tested so far:
+Milestone 7, the last of phase 1, is built and tested. It is complete once
+the public test network has run for 7 days. Built and tested:
 
 - the types, encoding, hashing, signatures and addresses;
 - the state transition: the runtime decides whether a transfer is acceptable
@@ -25,11 +26,14 @@ Milestone 6 of 7 is complete. Built and tested so far:
 - networking: the handshake, gossip of shares, blocks and transactions, sync
   from genesis, the transaction pool, peer scoring and bans, the stored peer
   list, proof-of-work checks on worker threads, and the `scarecrowd` options
-  for the network, the data directory, seed peers and listen addresses.
+  for the network, the data directory, seed peers and listen addresses;
+- mining in `scarecrowd`, the JSON-RPC interface for apps, and
+  `scarecrow-cli`, the wallet, with its recovery phrase and encrypted key
+  file;
+- fuzz targets for every decoder of what peers send, and dependency audits.
 
-`scarecrowd` joins the network, syncs and relays, but does not mine or serve
-RPC yet: those are the last milestone. The repository names no public seed
-peers until then.
+The repository names no public seed peers yet: they are added when the seed
+hosts are named.
 
 ## Running a node
 
@@ -45,6 +49,58 @@ as `--listen [::]:28280` for IPv6. It keeps at most 8 outbound and 64
 inbound connections, checks proof of work on half the cores, at most four,
 and logs to standard error.
 
+### Mining
+
+```
+scarecrowd --mine --address <address> [--threads <n>]
+```
+
+The miner uses RandomX's fast mode, which needs about 2 GB of memory, and by
+default half the cores. Rewards go to `--address`, which must be an address
+the wallet can sign for. They unlock after the lock period: `scarecrow-cli
+balance` shows when.
+
+### RPC
+
+The node serves JSON-RPC 2.0 over HTTP and WebSocket on
+`127.0.0.1:28281`, or the address `--rpc-bind <ip:port>` gives. That address
+serves every method. `--rpc-public <ip:port>` opens a second address that
+serves the read methods only.
+
+| Method | Parameters | Returns |
+| --- | --- | --- |
+| `get_info` | | Best block and share, their difficulties, peer count, whether the node is syncing |
+| `get_block` | height or block ID | The block, its transactions and what it paid |
+| `get_share` | share ID | The share |
+| `get_account` | address | Spendable balance, next nonce, locked amounts with unlock heights |
+| `get_share_window` | | The payout window, summed by miner |
+| `get_transaction` | transaction ID | Whether it is in the pool, in a block, or unknown |
+| `get_pool` | | The transactions in the pool |
+| `submit_transaction` | Borsh encoding in hex | The transaction ID. Local address only |
+| `get_mining_status` | | Hash rate, shares and blocks found, estimated payout. Local address only |
+| `subscribe` | | Over WebSocket: new shares, new blocks and best-chain changes |
+
+IDs are hex and addresses Bech32m. Amounts are wisps. The node keeps no
+index by address: an app builds its own from blocks. DECISIONS.md, Q96 to
+Q99, has the details.
+
+## The wallet
+
+```
+scarecrow-cli new-wallet
+scarecrow-cli restore [--addresses <n>]
+scarecrow-cli new-address
+scarecrow-cli balance
+scarecrow-cli send <address> <amount in straw>
+scarecrow-cli history [--from <height>]
+```
+
+`new-wallet` shows a 24-word recovery phrase once. Write it down: it is
+never stored, and it is the only way to restore the wallet. The wallet file,
+`.scarecrow/testnet-wallet.dat` in the home directory unless `--wallet`
+names another, is encrypted under a passphrase. The wallet talks to the node
+at `http://127.0.0.1:28281` unless `--rpc` names another.
+
 ## Layout
 
 | Crate | Holds |
@@ -57,7 +113,7 @@ and logs to standard error.
 | `sc-chain` | Host rules and host state, rewards and the lock schedule, the state root, the genesis block, block validation, fork choice, block templates, the database and the stored state tree |
 | `sc-net` | The handshake, gossip, sync, peer scoring and bans, the peer list, the transaction pool and the proof-of-work workers |
 | `sc-node` | The `scarecrowd` binary, miner and RPC |
-| `sc-wallet` | The `scarecrow-cli` binary |
+| `sc-wallet` | The recovery phrase, key derivation, the key file, transfers, and the `scarecrow-cli` binary |
 
 ## Building
 
@@ -90,4 +146,11 @@ two hours, so it is run by hand:
 
 ```
 cargo test -p sc-node --test miner -- --ignored --nocapture one_node_mines_200_blocks
+```
+
+The decoders are fuzzed apart from the other checks, because fuzzing needs
+nightly Rust and `cargo-fuzz`:
+
+```
+ci/fuzz.sh [seconds per target]
 ```

@@ -1,12 +1,398 @@
 //! `scarecrow-cli`: the Scarecrow command-line wallet.
 //!
-//! Filled in at milestone 7.
+//! ```text
+//! scarecrow-cli [--wallet <path>] [--rpc <url>] <command>
+//!
+//!   new-wallet               create a wallet and show its recovery phrase once
+//!   restore                  rebuild a wallet from its recovery phrase
+//!   new-address              derive the wallet's next address
+//!   balance                  spendable and locked amounts, with unlock heights
+//!   send <address> <amount>  send straw, such as 1.5, to an address
+//!   history [--from <h>]     the wallet's transfers and mining payouts
+//! ```
+//!
+//! The wallet file defaults to `.scarecrow/testnet-wallet.dat` in the home
+//! directory, apart from the node's data so that resetting the node keeps
+//! it. The node's RPC defaults to `http://127.0.0.1:28281`.
+//!
+//! The passphrase is asked for on the terminal. For scripts, the
+//! `SCARECROW_PASSPHRASE` environment variable gives it instead.
 
 #![forbid(unsafe_code)]
 
-fn main() {
+use std::collections::BTreeSet;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use sc_crypto::{decode_address, encode_address};
+use sc_primitives::Network;
+use sc_wallet::client::{Client, DEFAULT_RPC_URL};
+use sc_wallet::keyfile::{self, WalletContents};
+use sc_wallet::keys::wallet_key;
+use sc_wallet::phrase::{Entropy, from_phrase, to_phrase};
+use sc_wallet::transfer::{format_straw, minimum_fee, parse_straw, signed_transfer};
+use zeroize::Zeroizing;
+
+const NETWORK: Network = Network::Testnet;
+
+const USAGE: &str = "usage: scarecrow-cli [--wallet <path>] [--rpc <url>] <command>
+
+commands:
+  new-wallet               create a wallet and show its recovery phrase once
+  restore [--addresses <n>]
+                           rebuild a wallet from its recovery phrase
+  new-address              derive the wallet's next address
+  balance                  spendable and locked amounts, with unlock heights
+  send <address> <amount>  send straw, such as 1.5, to an address
+  history [--from <height>]
+                           the wallet's transfers and mining payouts";
+
+/// The environment variable that gives the passphrase to scripts.
+const PASSPHRASE_VARIABLE: &str = "SCARECROW_PASSPHRASE";
+
+struct Options {
+    wallet: PathBuf,
+    rpc: String,
+    command: Vec<String>,
+}
+
+fn default_wallet() -> Option<PathBuf> {
+    Some(
+        std::env::home_dir()?
+            .join(".scarecrow")
+            .join("testnet-wallet.dat"),
+    )
+}
+
+fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
+    let mut wallet = None;
+    let mut rpc = DEFAULT_RPC_URL.to_string();
+    let mut args = args.into_iter();
+    let mut command = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--wallet" => wallet = Some(PathBuf::from(args.next().ok_or("--wallet needs a path")?)),
+            "--rpc" => rpc = args.next().ok_or("--rpc needs a URL")?,
+            "--help" | "-h" => return Err(USAGE.to_string()),
+            "--version" => return Err(format!("scarecrow-cli {}", env!("CARGO_PKG_VERSION"))),
+            _ => {
+                command.push(arg);
+                command.extend(args.by_ref());
+            }
+        }
+    }
+    if command.is_empty() {
+        return Err(USAGE.to_string());
+    }
+    let wallet = wallet
+        .or_else(default_wallet)
+        .ok_or("no home directory: give --wallet")?;
+    Ok(Options {
+        wallet,
+        rpc,
+        command,
+    })
+}
+
+fn passphrase(prompt: &str) -> Result<Zeroizing<String>, String> {
+    if let Some(value) = std::env::var_os(PASSPHRASE_VARIABLE) {
+        return value
+            .into_string()
+            .map(Zeroizing::new)
+            .map_err(|_| format!("{PASSPHRASE_VARIABLE} is not valid text"));
+    }
+    rpassword::prompt_password(prompt)
+        .map(Zeroizing::new)
+        .map_err(|error| format!("the passphrase could not be read: {error}"))
+}
+
+fn new_passphrase() -> Result<Zeroizing<String>, String> {
+    let first = passphrase("New passphrase: ")?;
+    if std::env::var_os(PASSPHRASE_VARIABLE).is_none() {
+        let second = passphrase("Again: ")?;
+        if *first != *second {
+            return Err("the passphrases differ".to_string());
+        }
+    }
+    if first.is_empty() {
+        return Err("the passphrase is empty".to_string());
+    }
+    Ok(first)
+}
+
+fn open(options: &Options) -> Result<(WalletContents, Zeroizing<String>), String> {
+    let passphrase = passphrase("Passphrase: ")?;
+    let contents =
+        keyfile::load(&options.wallet, &passphrase).map_err(|error| error.to_string())?;
+    Ok((contents, passphrase))
+}
+
+fn store(
+    options: &Options,
+    contents: &WalletContents,
+    passphrase: &str,
+    replace: bool,
+) -> Result<(), String> {
+    let bytes = keyfile::seal(contents, passphrase).map_err(|error| error.to_string())?;
+    keyfile::save(&options.wallet, &bytes, replace).map_err(|error| error.to_string())
+}
+
+fn address_text(entropy: &Entropy, index: u32) -> String {
+    encode_address(NETWORK, &wallet_key(entropy, index).address)
+}
+
+fn new_wallet(options: &Options) -> Result<(), String> {
+    if options.wallet.exists() {
+        return Err(format!(
+            "a wallet is already at {}; it is not replaced",
+            options.wallet.display()
+        ));
+    }
+    let entropy = Entropy::generate().map_err(|error| error.to_string())?;
+    let passphrase = new_passphrase()?;
+    let contents = WalletContents {
+        entropy,
+        addresses: 1,
+    };
+    store(options, &contents, &passphrase, false)?;
+    let phrase = to_phrase(&contents.entropy);
+    println!("Your recovery phrase. Write it down and keep it safe: it is shown only");
+    println!("this once, and anyone who has it can spend from this wallet.");
+    println!();
+    for (number, word) in phrase.split(' ').enumerate() {
+        println!("  {:>2}. {word}", number + 1);
+    }
+    println!();
+    println!("Address 0: {}", address_text(&contents.entropy, 0));
+    Ok(())
+}
+
+fn restore(options: &Options, args: &[String]) -> Result<(), String> {
+    let addresses = match args {
+        [] => 1,
+        [flag, count] if flag == "--addresses" => count
+            .parse::<u32>()
+            .ok()
+            .filter(|count| *count > 0)
+            .ok_or(format!("--addresses: {count} is not a number of addresses"))?,
+        _ => return Err(USAGE.to_string()),
+    };
+    if options.wallet.exists() {
+        return Err(format!(
+            "a wallet is already at {}; it is not replaced",
+            options.wallet.display()
+        ));
+    }
+    eprint!("Recovery phrase: ");
+    let _ = std::io::stderr().flush();
+    let mut line = Zeroizing::new(String::new());
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(|error| format!("the phrase could not be read: {error}"))?;
+    let entropy = from_phrase(&line).map_err(|error| error.to_string())?;
+    let passphrase = new_passphrase()?;
+    let contents = WalletContents { entropy, addresses };
+    store(options, &contents, &passphrase, false)?;
+    for index in 0..addresses {
+        println!(
+            "Address {index}: {}",
+            address_text(&contents.entropy, index)
+        );
+    }
+    Ok(())
+}
+
+fn new_address(options: &Options) -> Result<(), String> {
+    let (mut contents, passphrase) = open(options)?;
+    let index = contents.addresses;
+    contents.addresses = index
+        .checked_add(1)
+        .ok_or("the wallet has every address it can have")?;
+    store(options, &contents, &passphrase, true)?;
     println!(
-        "scarecrow-cli {} (scaffold only)",
-        env!("CARGO_PKG_VERSION")
+        "Address {index}: {}",
+        address_text(&contents.entropy, index)
     );
+    Ok(())
+}
+
+fn balance(options: &Options) -> Result<(), String> {
+    let (contents, _) = open(options)?;
+    let client = Client::new(&options.rpc).map_err(|error| error.to_string())?;
+    let info = client.info().map_err(|error| error.to_string())?;
+    let mut spendable = 0u128;
+    let mut locked = 0u128;
+    for index in 0..contents.addresses {
+        let address = address_text(&contents.entropy, index);
+        let account = client
+            .account(&address)
+            .map_err(|error| error.to_string())?;
+        let account_locked: u64 = account.locked.iter().map(|bucket| bucket.amount).sum();
+        println!(
+            "{index:>3}  {address}  {} straw spendable, {} locked",
+            format_straw(account.balance),
+            format_straw(account_locked)
+        );
+        for bucket in &account.locked {
+            println!(
+                "       {} straw unlocks at height {}",
+                format_straw(bucket.amount),
+                bucket.unlocks_at_height
+            );
+        }
+        spendable += u128::from(account.balance);
+        locked += u128::from(account_locked);
+    }
+    let total = |wisps: u128| format_straw(u64::try_from(wisps).unwrap_or(u64::MAX));
+    println!(
+        "Total: {} straw spendable, {} locked, at height {}{}",
+        total(spendable),
+        total(locked),
+        info.best_block.height,
+        if info.syncing {
+            " (the node is still syncing)"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+fn send(options: &Options, args: &[String]) -> Result<(), String> {
+    let [recipient, amount] = args else {
+        return Err("usage: scarecrow-cli send <address> <amount>".to_string());
+    };
+    let recipient = decode_address(NETWORK, recipient)
+        .map_err(|error| format!("{recipient} is not an address: {error}"))?;
+    let amount = parse_straw(amount).map_err(|error| error.to_string())?;
+    let (contents, _) = open(options)?;
+    let client = Client::new(&options.rpc).map_err(|error| error.to_string())?;
+
+    // The first address that can pay the amount and its fee alone.
+    for index in 0..contents.addresses {
+        let key = wallet_key(&contents.entropy, index);
+        let text = encode_address(NETWORK, &key.address);
+        let account = client.account(&text).map_err(|error| error.to_string())?;
+        let fee = minimum_fee(!account.key_stored);
+        if u128::from(account.balance) < u128::from(amount) + u128::from(fee) {
+            continue;
+        }
+        let transaction =
+            signed_transfer(&key, account.nonce, account.key_stored, recipient, amount);
+        let id = client
+            .submit(&transaction)
+            .map_err(|error| error.to_string())?;
+        println!(
+            "Sent {} straw from address {index}, fee {} straw. Transaction {id}",
+            format_straw(amount),
+            format_straw(fee)
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "no address of this wallet holds {} straw plus the fee",
+        format_straw(amount)
+    ))
+}
+
+fn history(options: &Options, args: &[String]) -> Result<(), String> {
+    let from = match args {
+        [] => 0,
+        [flag, height] if flag == "--from" => height
+            .parse::<u64>()
+            .map_err(|_| format!("--from: {height} is not a height"))?,
+        _ => return Err(USAGE.to_string()),
+    };
+    let (contents, _) = open(options)?;
+    let ours: BTreeSet<String> = (0..contents.addresses)
+        .map(|index| address_text(&contents.entropy, index))
+        .collect();
+    let client = Client::new(&options.rpc).map_err(|error| error.to_string())?;
+    let tip = client
+        .info()
+        .map_err(|error| error.to_string())?
+        .best_block
+        .height;
+    let mut found = 0;
+    for height in from..=tip {
+        let block = client.block_at(height).map_err(|error| error.to_string())?;
+        for transaction in &block.transactions {
+            let sent = ours.contains(&transaction.sender);
+            let received = ours.contains(&transaction.recipient);
+            if sent {
+                println!(
+                    "height {:>7}  sent      {} straw to {}, fee {}  ({})",
+                    block.height,
+                    format_straw(transaction.amount),
+                    transaction.recipient,
+                    format_straw(transaction.fee),
+                    transaction.id
+                );
+                found += 1;
+            }
+            if received {
+                println!(
+                    "height {:>7}  received  {} straw from {}  ({})",
+                    block.height,
+                    format_straw(transaction.amount),
+                    transaction.sender,
+                    transaction.id
+                );
+                found += 1;
+            }
+        }
+        if let Some(payouts) = &block.payouts {
+            for payout in payouts
+                .miners
+                .iter()
+                .filter(|payout| ours.contains(&payout.address))
+            {
+                println!(
+                    "height {:>7}  mined     {} straw to {}, unlocks at height {}",
+                    block.height,
+                    format_straw(payout.amount),
+                    payout.address,
+                    payouts.unlocks_at_height
+                );
+                found += 1;
+            }
+        }
+    }
+    println!("{found} entries from height {from} to {tip}");
+    Ok(())
+}
+
+fn run(options: &Options) -> Result<(), String> {
+    let (command, args) = options
+        .command
+        .split_first()
+        .expect("parse requires a command");
+    match command.as_str() {
+        "new-wallet" if args.is_empty() => new_wallet(options),
+        "restore" => restore(options, args),
+        "new-address" if args.is_empty() => new_address(options),
+        "balance" if args.is_empty() => balance(options),
+        "send" => send(options, args),
+        "history" => history(options, args),
+        _ => Err(USAGE.to_string()),
+    }
+}
+
+fn main() -> ExitCode {
+    let options = match parse(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(&options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
 }

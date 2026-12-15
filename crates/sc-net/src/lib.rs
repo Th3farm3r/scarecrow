@@ -25,7 +25,7 @@ pub mod protocol;
 pub mod verify;
 
 pub use clock::{Clock, SystemClock};
-pub use node::{Config, NetError, Node, NodeHandle, NodeStats, start};
+pub use node::{Config, NetError, Node, NodeClient, NodeEvent, NodeHandle, NodeStats, start};
 pub use pool::{PoolError, TxPool};
 pub use verify::{PowFactory, default_workers};
 

@@ -1,0 +1,918 @@
+//! The JSON-RPC interface, over HTTP and WebSocket on one port.
+//!
+//! The local address serves every method. The public address, if there is
+//! one, serves the read methods only: submitting transactions and every
+//! mining method stay local.
+//!
+//! Conventions:
+//!
+//! - IDs, roots and raw bytes are lower-case hex. Addresses are in their
+//!   Bech32m text form.
+//! - Amounts in wisps, heights, nonces and timestamps are JSON numbers. All
+//!   the wisps that will ever exist fit below 2^53 for decades, so a
+//!   JavaScript client reads them exactly.
+//! - Difficulties and weights are 128-bit, so they are decimal strings.
+//! - A method that names something unknown fails with code [`NOT_FOUND`].
+//!   A transaction the node refuses fails with code [`REJECTED`] and the
+//!   reason as the message.
+//!
+//! The node keeps no address index: an app builds its own from blocks.
+//! Every method runs on the node's thread, between its networking steps, so
+//! each does a bounded amount of work.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use jsonrpsee::server::{RpcModule, Server, ServerHandle};
+use jsonrpsee::types::{ErrorObjectOwned, Params};
+use jsonrpsee::{PendingSubscriptionSink, SubscriptionMessage};
+use sc_chain::emission::block_rewards;
+use sc_chain::lock_schedule::{bucket_day, maturity_height};
+use sc_chain::payout::divide_miner_pool;
+use sc_chain::{Chain, StoredBlock};
+use sc_crypto::{decode_address, encode_address, transaction_id};
+use sc_net::{Node, NodeClient, NodeEvent};
+use sc_primitives::constants::PAYOUT_WINDOW_SHARES;
+use sc_primitives::{Address, Hash256, Network, Share, Transaction};
+use sc_sharechain::StoredShare;
+use sc_sharechain::weights::{miner_weights, payout_window_weights};
+use sc_sharechain::window::share_difficulty_after;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::mining::MiningStats;
+
+/// The error code for a block, share, transaction or address the node does
+/// not know.
+pub const NOT_FOUND: i32 = 1;
+/// The error code for a transaction the node refuses.
+pub const REJECTED: i32 = 2;
+/// The error code for a node that has stopped.
+pub const NODE_STOPPED: i32 = 3;
+/// JSON-RPC's code for bad parameters.
+pub const INVALID_PARAMS: i32 = -32602;
+
+/// How far back `get_transaction` looks for a transaction on the best
+/// chain: a week of blocks.
+pub const TRANSACTION_SEARCH_BLOCKS: u64 = 7 * 720;
+
+/// The miner, as the RPC reports it.
+#[derive(Clone)]
+pub struct MiningInfo {
+    /// The address that receives the rewards.
+    pub address: Address,
+    /// The miner's threads.
+    pub threads: usize,
+    /// What the miner has done.
+    pub stats: Arc<MiningStats>,
+}
+
+/// What every method can reach.
+#[derive(Clone)]
+pub struct RpcContext {
+    /// The node.
+    pub node: NodeClient,
+    /// The miner, if the node mines.
+    pub mining: Option<MiningInfo>,
+}
+
+/// Which methods an address serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Every method: the local address.
+    Local,
+    /// The read methods only: the public address.
+    Public,
+}
+
+// ---- What the methods return ----
+
+/// A block or share named by height and ID.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Tip {
+    /// Its height.
+    pub height: u64,
+    /// Its ID.
+    pub id: String,
+}
+
+/// The answer to `get_info`.
+#[derive(Clone, Debug, Serialize)]
+pub struct Info {
+    /// The software and its version.
+    pub version: String,
+    /// The network.
+    pub network: String,
+    /// The best block.
+    pub best_block: Tip,
+    /// The best share.
+    pub best_share: Tip,
+    /// The difficulty the next block must meet.
+    pub block_difficulty: String,
+    /// The difficulty the next share must meet.
+    pub share_difficulty: String,
+    /// Connected peers.
+    pub peers: usize,
+    /// Whether the node is catching up with its peers.
+    pub syncing: bool,
+    /// Transactions in the pool.
+    pub pool_transactions: usize,
+}
+
+/// A transaction.
+#[derive(Clone, Debug, Serialize)]
+pub struct TransactionView {
+    /// Its ID.
+    pub id: String,
+    /// Its sender.
+    pub sender: String,
+    /// Its recipient.
+    pub recipient: String,
+    /// The amount, in wisps.
+    pub amount: u64,
+    /// The fee, in wisps.
+    pub fee: u64,
+    /// The sender's nonce.
+    pub nonce: u64,
+    /// Its encoded size in bytes.
+    pub size: usize,
+    /// Whether it carries the sender's public key.
+    pub carries_key: bool,
+    /// Its Borsh encoding.
+    pub raw: String,
+}
+
+/// A block's candidate.
+#[derive(Clone, Debug, Serialize)]
+pub struct CandidateView {
+    /// The block height it is for.
+    pub height: u64,
+    /// The parent block.
+    pub prev_block: String,
+    /// The transaction root.
+    pub tx_root: String,
+    /// The state root.
+    pub state_root: String,
+    /// The block difficulty.
+    pub block_difficulty: String,
+}
+
+/// A share, with its candidate.
+#[derive(Clone, Debug, Serialize)]
+pub struct ShareView {
+    /// Its ID.
+    pub id: String,
+    /// Its share height.
+    pub share_height: u64,
+    /// Its parent share.
+    pub prev_share: String,
+    /// Its uncles.
+    pub uncles: Vec<String>,
+    /// The miner it pays.
+    pub miner: String,
+    /// The share difficulty.
+    pub share_difficulty: String,
+    /// Its timestamp.
+    pub timestamp: u64,
+    /// The ID of its candidate.
+    pub block_commitment: String,
+    /// Its nonce.
+    pub nonce: u64,
+    /// Its block candidate.
+    pub candidate: CandidateView,
+    /// Whether it is also a block this node holds.
+    pub is_block: bool,
+    /// Whether it is on the best share chain.
+    pub on_best_share_chain: bool,
+}
+
+/// A block, with its transactions.
+#[derive(Clone, Debug, Serialize)]
+pub struct BlockView {
+    /// Its ID, which is its share's ID.
+    pub id: String,
+    /// Its height.
+    pub height: u64,
+    /// Its timestamp.
+    pub timestamp: u64,
+    /// Whether it is on the best chain.
+    pub on_best_chain: bool,
+    /// Its share header and candidate.
+    pub share: ShareView,
+    /// Its transactions, in order.
+    pub transactions: Vec<TransactionView>,
+    /// What it pays, computed from its payout window. Absent when this node
+    /// no longer holds the window's shares, which happens only off the best
+    /// chain.
+    pub payouts: Option<PayoutsView>,
+}
+
+/// What a block pays.
+#[derive(Clone, Debug, Serialize)]
+pub struct PayoutsView {
+    /// The newly issued reward, in wisps.
+    pub reward: u64,
+    /// The fees of its transactions, in wisps.
+    pub fees: u64,
+    /// What the treasury receives, unlocked.
+    pub treasury: u64,
+    /// The height at which the miners' payouts unlock.
+    pub unlocks_at_height: u64,
+    /// Each miner's payout, locked, in address order.
+    pub miners: Vec<Payout>,
+}
+
+/// One miner's payout from a block.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Payout {
+    /// The miner's address.
+    pub address: String,
+    /// The amount, in wisps.
+    pub amount: u64,
+}
+
+/// A locked bucket of rewards.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct LockedBucket {
+    /// The day the rewards were paid: the block height divided by 720.
+    pub day: u64,
+    /// The amount, in wisps.
+    pub amount: u64,
+    /// The block height that releases it.
+    pub unlocks_at_height: u64,
+}
+
+/// The answer to `get_account`.
+#[derive(Clone, Debug, Serialize)]
+pub struct AccountView {
+    /// The address.
+    pub address: String,
+    /// The spendable balance, in wisps.
+    pub balance: u64,
+    /// The nonce its next transaction must carry.
+    pub nonce: u64,
+    /// Whether its public key is stored, so its next transaction need not
+    /// carry it.
+    pub key_stored: bool,
+    /// Its locked rewards, oldest first.
+    pub locked: Vec<LockedBucket>,
+    /// The height of the best block the answer reflects.
+    pub at_height: u64,
+}
+
+/// One miner in the payout window.
+#[derive(Clone, Debug, Serialize)]
+pub struct WindowMiner {
+    /// The miner's address.
+    pub address: String,
+    /// Its weight in the window.
+    pub weight: String,
+    /// What it would receive from the next block's miner pool, before fees.
+    pub next_block_payout: u64,
+}
+
+/// The answer to `get_share_window`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ShareWindowView {
+    /// The share the window ends at: the best share, which the next block
+    /// builds on.
+    pub ends_at: Tip,
+    /// The sum of the weights.
+    pub total_weight: String,
+    /// The next block's miner pool before fees, in wisps.
+    pub next_block_miner_pool: u64,
+    /// The miners, in address order.
+    pub miners: Vec<WindowMiner>,
+}
+
+/// The answer to `get_mining_status`.
+#[derive(Clone, Debug, Serialize)]
+pub struct MiningStatus {
+    /// Whether the node mines.
+    pub mining: bool,
+    /// The address that receives its rewards.
+    pub address: Option<String>,
+    /// The miner's threads.
+    pub threads: usize,
+    /// Hashes a second over the last minute.
+    pub hash_rate: u64,
+    /// Shares found that are not blocks.
+    pub shares_found: u64,
+    /// Blocks found.
+    pub blocks_found: u64,
+    /// What the address would receive from the next block's miner pool,
+    /// before fees, by its weight in the payout window now.
+    pub estimated_next_block_payout: u64,
+}
+
+/// The answer to `get_transaction`.
+#[derive(Clone, Debug, Serialize)]
+pub struct TransactionStatus {
+    /// `pool`, `block` or `unknown`.
+    pub status: &'static str,
+    /// The block that includes it, if `block`.
+    pub block: Option<Tip>,
+    /// The transaction, unless `unknown`.
+    pub transaction: Option<TransactionView>,
+}
+
+/// One event of `subscribe`.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventView {
+    /// A new share.
+    Share {
+        /// Its ID.
+        id: String,
+        /// Its share height.
+        height: u64,
+        /// Whether it is a block's share.
+        is_block: bool,
+    },
+    /// A new block.
+    Block {
+        /// Its ID.
+        id: String,
+        /// Its height.
+        height: u64,
+    },
+    /// A new best block.
+    BestChain {
+        /// The new best block.
+        best: Tip,
+        /// The best block before.
+        previous: String,
+        /// How many blocks of the old best chain were undone.
+        undone: u64,
+    },
+}
+
+impl EventView {
+    /// The event as the RPC reports it.
+    pub fn from_event(event: &NodeEvent) -> EventView {
+        match event {
+            NodeEvent::Share {
+                id,
+                height,
+                is_block,
+            } => EventView::Share {
+                id: id.to_string(),
+                height: *height,
+                is_block: *is_block,
+            },
+            NodeEvent::Block { id, height } => EventView::Block {
+                id: id.to_string(),
+                height: *height,
+            },
+            NodeEvent::BestChain {
+                best,
+                height,
+                previous,
+                undone,
+            } => EventView::BestChain {
+                best: Tip {
+                    height: *height,
+                    id: best.to_string(),
+                },
+                previous: previous.to_string(),
+                undone: *undone,
+            },
+        }
+    }
+}
+
+// ---- Errors and parameters ----
+
+fn not_found(what: impl std::fmt::Display) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(NOT_FOUND, format!("{what} is not known"), None::<()>)
+}
+
+fn invalid(message: impl Into<String>) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(INVALID_PARAMS, message.into(), None::<()>)
+}
+
+fn stopped() -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(NODE_STOPPED, "the node has stopped", None::<()>)
+}
+
+/// The parameters as a list, whether given as one or by position.
+fn param_list(params: &Params<'_>) -> Result<Vec<Value>, ErrorObjectOwned> {
+    if params.is_object() {
+        let map: serde_json::Map<String, Value> = params.parse()?;
+        return Ok(map.into_values().collect());
+    }
+    if params.as_str().is_none() {
+        return Ok(Vec::new());
+    }
+    params.parse()
+}
+
+/// The one parameter of a method that takes one.
+fn one_param(params: &Params<'_>) -> Result<Value, ErrorObjectOwned> {
+    let mut list = param_list(params)?;
+    if list.len() != 1 {
+        return Err(invalid("this method takes one parameter"));
+    }
+    Ok(list.remove(0))
+}
+
+fn string_param(params: &Params<'_>) -> Result<String, ErrorObjectOwned> {
+    match one_param(params)? {
+        Value::String(text) => Ok(text),
+        _ => Err(invalid("the parameter must be a string")),
+    }
+}
+
+/// A 32-byte ID from 64 hex digits.
+pub fn parse_id(text: &str) -> Result<Hash256, ErrorObjectOwned> {
+    let bytes = hex::decode(text).map_err(|_| invalid("an ID is 64 hex digits"))?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| invalid("an ID is 64 hex digits"))?;
+    Ok(Hash256(bytes))
+}
+
+// ---- Views ----
+
+fn transaction_view(network: Network, transaction: &Transaction) -> TransactionView {
+    let raw = sc_primitives::encode(transaction);
+    TransactionView {
+        id: transaction_id(transaction).to_string(),
+        sender: encode_address(network, &transaction.body.sender),
+        recipient: encode_address(network, &transaction.body.recipient),
+        amount: transaction.body.amount,
+        fee: transaction.body.fee,
+        nonce: transaction.body.nonce,
+        size: raw.len(),
+        carries_key: transaction.body.public_key.is_some(),
+        raw: hex::encode(raw),
+    }
+}
+
+fn share_view(chain: &Chain, id: &Hash256, share: &Share) -> ShareView {
+    let network = chain.network();
+    let best = chain.best_share();
+    let header = &share.header;
+    let candidate = &share.candidate;
+    ShareView {
+        id: id.to_string(),
+        share_height: header.share_height,
+        prev_share: header.prev_share.to_string(),
+        uncles: header
+            .uncles
+            .ids()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        miner: encode_address(network, &header.miner),
+        share_difficulty: header.share_difficulty.to_string(),
+        timestamp: header.timestamp,
+        block_commitment: header.block_commitment.to_string(),
+        nonce: header.nonce,
+        candidate: CandidateView {
+            height: candidate.height,
+            prev_block: candidate.prev_block.to_string(),
+            tx_root: candidate.tx_root.to_string(),
+            state_root: candidate.state_root.to_string(),
+            block_difficulty: candidate.block_difficulty.to_string(),
+        },
+        is_block: chain.blocks().get(id).is_some(),
+        on_best_share_chain: chain
+            .shares()
+            .ancestor_at_height(best.id(), header.share_height)
+            .is_some_and(|ancestor| ancestor.id() == id),
+    }
+}
+
+fn block_view(chain: &Chain, stored: &StoredBlock) -> BlockView {
+    let block = stored.block();
+    let share = Share {
+        header: block.share_header.clone(),
+        candidate: block.candidate.clone(),
+    };
+    BlockView {
+        id: stored.id().to_string(),
+        height: stored.height(),
+        timestamp: stored.timestamp(),
+        on_best_chain: on_best_chain(chain, stored),
+        share: share_view(chain, stored.id(), &share),
+        transactions: block
+            .transactions
+            .iter()
+            .map(|transaction| transaction_view(chain.network(), transaction))
+            .collect(),
+        payouts: block_payouts(chain, stored),
+    }
+}
+
+/// A block's payouts, as the block rules compute them.
+fn block_payouts(chain: &Chain, stored: &StoredBlock) -> Option<PayoutsView> {
+    let block = stored.block();
+    let fees = block
+        .transactions
+        .iter()
+        .try_fold(0u64, |total, transaction| {
+            total.checked_add(transaction.body.fee)
+        })?;
+    let rewards = block_rewards(stored.height(), fees);
+    let miners = if stored.height() == 0 {
+        Vec::new()
+    } else {
+        let weights = payout_window_weights(chain.shares(), &block.share_header).ok()?;
+        divide_miner_pool(rewards.miner_pool, &weights, block.share_header.miner).ok()?
+    };
+    Some(PayoutsView {
+        reward: rewards.reward,
+        fees,
+        treasury: rewards.treasury,
+        unlocks_at_height: maturity_height(bucket_day(stored.height())),
+        miners: miners
+            .into_iter()
+            .map(|(address, amount)| Payout {
+                address: encode_address(chain.network(), &address),
+                amount,
+            })
+            .collect(),
+    })
+}
+
+fn on_best_chain(chain: &Chain, stored: &StoredBlock) -> bool {
+    chain
+        .blocks()
+        .ancestor_at_height(chain.best_block().id(), stored.height())
+        .is_some_and(|ancestor| ancestor.id() == stored.id())
+}
+
+fn best_block_at(chain: &Chain, height: u64) -> Option<&StoredBlock> {
+    chain
+        .blocks()
+        .ancestor_at_height(chain.best_block().id(), height)
+}
+
+// ---- The methods, as functions on the node ----
+
+/// `get_info`.
+pub fn info(node: &Node) -> Info {
+    let chain = node.chain();
+    let best_block = chain.best_block();
+    let best_share = chain.best_share();
+    Info {
+        version: format!("scarecrowd/{}", env!("CARGO_PKG_VERSION")),
+        network: "testnet".to_string(),
+        best_block: Tip {
+            height: best_block.height(),
+            id: best_block.id().to_string(),
+        },
+        best_share: Tip {
+            height: best_share.height(),
+            id: best_share.id().to_string(),
+        },
+        block_difficulty: best_block
+            .next_block_difficulty()
+            .map_or_else(|_| "unknown".to_string(), |d| d.to_string()),
+        share_difficulty: share_difficulty_after(chain.shares(), best_share)
+            .map_or_else(|_| "unknown".to_string(), |d| d.to_string()),
+        peers: node.connected_peers().len(),
+        syncing: node.is_syncing(),
+        pool_transactions: node.pool().len(),
+    }
+}
+
+/// What `get_block` names: a height on the best chain, or an ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockRef {
+    /// The block at this height on the best chain.
+    Height(u64),
+    /// The block with this ID, on the best chain or not.
+    Id(Hash256),
+}
+
+fn block_ref(value: Value) -> Result<BlockRef, ErrorObjectOwned> {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .map(BlockRef::Height)
+            .ok_or_else(|| invalid("a height is a whole number")),
+        Value::String(text) => parse_id(&text).map(BlockRef::Id),
+        _ => Err(invalid("give a height or a block ID")),
+    }
+}
+
+/// `get_block`.
+pub fn block(node: &Node, which: BlockRef) -> Result<BlockView, ErrorObjectOwned> {
+    let chain = node.chain();
+    let stored = match which {
+        BlockRef::Height(height) => {
+            best_block_at(chain, height).ok_or_else(|| not_found(format!("block {height}")))?
+        }
+        BlockRef::Id(id) => chain
+            .blocks()
+            .get(&id)
+            .ok_or_else(|| not_found(format!("block {id}")))?,
+    };
+    Ok(block_view(chain, stored))
+}
+
+/// `get_share`.
+pub fn share(node: &Node, id: Hash256) -> Result<ShareView, ErrorObjectOwned> {
+    let chain = node.chain();
+    let stored: &StoredShare = chain
+        .shares()
+        .get(&id)
+        .ok_or_else(|| not_found(format!("share {id}")))?;
+    Ok(share_view(chain, &id, stored.share()))
+}
+
+/// `get_account`.
+pub fn account(node: &Node, address: Address) -> AccountView {
+    let chain = node.chain();
+    let state = chain.best_state();
+    let locked = state
+        .lock_ledger()
+        .filter(|(_, owner, _)| **owner == address)
+        .map(|(day, _, amount)| LockedBucket {
+            day,
+            amount,
+            unlocks_at_height: maturity_height(day),
+        })
+        .collect();
+    AccountView {
+        address: encode_address(chain.network(), &address),
+        balance: state.balance(&address),
+        nonce: state.nonce(&address),
+        key_stored: state.stored_key(&address).is_some(),
+        locked,
+        at_height: chain.best_block().height(),
+    }
+}
+
+/// The payout window of a block built now.
+struct WindowPayouts {
+    /// That block's miner pool before fees.
+    pool: u64,
+    /// The sum of the weights.
+    total: u128,
+    /// Each miner, its weight and its share of the pool, in address order.
+    rows: Vec<(Address, u128, u64)>,
+}
+
+/// The weights of the payout window of a block built now, and each miner's
+/// share of that block's miner pool before fees.
+fn window_payouts(chain: &Chain) -> Result<WindowPayouts, ErrorObjectOwned> {
+    let best_share = chain.best_share();
+    let weights = miner_weights(chain.shares(), best_share.id(), PAYOUT_WINDOW_SHARES)
+        .map_err(|error| ErrorObjectOwned::owned(-32603, error.to_string(), None::<()>))?;
+    let next_height = chain.best_block().height().saturating_add(1);
+    let pool = block_rewards(next_height, 0).miner_pool;
+    let total: u128 = weights.values().sum();
+    // Dust and an empty window go to the block's miner; no one in
+    // particular here, so the treasury address stands in and is left out.
+    let payouts = divide_miner_pool(pool, &weights, sc_crypto::treasury_address())
+        .map_err(|error| ErrorObjectOwned::owned(-32603, error.to_string(), None::<()>))?;
+    let rows = weights
+        .iter()
+        .map(|(miner, weight)| {
+            let paid = payouts
+                .iter()
+                .find(|(address, _)| address == miner)
+                .map_or(0, |(_, amount)| *amount);
+            (*miner, *weight, paid)
+        })
+        .collect();
+    Ok(WindowPayouts { pool, total, rows })
+}
+
+/// `get_share_window`.
+pub fn share_window(node: &Node) -> Result<ShareWindowView, ErrorObjectOwned> {
+    let chain = node.chain();
+    let WindowPayouts { pool, total, rows } = window_payouts(chain)?;
+    let best = chain.best_share();
+    Ok(ShareWindowView {
+        ends_at: Tip {
+            height: best.height(),
+            id: best.id().to_string(),
+        },
+        total_weight: total.to_string(),
+        next_block_miner_pool: pool,
+        miners: rows
+            .into_iter()
+            .map(|(address, weight, payout)| WindowMiner {
+                address: encode_address(chain.network(), &address),
+                weight: weight.to_string(),
+                next_block_payout: payout,
+            })
+            .collect(),
+    })
+}
+
+/// `get_mining_status`.
+pub fn mining_status(
+    node: &Node,
+    mining: Option<&MiningInfo>,
+) -> Result<MiningStatus, ErrorObjectOwned> {
+    let Some(mining) = mining else {
+        return Ok(MiningStatus {
+            mining: false,
+            address: None,
+            threads: 0,
+            hash_rate: 0,
+            shares_found: 0,
+            blocks_found: 0,
+            estimated_next_block_payout: 0,
+        });
+    };
+    let chain = node.chain();
+    let estimate = window_payouts(chain)?
+        .rows
+        .iter()
+        .find(|(address, _, _)| *address == mining.address)
+        .map_or(0, |(_, _, payout)| *payout);
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    Ok(MiningStatus {
+        mining: true,
+        address: Some(encode_address(chain.network(), &mining.address)),
+        threads: mining.threads,
+        hash_rate: mining.stats.hash_rate(),
+        shares_found: mining.stats.shares.load(ordering) + mining.stats.blocks.load(ordering),
+        blocks_found: mining.stats.blocks.load(ordering),
+        estimated_next_block_payout: estimate,
+    })
+}
+
+/// `get_transaction`: the pool first, then the best chain back from its
+/// tip for [`TRANSACTION_SEARCH_BLOCKS`] blocks.
+pub fn transaction(node: &Node, id: Hash256) -> TransactionStatus {
+    let chain = node.chain();
+    let network = chain.network();
+    if let Some(transaction) = node
+        .pool()
+        .transactions()
+        .find(|transaction| transaction_id(transaction) == id)
+    {
+        return TransactionStatus {
+            status: "pool",
+            block: None,
+            transaction: Some(transaction_view(network, transaction)),
+        };
+    }
+    let mut cursor = Some(chain.best_block());
+    for _ in 0..TRANSACTION_SEARCH_BLOCKS {
+        let Some(stored) = cursor else { break };
+        if let Some(transaction) = stored
+            .block()
+            .transactions
+            .iter()
+            .find(|transaction| transaction_id(transaction) == id)
+        {
+            return TransactionStatus {
+                status: "block",
+                block: Some(Tip {
+                    height: stored.height(),
+                    id: stored.id().to_string(),
+                }),
+                transaction: Some(transaction_view(network, transaction)),
+            };
+        }
+        if stored.height() == 0 {
+            break;
+        }
+        cursor = chain.blocks().get(&stored.block().candidate.prev_block);
+    }
+    TransactionStatus {
+        status: "unknown",
+        block: None,
+        transaction: None,
+    }
+}
+
+/// `get_pool`: each sender's transactions in nonce order.
+pub fn pool(node: &Node) -> Vec<TransactionView> {
+    node.pool()
+        .transactions()
+        .map(|transaction| transaction_view(node.network(), transaction))
+        .collect()
+}
+
+/// `submit_transaction`: the transaction's Borsh encoding in hex.
+pub fn submit(node: &mut Node, raw: &str) -> Result<String, ErrorObjectOwned> {
+    let bytes = hex::decode(raw).map_err(|_| invalid("the transaction is hex"))?;
+    let transaction: Transaction = sc_primitives::decode(&bytes)
+        .map_err(|error| invalid(format!("the transaction does not decode: {error}")))?;
+    node.submit_transaction(transaction)
+        .map(|id| id.to_string())
+        .map_err(|error| ErrorObjectOwned::owned(REJECTED, error.to_string(), None::<()>))
+}
+
+// ---- The module and the servers ----
+
+async fn on_node<R: Send + 'static>(
+    context: &RpcContext,
+    f: impl FnOnce(&mut Node) -> R + Send + 'static,
+) -> Result<R, ErrorObjectOwned> {
+    context.node.call_async(f).await.ok_or_else(stopped)
+}
+
+/// The methods an address serves.
+pub fn module(context: RpcContext, access: Access) -> RpcModule<RpcContext> {
+    let mut module = RpcModule::new(context);
+    let register = "each method is registered once";
+
+    module
+        .register_async_method("get_info", |_, context, _| async move {
+            on_node(&context, |node| info(node)).await
+        })
+        .expect(register);
+    module
+        .register_async_method("get_block", |params, context, _| async move {
+            let which = block_ref(one_param(&params)?)?;
+            on_node(&context, move |node| block(node, which)).await?
+        })
+        .expect(register);
+    module
+        .register_async_method("get_share", |params, context, _| async move {
+            let id = parse_id(&string_param(&params)?)?;
+            on_node(&context, move |node| share(node, id)).await?
+        })
+        .expect(register);
+    module
+        .register_async_method("get_account", |params, context, _| async move {
+            let text = string_param(&params)?;
+            let address = decode_address(Network::Testnet, &text)
+                .map_err(|error| invalid(format!("not an address: {error}")))?;
+            on_node(&context, move |node| account(node, address)).await
+        })
+        .expect(register);
+    module
+        .register_async_method("get_share_window", |_, context, _| async move {
+            on_node(&context, |node| share_window(node)).await?
+        })
+        .expect(register);
+    module
+        .register_async_method("get_transaction", |params, context, _| async move {
+            let id = parse_id(&string_param(&params)?)?;
+            on_node(&context, move |node| transaction(node, id)).await
+        })
+        .expect(register);
+    module
+        .register_async_method("get_pool", |_, context, _| async move {
+            on_node(&context, |node| pool(node)).await
+        })
+        .expect(register);
+    module
+        .register_subscription(
+            "subscribe",
+            "event",
+            "unsubscribe",
+            |_, pending: PendingSubscriptionSink, context, _| async move {
+                let Some(mut events) = context.node.call_async(|node| node.subscribe()).await
+                else {
+                    pending.reject(stopped()).await;
+                    return Ok(());
+                };
+                let sink = pending.accept().await?;
+                loop {
+                    match events.recv().await {
+                        Ok(event) => {
+                            let json =
+                                serde_json::value::to_raw_value(&EventView::from_event(&event))?;
+                            sink.send(SubscriptionMessage::from(json)).await?;
+                        }
+                        // A slow client misses the oldest events; it can
+                        // read the chain to catch up.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                    }
+                }
+            },
+        )
+        .expect(register);
+
+    if access == Access::Local {
+        module
+            .register_async_method("submit_transaction", |params, context, _| async move {
+                let raw = string_param(&params)?;
+                on_node(&context, move |node| submit(node, &raw)).await?
+            })
+            .expect(register);
+        module
+            .register_async_method("get_mining_status", |_, context, _| async move {
+                let mining = context.mining.clone();
+                on_node(&context, move |node| mining_status(node, mining.as_ref())).await?
+            })
+            .expect(register);
+    }
+    module
+}
+
+/// Starts serving `access`'s methods on `address`. Returns the address it
+/// listens on, which tells the port when `address` asked for any.
+pub async fn serve(
+    address: SocketAddr,
+    context: RpcContext,
+    access: Access,
+) -> std::io::Result<(SocketAddr, ServerHandle)> {
+    let server = Server::builder().build(address).await?;
+    let bound = server.local_addr()?;
+    let handle = server.start(module(context, access));
+    Ok((bound, handle))
+}

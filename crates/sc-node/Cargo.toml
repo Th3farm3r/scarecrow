@@ -17,8 +17,19 @@ sc-sharechain = { workspace = true }
 sc-chain = { workspace = true }
 sc-net = { workspace = true }
 sc-crypto = { workspace = true }
+hex = { workspace = true }
+jsonrpsee = { workspace = true, features = ["server"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+jsonrpsee-core = { workspace = true, features = ["client"] }
+jsonrpsee-http-client = { workspace = true }
+jsonrpsee-ws-client = { workspace = true }
+sc-runtime = { workspace = true }
 
 [[bin]]
 name = "scarecrowd"

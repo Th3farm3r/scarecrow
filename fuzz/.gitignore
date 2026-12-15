@@ -1,0 +1,5 @@
+# What a fuzzing run writes. The seeds the corpus starts from are in seeds/.
+/target
+/corpus
+/artifacts
+/coverage

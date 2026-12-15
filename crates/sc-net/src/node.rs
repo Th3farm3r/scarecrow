@@ -317,6 +317,42 @@ enum Outcome {
     Wait,
 }
 
+/// What the node reports to subscribers, such as the RPC's `subscribe`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeEvent {
+    /// A share was added. A block's share is reported too.
+    Share {
+        /// The share's ID.
+        id: Hash256,
+        /// Its share height.
+        height: u64,
+        /// Whether it came with a block.
+        is_block: bool,
+    },
+    /// A block was added, on the best chain or not.
+    Block {
+        /// The block's ID.
+        id: Hash256,
+        /// Its height.
+        height: u64,
+    },
+    /// The best block changed.
+    BestChain {
+        /// The new best block.
+        best: Hash256,
+        /// Its height.
+        height: u64,
+        /// The best block before.
+        previous: Hash256,
+        /// How many blocks of the old best chain were undone: zero when the
+        /// new best block extends the old one.
+        undone: u64,
+    },
+}
+
+/// How many events wait for a slow subscriber before it misses some.
+const EVENT_BACKLOG: usize = 1024;
+
 /// Where an item came from.
 #[derive(Clone, Debug)]
 enum Source {
@@ -423,6 +459,7 @@ pub struct Node {
     listen_port: u16,
     paused: bool,
     stats: NodeStats,
+    events: tokio::sync::broadcast::Sender<NodeEvent>,
     ticks: u64,
     peers_dirty: bool,
 }
@@ -565,6 +602,7 @@ impl Node {
             listen_port: 0,
             paused: false,
             stats: NodeStats::default(),
+            events: tokio::sync::broadcast::channel(EVENT_BACKLOG).0,
             ticks: 0,
             peers_dirty: false,
         })
@@ -614,6 +652,24 @@ impl Node {
     /// The network the node is on.
     pub fn network(&self) -> Network {
         self.network
+    }
+
+    /// Events from now on: shares, blocks and changes of best chain. A
+    /// receiver that falls more than 1,024 events behind misses the oldest.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<NodeEvent> {
+        self.events.subscribe()
+    }
+
+    /// Whether the node is catching up: it is fetching headers, or a peer
+    /// has a higher best block.
+    pub fn is_syncing(&self) -> bool {
+        let ours = self.chain.best_block().height();
+        self.headers_from.is_some()
+            || self.peers.values().any(|peer| {
+                peer.handshake
+                    .as_ref()
+                    .is_some_and(|handshake| handshake.best_block_height > ours)
+            })
     }
 
     /// How many proof-of-work checks are in progress.
@@ -762,8 +818,15 @@ impl Node {
             return;
         }
         let old = std::mem::replace(&mut self.last_best_block, best);
-        tracing::info!(height = self.chain.best_block().height(), id = %best, "new best block");
-        let returned = self.undone_transactions(&old, &best);
+        let height = self.chain.best_block().height();
+        tracing::info!(height, id = %best, "new best block");
+        let (undone, returned) = self.undone_blocks(&old, &best);
+        let _ = self.events.send(NodeEvent::BestChain {
+            best,
+            height,
+            previous: old,
+            undone,
+        });
         if returned.is_empty() {
             self.pool
                 .revalidate(self.chain.best_state(), self.chain.runtime(), self.network);
@@ -781,9 +844,9 @@ impl Node {
         }
     }
 
-    /// The transactions of the blocks on the chain of `old` that are not on
-    /// the chain of `new`, oldest block first.
-    fn undone_transactions(&self, old: &Hash256, new: &Hash256) -> Vec<Transaction> {
+    /// How many blocks on the chain of `old` are not on the chain of `new`,
+    /// and their transactions, oldest block first.
+    fn undone_blocks(&self, old: &Hash256, new: &Hash256) -> (u64, Vec<Transaction>) {
         let blocks = self.chain.blocks();
         let mut undone = Vec::new();
         let mut cursor = blocks.get(old);
@@ -797,11 +860,13 @@ impl Node {
             undone.push(block);
             cursor = blocks.get(&block.block().candidate.prev_block);
         }
-        undone
+        let count = undone.len() as u64;
+        let transactions = undone
             .into_iter()
             .rev()
             .flat_map(|block| block.block().transactions.iter().cloned())
-            .collect()
+            .collect();
+        (count, transactions)
     }
 
     fn our_handshake(&self) -> Handshake {
@@ -982,6 +1047,7 @@ impl Node {
         computed: Option<&ComputedPow>,
     ) -> Result<Outcome, StorageError> {
         let now = self.clock.now();
+        let share_was_new = !self.chain.shares().contains(&item.id());
         let result = match (item, computed) {
             (Item::Share(share), Some(computed)) => {
                 self.chain.add_share_with_pow(share, now, computed)
@@ -991,7 +1057,20 @@ impl Node {
             (Item::Block(block), computed) => self.chain.add_block_with_pow(block, now, computed),
         };
         match result {
-            Ok(_) => {
+            Ok(id) => {
+                if share_was_new {
+                    let _ = self.events.send(NodeEvent::Share {
+                        id,
+                        height: item.share_height(),
+                        is_block: matches!(item, Item::Block(_)),
+                    });
+                }
+                if let Item::Block(block) = item {
+                    let _ = self.events.send(NodeEvent::Block {
+                        id,
+                        height: block.candidate.height,
+                    });
+                }
                 self.after_change();
                 Ok(Outcome::Added)
             }
@@ -2162,12 +2241,15 @@ impl NodeHandle {
         &self,
         f: impl FnOnce(&mut Node) -> R + Send + 'static,
     ) -> Option<R> {
-        let (reply, answer) = std_mpsc::channel();
-        let command = Command::Call(Box::new(move |node: &mut Node| {
-            let _ = reply.send(f(node));
-        }));
-        self.commands.send(command).ok()?;
-        answer.recv().ok()
+        self.client().call(f)
+    }
+
+    /// A client that other threads can use to call the node: the miner and
+    /// the RPC server.
+    pub fn client(&self) -> NodeClient {
+        NodeClient {
+            commands: self.commands.clone(),
+        }
     }
 
     /// Stops the node, saves its peer list, and waits for its thread.
@@ -2194,6 +2276,43 @@ impl NodeHandle {
                 .unwrap_or_else(|_| Err(NetError::Transport("the node thread panicked".into()))),
             None => Ok(()),
         }
+    }
+}
+
+/// Calls a running node from any thread. Unlike [`NodeHandle`], it can be
+/// cloned, and dropping it does not stop the node.
+#[derive(Clone)]
+pub struct NodeClient {
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl NodeClient {
+    /// Runs `f` on the node's thread with the node in hand, and returns its
+    /// result. Returns `None` if the node has stopped.
+    pub fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Node) -> R + Send + 'static,
+    ) -> Option<R> {
+        let (reply, answer) = std_mpsc::channel();
+        let command = Command::Call(Box::new(move |node: &mut Node| {
+            let _ = reply.send(f(node));
+        }));
+        self.commands.send(command).ok()?;
+        answer.recv().ok()
+    }
+
+    /// Runs `f` on the node's thread, for async code: the RPC server waits
+    /// for the answer without blocking its runtime.
+    pub async fn call_async<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Node) -> R + Send + 'static,
+    ) -> Option<R> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let command = Command::Call(Box::new(move |node: &mut Node| {
+            let _ = reply.send(f(node));
+        }));
+        self.commands.send(command).ok()?;
+        answer.await.ok()
     }
 }
 

@@ -25,6 +25,18 @@ Exact versions of everything, including indirect dependencies, are in
 | Async helpers | `futures` | 0.3.34 | MIT or Apache-2.0 | `sc-net` | The `AsyncRead` and `AsyncWrite` traits that libp2p's request-response codec is written against, and `StreamExt` for the swarm. libp2p depends on it already. |
 | Logs | `tracing` | 0.1.44 | MIT | `sc-net`, `sc-node` | The logging facade libp2p and `jmt` already use, so all logs go one way. |
 | Log output | `tracing-subscriber` | 0.3.24, default features off; features `fmt`, `std`, `ansi` | MIT | `sc-node` | Prints the logs of `scarecrowd` to standard error. No filter, file or network output. |
+| RPC server | `jsonrpsee` | 0.26.2, default features off; feature `server` | MIT | `sc-node` | JSON-RPC 2.0 over HTTP and WebSocket on one port, with subscriptions, which `subscribe` needs. Runs on `tokio`, which the node already uses. Widely used, by Polkadot among others. |
+| RPC client | `jsonrpsee-http-client` and `jsonrpsee-core`, feature `client` | 0.26.2, default features off | MIT | `sc-wallet` | The same project's HTTP client. Used directly rather than through `jsonrpsee`, because that turns on TLS, which brings `rustls` and a root certificate bundle under a licence `deny.toml` does not allow. The wallet talks to a local node over plain HTTP and needs none of it. |
+| RPC values | `serde` | 1.0.230, feature `derive` | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | Turns the RPC's views into JSON and back. `jsonrpsee` is built on it. |
+| JSON | `serde_json` | 1.0.157 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | The JSON `jsonrpsee` uses. Was test-only until milestone 7. |
+| Hex | `hex` | 0.4.3 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | IDs and raw transactions travel as hex in the RPC. Already in the build through `jmt`. |
+| Recovery phrase | `bip39` | 3.0.0, default features off; feature `std` | CC0-1.0 | `sc-wallet` | From the rust-bitcoin project. Only its English word list, its word encoding and its checksum are used, as the specification asks: never its seed derivation. Brings `bitcoin_hashes` for the checksum's SHA-256, and `unicode-normalization`, which the wallet does not call: it accepts the ASCII English words only. |
+| Key seeds | `hkdf` (RustCrypto) | 0.13.0 | MIT or Apache-2.0 | `sc-wallet` | HKDF, named in the specification, over `sha3` 0.12. Brings `hmac` 0.13.0. The wallet uses `SimpleHkdf`, the form that works with any hash, because `sha3` 0.12 does not offer the interface the faster form needs. The output is the same RFC 5869 HKDF, as the independent vectors show. See Q100. |
+| Key file key | `argon2` (RustCrypto) | 0.6.0, default features off; feature `alloc` | MIT or Apache-2.0 | `sc-wallet` | Argon2id, named in the specification. Brings `blake2` 0.11 and `base64ct`. |
+| Key file encryption | `chacha20poly1305` (RustCrypto) | 0.11.0, default features off; feature `alloc` | MIT or Apache-2.0 | `sc-wallet` | XChaCha20-Poly1305, named in the specification. The 24-byte nonce can be random without a counter. |
+| Random numbers | `getrandom` | 0.4.4 | MIT or Apache-2.0 | `sc-wallet` | The operating system's random source, for the entropy, the salt and the nonce. Works on Linux, macOS and Windows. |
+| Passphrase entry | `rpassword` | 7.5.5 | Apache-2.0 | `sc-wallet` | Reads the passphrase from the terminal without showing it, on Unix and Windows. Brings `rtoolbox`, by the same author. |
+| Wiping secrets | `zeroize` | 1.9.2 | MIT or Apache-2.0 | `sc-wallet` | Clears the entropy, key seeds, phrase and passphrase from memory when they are dropped. Already in the build through the RustCrypto crates. |
 
 Milestone 2 added no library. `sc-runtime` depends only on `sc-primitives`,
 and `sc-chain` on `sc-primitives`, `sc-crypto` and `sc-runtime`. Milestone 3
@@ -37,6 +49,16 @@ Milestone 4 added `jmt` and `anyhow`. `sc-sharechain` depends on
 Milestone 6 added `libp2p`, `tokio`, `futures`, `tracing` and
 `tracing-subscriber`. `sc-net` depends on `sc-primitives`, `sc-crypto`,
 `sc-pow`, `sc-sharechain` and `sc-chain`, and `sc-node` now also on `sc-net`.
+Milestone 7 added `jsonrpsee`, `serde`, `hex` and `serde_json` for the RPC,
+and for the wallet `bip39`, `hkdf`, `argon2`, `chacha20poly1305`,
+`getrandom`, `rpassword` and `zeroize`. `sc-node` now also depends on
+`sc-crypto`, and `sc-wallet` on `sc-primitives` and `sc-crypto`. `tokio`
+gains `rt-multi-thread` and `net` in `sc-node`, for the RPC server's
+runtime.
+
+`jsonrpsee`'s server brings `hyper`, `http`, `tower` and `soketto`, its
+WebSocket library. None of them touches consensus: the RPC reads the node
+through the same command channel as the miner.
 
 `libp2p` brings many libraries with it. They include the Noise handshake
 (`snow`, with `curve25519-dalek`, `chacha20poly1305`, `blake2` and `sha2`),
@@ -66,7 +88,9 @@ These are never linked into a binary.
 | Signature cross-check | `ml-dsa` (RustCrypto) | exactly 0.1.3 | MIT or Apache-2.0 | `sc-crypto` tests | A second ML-DSA-44 implementation. Every known-answer vector runs through both. See V4. |
 | Property tests | `proptest` | 1.12.0 | MIT or Apache-2.0 | `sc-primitives`, `sc-crypto`, `sc-runtime`, `sc-pow`, `sc-sharechain` and `sc-chain` tests | The most widely used property-testing crate for Rust. Shrinks failing cases to small ones. |
 | A stored tree to compare against | `jmt`, feature `mocks` | exactly 0.12.0 | Apache-2.0 | `sc-chain` tests | The crate's own in-memory store. A property test writes the same entries in several versions and random order, and requires the same root as the tree built from nothing. Brings `parking_lot`. |
-| Reading test vectors | `serde_json` | 1.0.157 | MIT or Apache-2.0 | `sc-crypto` tests | Reads the NIST and Wycheproof vector files, which are JSON. |
+| Reading test vectors | `serde_json` | 1.0.157 | MIT or Apache-2.0 | `sc-crypto` and `sc-wallet` tests | Reads the NIST, Wycheproof and wallet vector files, which are JSON. |
+| Key cross-check | `ml-dsa` (RustCrypto) | exactly 0.1.3 | MIT or Apache-2.0 | `sc-wallet` tests | Each wallet key seed is turned into a key by both ML-DSA-44 libraries, which must agree. |
+| RPC clients | `jsonrpsee-http-client`, `jsonrpsee-ws-client` and `jsonrpsee-core`, default features off | 0.26.2 | MIT | `sc-node` tests | Call the RPC over HTTP, and `subscribe` over WebSocket, without TLS. |
 
 ## Test vectors
 
@@ -81,6 +105,7 @@ there.
 | RandomX reference hash tests | RandomX v1.2.3, `src/tests/tests.cpp` | BSD-3-Clause |
 | LWMA-1 reference function | Issue 3 of `zawy12/difficulty-algorithms` on GitHub, fetched 2026-12-14, unchanged | MIT |
 | LWMA-1 results | Written by a C++ program in the repository that compiles the reference unchanged | Ours |
+| BIP39 recovery phrases: the eight 24-word English vectors | `vectors.json` of `trezor/python-mnemonic`, the BIP39 reference implementation, fetched 2026-12-15 | MIT |
 
 Vectors written by scripts in the repository, each from the specification's
 own words and with nothing shared with the Rust code:
@@ -90,6 +115,7 @@ own words and with nothing shared with the Rust code:
 | RFC 6962 roots with SHA3-256 | `crates/sc-crypto/tests/vectors/crypto_vectors.py` | `tx_root` |
 | Sparse Merkle tree roots | `crates/sc-chain/tests/vectors/state_tree_vectors.py` | The state root, without the `jmt` crate |
 | The genesis header and ID, and 216 payout divisions | `crates/sc-chain/tests/vectors/chain_vectors.py` | The genesis block and `divide_miner_pool` |
+| Wallet key seeds: HKDF-SHA3-256 of each BIP39 vector's entropy for six address numbers, with Python's `hmac` and `hashlib` | `crates/sc-wallet/tests/vectors/generate.py` | `key_seed`, and through it the addresses a phrase restores |
 
 ## Chosen, added at a later milestone
 
@@ -98,20 +124,29 @@ Versions are the ones checked on 2026-12-14. The exact version is confirmed in
 
 | Need | Library | Version | Licence | Used by | Milestone | Why |
 | --- | --- | --- | --- | --- | --- | --- |
-| Storage | `redb` | 5.0.1 | MIT or Apache-2.0 | `sc-chain`, `sc-sharechain` | 5 | Preferred by the specification. Pure Rust, with atomic transactions. |
-| Wallet key derivation | `argon2` (RustCrypto) | 0.6.0 | MIT or Apache-2.0 | `sc-wallet` | 7 | Argon2id, named in the specification. |
-| Wallet encryption | `chacha20poly1305` (RustCrypto) | 0.11.0 | MIT or Apache-2.0 | `sc-wallet` | 7 | XChaCha20-Poly1305, named in the specification. |
+Every library chosen ahead is now in use. `scarecrowd` and `scarecrow-cli`
+read their few options without a parser library.
 
-Supporting libraries not named in the specification, such as a JSON-RPC
-server, are chosen and recorded here when the milestone that needs them
-begins. `scarecrowd` reads its few options without a parser library.
+## Fuzzing
+
+The fuzz targets in `fuzz/` are a separate crate with its own `Cargo.lock`,
+outside the workspace, so `ci/check.sh` and its `cargo deny` run do not see
+them. They run with `ci/fuzz.sh`.
+
+| Need | Library | Version | Licence | Why |
+| --- | --- | --- | --- | --- |
+| Fuzzing | `libfuzzer-sys` | 0.4.13 | MIT, Apache-2.0 and NCSA | The library `cargo fuzz` is built around: LLVM's libFuzzer, with coverage guidance. |
+| Reading sync messages from bytes | `futures` and `libp2p` | 0.3.34 and 0.57.1, as in the workspace | as above | The network target reads messages through the node's own codec, which is written against these. |
 
 ## Licences allowed
 
-`deny.toml` allows MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0 and Zlib. All are
-permissive and compatible with shipping this workspace under MIT or Apache-2.0.
+`deny.toml` allows MIT, Apache-2.0, ISC, BSD-3-Clause, Unicode-3.0, Zlib and
+CC0-1.0. All are permissive and compatible with shipping this workspace under
+MIT or Apache-2.0.
 Unicode-3.0 covers `unicode-ident`, which the derive macros use at build time.
-Zlib covers `foldhash`, which gossipsub uses through `hashbrown`.
+Zlib covers `foldhash`, which gossipsub uses through `hashbrown`. CC0-1.0, a
+public-domain dedication, covers `bip39` and `bitcoin_hashes`, which the
+wallet uses for its recovery phrase.
 
 ## Build tools
 
@@ -125,3 +160,5 @@ Zlib covers `foldhash`, which gossipsub uses through `hashbrown`.
 | `sha256sum` | any | `ci/check-lwma.sh` checks that the LWMA-1 reference file is unchanged. |
 | `cargo-deny` | 0.22.3 | Licence, source and advisory checks in `ci/check.sh`. |
 | `cargo-audit` | 0.23.0 | Advisory checks in `ci/check.sh`. |
+| Rust nightly | any recent; 2026-12-14 is what the fuzzing ran with | Only for `ci/fuzz.sh`: libFuzzer needs the sanitizer options of nightly Rust. Not needed to build or test. |
+| `cargo-fuzz` | 0.13.2 | Builds and runs the fuzz targets in `ci/fuzz.sh`. |

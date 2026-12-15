@@ -286,7 +286,7 @@ fn main() {
             let threads = options.threads;
             std::thread::spawn(move || {
                 let result = mining::run(
-                    &node,
+                    &node.client(),
                     test_address(fill),
                     threads,
                     Arc::new(SystemClock),

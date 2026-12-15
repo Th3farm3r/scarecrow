@@ -1,0 +1,53 @@
+# Fuzz targets for the decoders of everything a peer can send: blocks,
+# shares, transactions and the sync protocol's requests and responses.
+# Run them with ci/fuzz.sh, which needs a nightly toolchain and cargo-fuzz.
+# This crate is outside the main workspace so that its build settings stay
+# apart.
+
+[package]
+name = "scarecrow-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+futures = "0.3.34"
+libfuzzer-sys = "0.4.12"
+libp2p = { version = "0.57.1", default-features = false, features = ["request-response"] }
+sc-net = { path = "../crates/sc-net" }
+sc-primitives = { path = "../crates/sc-primitives" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "block"
+path = "fuzz_targets/block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "share"
+path = "fuzz_targets/share.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "transaction"
+path = "fuzz_targets/transaction.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "network"
+path = "fuzz_targets/network.rs"
+test = false
+doc = false
+bench = false

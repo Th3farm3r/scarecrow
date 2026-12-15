@@ -1677,3 +1677,219 @@ reads a process's peak memory and CPU time from `/proc`, which only Linux
 has. The standard library offers no portable way to read another process's
 memory. It is a tool for sizing seed servers, which run Linux, and no part
 of the node or the wallet depends on it.
+
+### Q95. The public network's start time, genesis note and seeds (milestone 7, 2026-12-15)
+
+The public network's genesis takes the announced start as its timestamp, and
+its note includes the ID of a recent Bitcoin block. The specification gives
+neither, and the seed list needs hosts that are not named yet. **Needs an
+answer: the start time, the Bitcoin block, and the seed addresses.**
+Defaults until then:
+
+- The genesis stays as it is: 2026-12-14 00:00 UTC, with the note
+  `Scarecrow test network, phase 1.` Changing either changes the genesis ID
+  and its independent vectors, and nodes on the old genesis cannot talk to
+  nodes on the new one. That is acceptable, as the test network can be
+  reset, but it is done once, with the real values.
+- The note is planned as `Scarecrow test network, phase 1. Bitcoin <height>
+  <block ID>.`, with the block ID in its usual byte-reversed hex form.
+- `scarecrowd` has no built-in seed list. A node finds peers through
+  `--seed` only. When the seed hosts are named, their addresses become the
+  default for `--seed`.
+
+### Q96. RPC conventions (milestone 7, 2026-12-15)
+
+The specification names the methods but not their form. Defaults:
+
+- JSON-RPC 2.0, over HTTP and WebSocket on one port. The default port is
+  28281, one above the peer port.
+- IDs, roots and raw bytes are lower-case hex. Addresses are in their
+  Bech32m text form.
+- Amounts in wisps, heights, nonces and timestamps are JSON numbers. A
+  JavaScript client reads integers exactly up to 2^53. At 10 straw a block,
+  all the wisps that will ever exist stay below that for about 34 years.
+- Difficulties and weights are 128-bit, so they are decimal strings.
+- Errors: code 1 for a block, share, transaction or address the node does
+  not know; code 2 for a transaction the node refuses, with the reason as
+  the message; code 3 if the node has stopped; JSON-RPC's own codes for a
+  missing method (-32601) or bad parameters (-32602).
+- `get_block` takes a height on the best chain or a block ID. Besides the
+  header fields and transactions, it reports what the block paid: its
+  reward, its fees, the treasury's part, each miner's payout from the
+  window, and the height those payouts unlock at. The node stores the
+  rewards in the state, not by block, so this is computed again from the
+  stored share chain. This lets a wallet list mining payouts without an
+  address index.
+- `get_account` reports the spendable balance, the next nonce, whether the
+  public key is stored, and each locked bucket with its unlock height.
+- `get_share_window` lists each miner in the current payout window, with
+  their weight and what they would receive from the next block's miner
+  pool, before fees.
+- `get_pool` lists the transactions in the pool, grouped by sender, each
+  sender's in nonce order.
+- `submit_transaction` takes the Borsh encoding of a signed transaction, in
+  hex, and returns its ID once the pool takes it.
+
+### Q97. How far `get_transaction` looks (milestone 7, 2026-12-15)
+
+The node keeps no index of transactions by ID, so `get_transaction` cannot
+find any transaction in the whole chain. Default: it looks in the pool, then
+in the best chain's last 5,040 blocks, a week. A transaction it does not
+find there is reported as unknown. A wallet that has just sent a transfer
+finds it this way, and older transfers appear in its history, which reads
+blocks.
+
+### Q98. What `subscribe` sends (milestone 7, 2026-12-15)
+
+Defaults:
+
+- `subscribe` takes no parameters and sends every event, each with a
+  `type`: `share` (ID, height, whether it is a block), `block` (ID,
+  height), and `best_chain` (the new best block and its height, the old
+  best block, and how many blocks were undone).
+- A share or block is sent once the node adds it, from any source. A
+  `best_chain` event is sent each time the best block changes.
+- A subscriber that falls more than 1,024 events behind misses the oldest;
+  the connection stays open. It can call `get_info` to catch up.
+
+### Q99. The RPC addresses (milestone 7, 2026-12-15)
+
+Defaults:
+
+- `--rpc-bind` is the local address: it serves every method, whatever
+  address it is given. If that address is not a loopback one, the node logs
+  a warning at start.
+- `--rpc-public <ip:port>` opens a second address that serves the read
+  methods only: `get_info`, `get_block`, `get_share`, `get_account`,
+  `get_share_window`, `get_transaction`, `get_pool` and `subscribe`.
+  `submit_transaction` and `get_mining_status` are not registered there, so
+  a call to them gets JSON-RPC's "method not found".
+- The RPC runs on its own thread, with a runtime of two worker threads. A
+  call reaches the node through the same channel as the miner and runs
+  between the node's networking steps.
+
+### Q100. The wallet's key derivation, in detail (milestone 7, 2026-12-15)
+
+Defaults, within what the specification fixes:
+
+- HKDF is RFC 5869 with HMAC-SHA3-256, from the `hkdf` crate. The wallet
+  uses its `SimpleHkdf` form, which works with any hash; `sha3` 0.12 does
+  not offer what the faster form needs. Both give the same output. The test
+  vectors come from Python's own `hmac` and `hashlib`, not from the crate.
+- The phrase's words are checked against the English list before the
+  checksum, so a mistyped word is named. Case and the spaces between words
+  are ignored. Only the 2,048 ASCII English words are accepted: no Unicode
+  normalization is applied.
+- Address numbers run from 0. A new wallet has one address. `new-address`
+  derives the next. `restore` takes `--addresses <n>` for a wallet that
+  used more than one.
+
+### Q101. The key file (milestone 7, 2026-12-15)
+
+The phrase is never written to disk. Defaults:
+
+- The key file holds the 32 bytes of entropy the phrase encodes, and the
+  number of addresses in use, encrypted. The entropy is needed to derive
+  new addresses, and storing it, rather than one key, keeps the file small.
+- Argon2id runs with 64 MiB of memory, 3 passes and 1 lane, above OWASP's
+  recommended minimum of 19 MiB and 2 passes. Opening a wallet takes about
+  a fifth of a second. A random 16-byte salt and a random 24-byte nonce are
+  drawn for every write.
+- The file's header (a magic value, the format number, the Argon2 settings,
+  the salt and the nonce) is authenticated as associated data. A wrong
+  passphrase and a damaged file both fail to open, with one message.
+- A file asking for more than 1 GiB of memory, 16 passes or 16 lanes is
+  refused before Argon2 runs, so a damaged file cannot make the wallet
+  allocate without limit.
+- The file is written to a temporary file, then renamed over the old one.
+  On Unix it is readable by its owner only. A new or restored wallet never
+  replaces an existing file.
+- The default path is `.scarecrow/testnet-wallet.dat` in the home
+  directory, apart from the node's data, so that resetting the node keeps
+  the wallet.
+- The passphrase is read from the terminal without echo. For scripts and
+  tests, the environment variable `SCARECROW_PASSPHRASE` gives it instead.
+  An empty passphrase is refused.
+
+### Q102. How the CLI sends and reports (milestone 7, 2026-12-15)
+
+Defaults:
+
+- `send <address> <amount>` takes the amount in straw, with up to 8
+  decimal places, read with integer arithmetic. The fee is the smallest the
+  rules accept: the transfer's size times 100 wisps a byte. The size
+  depends only on whether the transfer carries the public key, so the fee
+  is known before signing. There is no option to pay more; one could be
+  added if blocks fill up.
+- The transfer is paid from the first address that holds the amount and
+  its fee alone. The wallet does not combine addresses in one send.
+- The nonce and whether the key is stored come from `get_account`. Two
+  sends from one address before the first is in a block would use the same
+  nonce; the second is refused by the node. The wallet does not track its
+  pending transfers.
+- `balance` lists each address, its spendable amount and each locked
+  bucket with its unlock height, then the totals and the node's height.
+- `history` reads every block from `--from <height>` (default 0) to the
+  best block, and lists the wallet's transfers sent and received and its
+  mining payouts with their unlock heights. Reading from genesis takes one
+  call a block, which is slow on a long chain; `--from` limits it.
+- `scarecrow-cli` talks to `http://127.0.0.1:28281` unless `--rpc` names
+  another URL. It has no TLS.
+
+### Q103. The miner's options (milestone 7, 2026-12-15)
+
+Defaults:
+
+- `--mine` needs `--address`, and `--address` and `--threads` are refused
+  without `--mine`, so a mistyped command does not silently not mine.
+- `--threads` defaults to half the logical cores the system reports, at
+  least 1. The node's proof-of-work workers are separate (Q88).
+- The miner refuses an address whose scheme is not ML-DSA-44, the one
+  scheme the wallet signs for. It checks this when the options are read,
+  before the node starts.
+- The miner uses RandomX's fast mode, which needs about 2 GB of memory for
+  its dataset, as at R29's measurement. The dataset is rebuilt when the key
+  changes.
+- `get_mining_status` reports the hash rate over the last minute, the
+  shares and blocks found since start, and the estimated payout: what the
+  miner's address would get from the next block if it came now, from its
+  weight in the current window. On a node that does not mine, it reports
+  zeros and `mining: false`.
+
+### Q104. Fuzzing runs apart from `ci/check.sh` (milestone 7, 2026-12-15)
+
+The specification asks for fuzz targets for the block, share, transaction
+and network decoders. libFuzzer, through `cargo fuzz`, needs nightly Rust,
+and the workspace is pinned to a stable release. Defaults:
+
+- The targets are in `fuzz/`, outside the workspace, and run with
+  `ci/fuzz.sh [seconds per target]`. `ci/check.sh` does not run them.
+- Each target requires that decoding never panics, and that whatever
+  decodes encodes back to exactly the same bytes, so that nothing has two
+  encodings and so two IDs. The network target reads requests and
+  responses through the node's own codec, length prefix included, and
+  parses the peer addresses in a response.
+- The fuzzer starts from seeds in `fuzz/seeds/`: real blocks, shares,
+  transactions and sync messages, written by an ignored test in `sc-net`. A
+  test in `ci/check.sh` checks that every seed still decodes, so a change
+  to an encoding is noticed.
+- Gossip carries the same encodings as the block, share and transaction
+  targets, so it has no target of its own.
+
+### Q105. Portability (milestone 7, 2026-12-15)
+
+The specification asks that Linux-only code be avoided and every place with
+no portable option logged. Review at milestone 7:
+
+- The node, the miner, the RPC and the wallet use the standard library,
+  `tokio`, `libp2p`, `redb`, `getrandom` and `rpassword`, which all support
+  Linux, macOS and Windows. Default paths come from `std::env::home_dir`.
+- The key file is made readable by its owner only on Unix. Windows has no
+  such mode bits; a file in the user's profile is private to the user by
+  default. This is the one place the wallet differs by platform.
+- The measurement program reads `/proc` and runs on Linux only (Q94). It is
+  not part of the node or the wallet.
+- The `ci/` scripts are POSIX shell. On Windows they need a POSIX shell such
+  as Git Bash.
+- Only Linux was built and tested. macOS and Windows builds are not checked
+  by anything yet.

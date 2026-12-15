@@ -19,6 +19,9 @@ allow = [
     "Unicode-3.0",
     # foldhash, the hasher of hashbrown, which libp2p-gossipsub uses.
     "Zlib",
+    # bip39 and bitcoin_hashes, from the rust-bitcoin project: the wallet's
+    # recovery phrase.
+    "CC0-1.0",
 ]
 unused-allowed-license = "allow"
 
