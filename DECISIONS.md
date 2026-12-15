@@ -1657,3 +1657,23 @@ port, or an IPv6 address in brackets and a port, such as `[::]:28280`. Host
 names are refused. With no `--listen`, the node listens on port 28280 on
 every IPv4 interface, as at milestone 6. Listening on IPv6 too takes
 `--listen 0.0.0.0:28280 --listen [::]:28280`.
+
+### Q93. The mining loop comes before the measurement (milestone 7, 2026-12-15)
+
+R29 asks for a node's memory and CPU while it follows local miners, before
+other milestone 7 work. `scarecrowd` could not mine yet. Default: the loop
+that mines on a running node was written first, in the `sc-node` library
+(`mining`), and the measurement runs two mining nodes with it.
+`scarecrowd --mine` uses the same loop. The loop takes the pool's
+transactions, highest fee per byte first and each sender's in nonce order,
+and builds a new template when the best share, the best block or the pool
+changes. It checks for a change after each batch of 256 hashes a thread.
+
+### Q94. The measurement program runs on Linux only (milestone 7, 2026-12-15)
+
+The portability rule asks that every place without a portable option be
+logged. Default: the measurement program, `crates/sc-node/examples/measure.rs`,
+reads a process's peak memory and CPU time from `/proc`, which only Linux
+has. The standard library offers no portable way to read another process's
+memory. It is a tool for sizing seed servers, which run Linux, and no part
+of the node or the wallet depends on it.
