@@ -1975,7 +1975,7 @@ small.
 
 Each question states the default in force. Revision 12 keeps the defaults of
 Q88 to Q94 until they are ruled on. Q95 waits for the start time. Q113 to
-Q120 were logged while revision 12 was applied.
+Q121 were logged while revision 12 was applied, and Q121 needs an answer.
 
 ### Q88. How proof of work is checked off the event loop (revision 9, 2026-12-15)
 
@@ -2198,3 +2198,14 @@ trailers. `ci/check.sh` runs it each time. Private words, such as the names
 and domains of a machine's owner, cannot be in the repository, so they are
 given in a file outside it. The search reads text: a name inside a picture or
 an archive would escape it, and the repository holds neither.
+
+### Q121. No transfer can confirm within the dress rehearsal (revision 12, 2026-12-15)
+
+The rehearsal runs 24 hours on a throwaway genesis, and a transfer must
+confirm in it. The only coins are mining rewards, and the reward lock holds
+each for at least 7 days: the first unlock is at block 5,760, and 24 hours
+bring about 720 blocks. **Needs an answer.** Suggested: the rehearsal runs a
+build from a branch that is never merged or released, with the throwaway
+genesis note and `LOCK_BUCKET_BLOCKS` at 30 instead of 720. The first rewards
+then unlock at block 240, after about 8 hours. Everything else stays as it
+will launch. Default until then: nothing is changed.
