@@ -176,7 +176,10 @@ fn restore_new_address_balance_send_and_history_work_against_a_node() {
     assert_eq!(output.trim(), format!("Address 2: {}", address(2)));
 
     let balance = cli.ok(&["balance"], "");
-    assert!(balance.contains("unlocks at height 6480"), "{balance}");
+    assert!(
+        balance.contains("unlocks at height 6480, spendable from 6481"),
+        "{balance}"
+    );
     let spendable = net.call(node, move |node| node.chain().best_state().balance(&miner));
     assert!(spendable > 0);
     assert!(

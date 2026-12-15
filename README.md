@@ -46,8 +46,13 @@ Releases are for x86-64 Linux: `scarecrow-<version>-linux-x86_64.tar.gz`,
 ### Verifying it
 
 The checksums are signed with SLH-DSA-SHA2-128s (FIPS 205). The public key is
-in this repository, as `release/scarecrow-release.pub`, and on
-<https://donotbuystraw.com>. Compare the two.
+
+```
+f963574d19af7a991b276ad858e82902ef9d4ecf49b90a7e2c1fb6ea086000a1
+```
+
+It is also in `release/scarecrow-release.pub` and on
+<https://donotbuystraw.com>. Compare them: they must all be the same.
 
 ```
 scarecrow-release verify release/scarecrow-release.pub SHA256SUMS
@@ -110,8 +115,9 @@ scarecrowd --mine --address <address> [--threads <n>]
 
 The miner uses RandomX's fast mode, which needs about 2 GB of memory, and by
 default half the cores. Rewards go to `--address`, which must be an address
-the wallet can sign for. They unlock after the lock period: `scarecrow-cli
-balance` shows when.
+the wallet can sign for. They unlock after the lock period, and can be spent
+from the block after the one that unlocks them: `scarecrow-cli balance` shows
+both heights.
 
 ### RPC
 

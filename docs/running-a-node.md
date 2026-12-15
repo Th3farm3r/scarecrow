@@ -79,8 +79,13 @@ sudo sh -c 'curl -s -H "Authorization: Bearer $(cat /var/lib/scarecrowd/testnet/
 By default the node listens on every IPv4 address, and its connections leave
 from the server's main one. `--listen <ip:port>` with one address keeps the
 node to it: it listens there only, and every connection it opens leaves from
-that address or not at all. With an IPv4 address only, it opens no IPv6
-connection.
+that address or not at all.
+
+The same goes for IPv6. A node whose `--listen` names an IPv4 address, and
+that has no IPv6 listen address, makes no IPv6 connections, so the server's
+IPv6 address never shows. Without `--listen`, or with `--listen
+0.0.0.0:28280`, the node accepts no IPv6 connections but may open one to a
+peer that has an IPv6 address.
 
 Set it with `sudo systemctl edit scarecrowd`:
 

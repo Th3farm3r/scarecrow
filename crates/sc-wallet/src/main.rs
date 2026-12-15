@@ -203,6 +203,16 @@ fn new_address(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// The first block that can hold a transfer of coins that unlock at `height`.
+///
+/// The rules would let them be spent in the block that unlocks them. The pool
+/// checks a transfer against the state after the best block, so it takes one
+/// only once that block is there. The wallet counts coins as spendable from
+/// the same moment, and so never offers what the pool refuses.
+fn spendable_from(height: u64) -> u64 {
+    height.saturating_add(1)
+}
+
 fn balance(options: &Options) -> Result<(), String> {
     let (contents, _) = open(options)?;
     let client = connect(options)?;
@@ -222,9 +232,10 @@ fn balance(options: &Options) -> Result<(), String> {
         );
         for bucket in &account.locked {
             println!(
-                "       {} straw unlocks at height {}",
+                "       {} straw unlocks at height {}, spendable from {}",
                 format_straw(bucket.amount),
-                bucket.unlocks_at_height
+                bucket.unlocks_at_height,
+                spendable_from(bucket.unlocks_at_height)
             );
         }
         spendable += u128::from(account.balance);

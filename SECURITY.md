@@ -26,3 +26,12 @@ happen. Leave out anything about yourself that you would rather not share.
   where an operator is.
 
 Only the newest release is supported.
+
+## What has not been audited
+
+- No part of this repository has had an independent audit.
+- Releases are signed with the `slh-dsa` library, version 0.2.0, which has not
+  been audited either. NIST's test vectors for the algorithm pass. A mistake in
+  the library could still let a false signature pass, so for more certainty
+  [build the release again](README.md#building-it-again) and compare the
+  checksum with your own.

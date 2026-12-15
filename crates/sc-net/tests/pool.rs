@@ -82,6 +82,27 @@ fn fee_at(rate: u64) -> Wisps {
     4_000 * rate
 }
 
+/// The wallet counts a reward as spendable once the block that unlocks it is
+/// the best block. The pool agrees, to the block.
+#[test]
+fn a_reward_enters_the_pool_when_the_block_that_unlocks_it_is_the_best() {
+    let mut state = State::new();
+    credit_rewards(&mut state, 21_600, 0, &[(WALLETS[0].address, 900_000_000)]).unwrap();
+    let spend = transfer(&state, 0, 0, 1_000, fee_at(100));
+    let mut pool = TxPool::new();
+
+    release_matured_buckets(&mut state, 27_359).unwrap();
+    assert_eq!(state.balance(&WALLETS[0].address), 0);
+    assert!(
+        pool.insert(spend.clone(), &state, &NativeRuntime, NETWORK)
+            .is_err()
+    );
+
+    release_matured_buckets(&mut state, 27_360).unwrap();
+    assert_eq!(state.balance(&WALLETS[0].address), 900_000_000);
+    pool.insert(spend, &state, &NativeRuntime, NETWORK).unwrap();
+}
+
 #[test]
 fn a_valid_transaction_enters_and_the_next_of_its_sender_may_follow() {
     let state = funded();

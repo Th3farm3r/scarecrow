@@ -24,7 +24,9 @@ Entries are dated. All dates are UTC.
 - [Part 16. Questions settled by revision 10](#part-16-questions-settled-by-revision-10)
 - [Part 17. Rulings from revision 12 of the specification](#part-17-rulings-from-revision-12-of-the-specification)
 - [Part 18. Questions settled by revision 12](#part-18-questions-settled-by-revision-12)
-- [Part 19. Open questions](#part-19-open-questions)
+- [Part 19. Rulings from revision 13 of the specification](#part-19-rulings-from-revision-13-of-the-specification)
+- [Part 20. Questions settled by revision 13](#part-20-questions-settled-by-revision-13)
+- [Part 21. Open questions](#part-21-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -1971,11 +1973,51 @@ small.
 
 **Ruled in revision 12:** a decimal string. See R37 and Q115.
 
-## Part 19. Open questions
+## Part 19. Rulings from revision 13 of the specification
 
-Each question states the default in force. Revision 12 keeps the defaults of
-Q88 to Q94 until they are ruled on. Q95 waits for the start time. Q113 to
-Q121 were logged while revision 12 was applied, and Q122 and Q123 while the rehearsal was prepared.
+Revision 13 (2026-12-15) ruled on the progress report, while the dress
+rehearsal ran. None of its rulings touches the rehearsal. Q88 to Q94, Q113 to
+Q116, Q118 and Q119 stand.
+
+### R39. The starting difficulties stay
+
+60,000 for blocks and 5,000 for shares, after the first hours of the
+rehearsal. With more than about 500 hashes a second the first 60 blocks come
+faster than one in two minutes, and block 61 corrects it.
+
+### R40. The source address stands, and the guide says so
+
+Q117 stands. `docs/running-a-node.md` says when a node opens no IPv6
+connection. Q124 has the wording.
+
+### R41. Private words stay private
+
+Q120 stands. The file of private words goes into no repository, build or
+report, and into no backup that leaves the machine.
+
+### R42. A reward is spendable from the block after its unlock
+
+Q122 stands. The wallet counts coins as spendable once the block that unlocks
+them is the best block, as the pool does, so the pool never refuses what the
+wallet offers. `scarecrow-cli` already took the balance from the state after
+the best block. It now also shows the height from which a locked amount can be
+spent. The consensus rule is unchanged: a block at the unlock height may spend
+the coins.
+
+### R43. The main network prunes empty state entries
+
+Q123 stands for the test network. A seam for later phases: the main network,
+with its new genesis, removes the key of a state entry when the entry goes.
+
+### R44. The release key is published in several places
+
+The public key is in the README, in `release/scarecrow-release.pub`, on the
+website and, at launch, in the announcement, so that a change to one of them
+shows. `SECURITY.md` says that the signing library has not been audited.
+
+## Part 20. Questions settled by revision 13
+
+The text of each is kept as it was logged.
 
 ### Q88. How proof of work is checked off the event loop (revision 9, 2026-12-15)
 
@@ -2085,14 +2127,6 @@ reads a process's peak memory and CPU time from `/proc`, which only Linux
 has. The standard library offers no portable way to read another process's
 memory. It is a tool for sizing seed servers, which run Linux, and no part
 of the node or the wallet depends on it.
-
-### Q95. The public network's start time and genesis note (milestone 7, 2026-12-15)
-
-Revision 12 names the seeds and how the rest is chosen: the start time T is
-announced at least three days ahead, once the dress rehearsal passes, and the
-Bitcoin block is the newest with at least 6 confirmations one hour before T.
-**Still needs an answer: T.** Until launch day the genesis stays as it is:
-2026-12-14 00:00 UTC, with the note `Scarecrow test network, phase 1.`
 
 ### Q113. How WebSockets are counted (revision 12, 2026-12-15)
 
@@ -2233,3 +2267,25 @@ lock bucket has a key of its own for each miner and day, so the database keeps
 about 100 bytes per miner per day after the bucket is released. No state root
 depends on it. Default: unchanged, because the growth is small beside the
 shares, which are kept as well.
+
+## Part 21. Open questions
+
+Each question states the default in force.
+
+### Q95. The public network's start time and genesis note (milestone 7, 2026-12-15)
+
+Revision 12 names the seeds and how the rest is chosen: the start time T is
+announced at least three days ahead, once the dress rehearsal passes, and the
+Bitcoin block is the newest with at least 6 confirmations one hour before T.
+**Still needs an answer: T.** Until launch day the genesis stays as it is:
+2026-12-14 00:00 UTC, with the note `Scarecrow test network, phase 1.`
+
+### Q124. When a node opens no IPv6 connection (revision 13, 2026-12-15)
+
+R40 asks the guide to say that a node with no IPv6 listen address makes no
+IPv6 connections. That holds only for a node whose `--listen` names an
+address, as Q117 describes. A node with no `--listen` listens on every IPv4
+address, hides none, and may open an IPv6 connection to a peer. Default: the
+code is unchanged, and the guide describes both cases. Making the sentence
+true of every node would cut an ordinary node off from peers that have only
+IPv6.
