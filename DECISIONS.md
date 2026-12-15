@@ -1975,7 +1975,7 @@ small.
 
 Each question states the default in force. Revision 12 keeps the defaults of
 Q88 to Q94 until they are ruled on. Q95 waits for the start time. Q113 to
-Q121 were logged while revision 12 was applied, and Q121 needs an answer.
+Q121 were logged while revision 12 was applied, and Q122 while the rehearsal was prepared.
 
 ### Q88. How proof of work is checked off the event loop (revision 9, 2026-12-15)
 
@@ -2209,3 +2209,18 @@ build from a branch that is never merged or released, with the throwaway
 genesis note and `LOCK_BUCKET_BLOCKS` at 30 instead of 720. The first rewards
 then unlock at block 240, after about 8 hours. Everything else stays as it
 will launch. Default until then: nothing is changed.
+
+**Answered 2026-12-15:** the Farmer approved the suggestion, on a local branch
+that is deleted afterwards, with a chain ID and protocol names of its own.
+
+### Q122. A reward can be spent one block after it unlocks (revision 12, 2026-12-15)
+
+Found while the rehearsal was prepared. The rules let a reward be spent in the
+very block that releases it. The pool checks a transfer against the state
+after the best block, before the next block's release, so it refuses a
+transfer that needs a reward the next block unlocks. The wallet sees the same
+balance. With this software such a transfer therefore goes in one block later,
+about two minutes, although a block that holds it earlier is valid and
+accepted. Default: unchanged. Checking against the state after the next
+block's release would close the gap, at the cost of a pool that depends on the
+height as well as the state.

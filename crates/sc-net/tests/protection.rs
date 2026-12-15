@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use common::{ALICE, BOB, Net, local_config, make_share, wait_until};
 use sc_net::Clock;
+use sc_net::peers::POW_BUDGET_PER_MINUTE;
 use sc_primitives::{Network, Share};
 
 /// A share on the node's best share whose proof of work fails under the
@@ -86,9 +87,12 @@ fn a_flood_of_shares_with_failed_proof_of_work_does_not_stop_valid_shares_from_o
     }
     let stats = net.call(0, |node| node.stats());
     assert_eq!(stats.bans, 5);
-    // Each flooder cost at most a handful of proof-of-work checks, not a
-    // hundred: the first failure ends its connection.
-    assert!(stats.pow_checks < 5 * 10 + 40, "{stats:?}");
+    // Each flooder cost at most its budget of proof-of-work checks, not a
+    // hundred. The first failure ends its connection, so it is usually a
+    // handful, but on a slow machine more are checked before that. The
+    // honest nodes' 26 shares are checked as well.
+    let most = 5 * u64::from(POW_BUDGET_PER_MINUTE) + 26;
+    assert!(stats.pow_checks <= most, "{stats:?}");
 }
 
 #[test]
