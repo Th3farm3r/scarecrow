@@ -11,7 +11,10 @@
 //! - Amounts are decimal strings of wisps, because JavaScript reads a JSON
 //!   number exactly only up to 2^53. Difficulties and weights, which are
 //!   128-bit, are decimal strings too.
-//! - Heights, nonces, sizes, counts and timestamps are JSON numbers.
+//! - A share's nonce is any 64-bit number its miner chose, so it is a
+//!   decimal string as well.
+//! - Heights, account nonces, sizes, counts and timestamps are JSON numbers.
+//!   None of them can come near 2^53.
 //! - A method that names something unknown fails with code [`NOT_FOUND`].
 //!   A transaction the node refuses fails with code [`REJECTED`] and the
 //!   reason as the message.
@@ -54,6 +57,9 @@ pub const INVALID_PARAMS: i32 = -32602;
 /// How far back `get_transaction` looks for a transaction on the best
 /// chain: a week of blocks.
 pub const TRANSACTION_SEARCH_BLOCKS: u64 = 7 * 720;
+
+/// The most transactions one page of `get_pool` holds.
+pub const POOL_PAGE_TRANSACTIONS: usize = 500;
 
 /// The miner, as the RPC reports it.
 #[derive(Clone)]
@@ -185,8 +191,8 @@ pub struct ShareView {
     pub timestamp: u64,
     /// The ID of its candidate.
     pub block_commitment: String,
-    /// Its nonce.
-    pub nonce: u64,
+    /// Its nonce, as a decimal string.
+    pub nonce: String,
     /// Its block candidate.
     pub candidate: CandidateView,
     /// Whether it is also a block this node holds.
@@ -329,6 +335,37 @@ pub struct TransactionStatus {
     pub transaction: Option<TransactionView>,
 }
 
+/// One transaction in the answer to `get_pool`. `get_transaction` gives the
+/// rest of it.
+#[derive(Clone, Debug, Serialize)]
+pub struct PoolTransaction {
+    /// Its ID.
+    pub id: String,
+    /// Its sender.
+    pub sender: String,
+    /// Its recipient.
+    pub recipient: String,
+    /// The amount, in wisps.
+    pub amount: Amount,
+    /// The fee, in wisps.
+    pub fee: Amount,
+    /// Its encoded size in bytes.
+    pub size: usize,
+}
+
+/// The answer to `get_pool`: one page of the pool.
+#[derive(Clone, Debug, Serialize)]
+pub struct PoolPage {
+    /// How many transactions the pool holds.
+    pub total: usize,
+    /// The number of this page, from 0.
+    pub page: u64,
+    /// How many pages the pool fills.
+    pub pages: usize,
+    /// The transactions on this page, the highest fee per byte first.
+    pub transactions: Vec<PoolTransaction>,
+}
+
 /// One event of `subscribe`.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -429,6 +466,17 @@ fn one_param(params: &Params<'_>) -> Result<Value, ErrorObjectOwned> {
     Ok(list.remove(0))
 }
 
+/// The page a method is asked for: 0 when none is named.
+fn page_param(params: &Params<'_>) -> Result<u64, ErrorObjectOwned> {
+    match param_list(params)?.as_slice() {
+        [] => Ok(0),
+        [page] => page
+            .as_u64()
+            .ok_or_else(|| invalid("a page is a whole number, from 0")),
+        _ => Err(invalid("this method takes one parameter")),
+    }
+}
+
 fn string_param(params: &Params<'_>) -> Result<String, ErrorObjectOwned> {
     match one_param(params)? {
         Value::String(text) => Ok(text),
@@ -481,7 +529,7 @@ fn share_view(chain: &Chain, id: &Hash256, share: &Share) -> ShareView {
         share_difficulty: header.share_difficulty.to_string(),
         timestamp: header.timestamp,
         block_commitment: header.block_commitment.to_string(),
-        nonce: header.nonce,
+        nonce: header.nonce.to_string(),
         candidate: CandidateView {
             height: candidate.height,
             prev_block: candidate.prev_block.to_string(),
@@ -800,12 +848,31 @@ pub fn transaction(node: &Node, id: Hash256) -> TransactionStatus {
     }
 }
 
-/// `get_pool`: each sender's transactions in nonce order.
-pub fn pool(node: &Node) -> Vec<TransactionView> {
-    node.pool()
-        .transactions()
-        .map(|transaction| transaction_view(node.network(), transaction))
-        .collect()
+/// `get_pool`: one page of the pool, the highest fee per byte first. Pages
+/// are numbered from 0, and one past the last is empty.
+pub fn pool(node: &Node, page: u64) -> PoolPage {
+    let all = node.pool().by_fee_rate();
+    let first = usize::try_from(page)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(POOL_PAGE_TRANSACTIONS);
+    PoolPage {
+        total: all.len(),
+        page,
+        pages: all.len().div_ceil(POOL_PAGE_TRANSACTIONS),
+        transactions: all
+            .into_iter()
+            .skip(first)
+            .take(POOL_PAGE_TRANSACTIONS)
+            .map(|(id, transaction, size)| PoolTransaction {
+                id: id.to_string(),
+                sender: encode_address(node.network(), &transaction.body.sender),
+                recipient: encode_address(node.network(), &transaction.body.recipient),
+                amount: Amount(transaction.body.amount),
+                fee: Amount(transaction.body.fee),
+                size,
+            })
+            .collect(),
+    }
 }
 
 /// `submit_transaction`: the transaction's Borsh encoding in hex.
@@ -869,8 +936,9 @@ pub fn module(context: RpcContext, access: Access) -> RpcModule<RpcContext> {
         })
         .expect(register);
     module
-        .register_async_method("get_pool", |_, context, _| async move {
-            on_node(&context, |node| pool(node)).await
+        .register_async_method("get_pool", |params, context, _| async move {
+            let page = page_param(&params)?;
+            on_node(&context, move |node| pool(node, page)).await
         })
         .expect(register);
     module

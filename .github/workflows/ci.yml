@@ -21,3 +21,18 @@ jobs:
         run: cargo install --locked cargo-deny cargo-audit
       - name: Run all checks
         run: ci/check.sh
+
+  release:
+    # Builds the release files twice, compares them, and searches the binaries
+    # for local paths. release/build.sh runs the search.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build the release files twice
+        run: |
+          release/build.sh "$RUNNER_TEMP/first"
+          release/build.sh "$RUNNER_TEMP/second"
+      - name: Compare the two builds
+        run: diff --recursive "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"

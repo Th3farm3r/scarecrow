@@ -30,12 +30,64 @@ the public test network has run for 7 days. Built and tested:
 - mining in `scarecrowd`, the JSON-RPC interface for apps, and
   `scarecrow-cli`, the wallet, with its recovery phrase and encrypted key
   file;
+- signed releases that anyone can rebuild byte for byte;
 - fuzz targets for every decoder of what peers send, and dependency audits.
 
-The repository names no public seed peers yet: they are added when the seed
-hosts are named.
+The test network has no value and may be reset. [SECURITY.md](SECURITY.md)
+says how to report a problem.
+
+## Getting a release
+
+Releases are for x86-64 Linux: `scarecrow-<version>-linux-x86_64.tar.gz`,
+`SHA256SUMS` and its signature, `SHA256SUMS.sig`. The archive holds
+`scarecrowd`, `scarecrow-cli` and `scarecrow-release`. On other systems,
+[build from source](#building).
+
+### Verifying it
+
+The checksums are signed with SLH-DSA-SHA2-128s (FIPS 205). The public key is
+in this repository, as `release/scarecrow-release.pub`, and on
+<https://donotbuystraw.com>. Compare the two.
+
+```
+scarecrow-release verify release/scarecrow-release.pub SHA256SUMS
+sha256sum --check SHA256SUMS
+```
+
+The first time, build the verifier from this repository rather than take it
+from the archive you are checking. It needs no RandomX and no CMake:
+
+```
+cargo run --locked --release -p sc-release -- verify release/scarecrow-release.pub <path>/SHA256SUMS
+```
+
+### Building it again
+
+Anyone can rebuild a release and get the same bytes. It takes podman or
+docker on an x86-64 machine:
+
+```
+git checkout v<version>
+git submodule update --init
+release/build.sh
+sha256sum --check --ignore-missing <path of the release>/SHA256SUMS
+```
+
+Run the last line in `target/release-files`, where the build leaves its
+files. `OK` means your build and the published one are the same. The build
+uses committed files only, in a container image pinned by its digest, with
+the Rust and CMake versions pinned and every local path replaced.
 
 ## Running a node
+
+```
+scarecrowd
+```
+
+The node finds the network through its two public seeds, downloads the chain
+and follows it. `scarecrow-cli` shows a balance once it has caught up.
+[docs/running-a-node.md](docs/running-a-node.md) covers running it as a
+service.
 
 ```
 scarecrowd --network testnet --data-dir <path> --seed /ip4/<address>/tcp/28280
@@ -43,9 +95,10 @@ scarecrowd --network testnet --data-dir <path> --seed /ip4/<address>/tcp/28280
 
 `--network testnet` is the only network. `--data-dir` defaults to
 `.scarecrow/testnet` in the home directory. `--seed` may be given more than
-once. The node listens for peers on TCP port 28280 on every IPv4 interface;
+once, and replaces the public seeds. The node listens for peers on TCP port 28280 on every IPv4 interface;
 `--listen <ip:port>`, which may be repeated, chooses other addresses, such
-as `--listen [::]:28280` for IPv6. It keeps at most 8 outbound and 64
+as `--listen [::]:28280` for IPv6. A node that listens on one address of a
+machine also opens its connections from it. It keeps at most 8 outbound and 64
 inbound connections, checks proof of work on half the cores, at most four,
 and logs to standard error.
 
@@ -86,7 +139,8 @@ scarecrowd --rpc-public 0.0.0.0:443 \
 Every address refuses a request whose Host header it does not serve: a
 loopback address serves loopback names, and a certificate adds the names it
 is for. A reverse proxy in front of a loopback address must send a loopback
-Host header.
+Host header. The public address holds at most 256 WebSockets, and 8 from one
+IP address.
 
 | Method | Parameters | Returns |
 | --- | --- | --- |
@@ -96,14 +150,14 @@ Host header.
 | `get_account` | address | Spendable balance, nonce, the next nonce counting the pool, locked amounts with unlock heights |
 | `get_share_window` | | The payout window, summed by miner |
 | `get_transaction` | transaction ID | Whether it is in the pool, in a block, or unknown |
-| `get_pool` | | The transactions in the pool |
+| `get_pool` | page, from 0 (default 0) | Up to 500 transactions of the pool, the highest fee per byte first: ID, sender, recipient, amount, fee and size. Also how many there are, and how many pages |
 | `submit_transaction` | Borsh encoding in hex | The transaction ID. Local address only |
 | `get_mining_status` | | Hash rate, shares and blocks found, estimated payout. Local address only |
 | `subscribe` | | Over WebSocket: new shares, new blocks and best-chain changes |
 
-IDs are hex and addresses Bech32m. Amounts are decimal strings of
-wisps. The node keeps no index by address: an app builds its own from
-blocks. DECISIONS.md has the details: R31, R32, Q96 to Q99 and Q106 to Q112.
+IDs are hex and addresses Bech32m. Amounts, in wisps, and the nonces of
+shares are decimal strings. The node keeps no index by address: an app builds its own from
+blocks. DECISIONS.md has the details: R31, R32, R35 to R37, Q96 to Q99, Q106 to Q112 and Q113 to Q115.
 
 ## The wallet
 
@@ -137,6 +191,10 @@ node has its own.
 | `sc-net` | The handshake, gossip, sync, peer scoring and bans, the peer list, the transaction pool and the proof-of-work workers |
 | `sc-node` | The `scarecrowd` binary, miner and RPC |
 | `sc-wallet` | The recovery phrase, key derivation, the key file, transfers, and the `scarecrow-cli` binary |
+| `sc-release` | The `scarecrow-release` binary, which signs and verifies the checksums of releases |
+
+`release/` holds the scripts that build a release, and `docs/` the guide to
+running a node and its service files.
 
 ## Building
 
@@ -146,7 +204,14 @@ RandomX is a git submodule. After cloning, fetch it:
 git submodule update --init
 ```
 
-Building needs a C and C++ compiler and CMake. The build script of `sc-pow`
+Building needs a C and C++ compiler and CMake. Rust comes from
+[rustup](https://rustup.rs), in the version `rust-toolchain.toml` pins. Then:
+
+```
+cargo build --locked --release
+```
+
+The programs are in `target/release`. The build script of `sc-pow`
 builds RandomX with one line changed, the Argon salt, and fails if it cannot
 make that change.
 
@@ -157,6 +222,9 @@ Run every check that CI runs:
 ```
 ci/check.sh
 ```
+
+It also searches the whole history for home directories, email addresses and
+the addresses of real machines, with `ci/scan-history.sh`.
 
 The script needs `cargo-deny` and `cargo-audit`, installed with
 `cargo install --locked cargo-deny cargo-audit`. Two steps build the RandomX

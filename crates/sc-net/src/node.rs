@@ -42,7 +42,7 @@ use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use libp2p::core::ConnectedPoint;
+use libp2p::core::{ConnectedPoint, upgrade};
 use libp2p::gossipsub::{self, IdentTopic, MessageAcceptance, MessageAuthenticity, MessageId};
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{
@@ -51,8 +51,8 @@ use libp2p::request_response::{
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{ConnectionId, SwarmEvent};
 use libp2p::{
-    Multiaddr, PeerId, StreamProtocol, Swarm, allow_block_list, connection_limits, identity, noise,
-    tcp, yamux,
+    Multiaddr, PeerId, StreamProtocol, Swarm, Transport, allow_block_list, connection_limits,
+    identity, noise, tcp, yamux,
 };
 use sc_chain::{BlockError, Chain, ChainError, NativeRuntime, StorageError};
 use sc_crypto::{sha3_256, share_id};
@@ -75,6 +75,7 @@ use crate::protocol::{
     MAX_PEERS_PER_RESPONSE, MAX_SHARES_PER_REQUEST, PROTOCOL_VERSION, Request, Response,
     blocks_topic, shares_topic, sync_protocol, transactions_topic,
 };
+use crate::transport::TcpFromListenAddress;
 use crate::verify::{PowDone, PowFactory, PowPool, default_workers};
 
 /// How far, in share heights, an unsolicited share may be from the best
@@ -509,11 +510,13 @@ impl Node {
 
         let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
-            .with_tcp(
-                tcp::Config::default().nodelay(true),
-                noise::Config::new,
-                yamux::Config::default,
-            )
+            .with_other_transport(|keypair| {
+                let tcp = tcp::Config::default().nodelay(true);
+                Ok(TcpFromListenAddress::new(tcp, &config.listen)
+                    .upgrade(upgrade::Version::V1Lazy)
+                    .authenticate(noise::Config::new(keypair)?)
+                    .multiplex(yamux::Config::default()))
+            })
             .map_err(|error| transport(&error))?
             .with_behaviour(|_| Behaviour {
                 limits,

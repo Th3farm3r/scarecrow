@@ -22,7 +22,9 @@ Entries are dated. All dates are UTC.
 - [Part 14. Questions settled by revision 9](#part-14-questions-settled-by-revision-9)
 - [Part 15. Rulings from revision 10 of the specification](#part-15-rulings-from-revision-10-of-the-specification)
 - [Part 16. Questions settled by revision 10](#part-16-questions-settled-by-revision-10)
-- [Part 17. Open questions](#part-17-open-questions)
+- [Part 17. Rulings from revision 12 of the specification](#part-17-rulings-from-revision-12-of-the-specification)
+- [Part 18. Questions settled by revision 12](#part-18-questions-settled-by-revision-12)
+- [Part 19. Open questions](#part-19-open-questions)
 
 ## Part 1. Items verified before coding
 
@@ -1823,11 +1825,157 @@ no portable option logged. Review at milestone 7:
 - Only Linux was built and tested. macOS and Windows builds are not checked
   by anything yet.
 
-## Part 17. Open questions
+## Part 17. Rulings from revision 12 of the specification
 
-Each question states the default in force. Revision 10 does not mention Q88
-to Q94, which were logged while revision 9 was applied, so they stay here.
-Q95 waits for an answer.
+Revision 12 (2026-12-15) ruled on the questions revision 10 left, and
+described the launch of the public test network. Q106, Q107, Q108 and Q110
+stand.
+
+### R35. WebSockets from other sites stay allowed, with a limit
+
+`--rpc-public` holds at most 8 WebSocket connections from one IP address and
+256 in all. Settles Q109. Built in `rpc_server`, as Q113 describes.
+
+### R36. `get_pool` lists a summary, in pages
+
+It returns each transaction's ID, sender, recipient, amount, fee and size, in
+pages of at most 500, ordered by fee per byte. `get_transaction` gives a
+transaction in full. Settles Q111. Q114 has the form.
+
+### R37. A share's nonce is a decimal string
+
+Every 64-bit field of the RPC that can pass 2^53 is a decimal string. Heights
+and timestamps stay numbers. Settles Q112. Q115 lists the fields.
+
+### R38. The launch
+
+The specification gives the steps. Those that touch this repository:
+
+- The seeds are `51.222.73.158:28280` and `107.175.213.57:28280`, the built-in
+  default of `--seed`. They are the only real addresses the repository holds.
+- A seed on a machine with other services is kept apart from them. The node's
+  connections leave from the address it listens on (Q117).
+- `scarecrow-release` signs and verifies the checksums of a release (Q118).
+- Releases are built reproducibly, for x86-64 Linux (Q119).
+- The history is searched before the first push (Q120).
+
+## Part 18. Questions settled by revision 12
+
+The text of each is kept as it was logged.
+
+### Q106. How the token travels (revision 10, 2026-12-15)
+
+R31 names a token in a file, but not the file or how a request carries it.
+Defaults:
+
+- The token is 32 bytes from the operating system's random source, written
+  as 64 hex digits to `rpc-cookie` in the data directory. Each start writes
+  a new file and renames it into place. The file stays when the node stops,
+  and the token in it is then worth nothing.
+- A request carries it as `Authorization: Bearer <token>`, over HTTP and at
+  the start of a WebSocket. A request without it gets HTTP status 401, and
+  one with the wrong Host header gets 403, before the RPC reads either.
+- The node writes the file only after it has opened the database, so a
+  second node started on the same directory fails without replacing the
+  first node's token.
+- The JavaScript of a web page cannot set that header on a WebSocket. An app
+  whose interface is a web page must therefore hold the connection in its
+  own native part, which also keeps the token out of the page.
+- On Unix the file is readable by its owner only. Windows has no such mode,
+  as for the key file (Q105): the default data directory is in the user's
+  profile, which is private by default.
+
+### Q107. Which names a public address serves (revision 10, 2026-12-15)
+
+R31 refuses a Host header that is not a name the address serves, but no
+option names them. Defaults:
+
+- On a loopback address: `localhost` and every loopback address, with any
+  port.
+- With a certificate: also the names and IP addresses the certificate is
+  for, wildcards included. The check is the one a TLS client makes, from
+  `rustls-webpki`.
+- A reverse proxy in front of a loopback address must therefore send a
+  loopback Host header to the node. nginx does so by default when
+  `proxy_pass` names the loopback address. Caddy needs `header_up Host
+  {upstream_hostport}`.
+
+### Q108. TLS on the public address (revision 10, 2026-12-15)
+
+Defaults:
+
+- TLS 1.3 only, through `rustls` on the `aws-lc-rs` the node already uses
+  for signatures, so no second cryptography library is added for it. Every
+  current browser speaks TLS 1.3.
+- The certificate file holds the PEM chain, the server's own certificate
+  first. The node reads both files once, before it starts, and stops if they
+  cannot be read or do not belong together. A renewed certificate takes a
+  restart.
+- Either option without the other, or both without `--rpc-public`, is
+  refused. With a certificate, a loopback `--rpc-public` speaks TLS too.
+- `jsonrpsee`'s server has no TLS, so `rpc_server` accepts the connections
+  and hands them to it, for all the addresses alike.
+
+### Q109. A web page can open a WebSocket to the public address (revision 10, 2026-12-15)
+
+The Host check and the missing CORS headers stop a page of another site from
+reading HTTP answers. Browsers do not apply CORS to a WebSocket, so such a
+page can still open one to `--rpc-public` and read what it serves. The full
+RPC is not affected, because it needs the token. Default: this is allowed.
+The address serves public chain data to anyone, it is off by default, and an
+explorer's own page may be served from another name. What a page could learn
+is that this computer runs a node, its peer count and its pool. Refusing a
+WebSocket whose Origin header names another host would close it.
+
+**Ruled in revision 12:** allowed, with a limit on WebSockets. See R35 and
+Q113.
+
+### Q110. How the CLI finds the token, and sends again (revision 10, 2026-12-15)
+
+Defaults:
+
+- `scarecrow-cli` gains `--data-dir <path>`, the node's data directory, to
+  find the token. It defaults to `.scarecrow/testnet` in the home directory,
+  as the node's own does.
+- `--rpc` takes an `http://` URL of a loopback address only. With any other,
+  the CLI would send the token across a network in plain text.
+- `get_account` gives the new value as `next_nonce`, beside `nonce`, which
+  stays the nonce in the state after the best block. A transfer carries the
+  public key exactly when `next_nonce` is 0.
+- A balance does not show what the sender's transfers in the pool will take.
+  The CLI still picks the first address whose balance covers the amount and
+  fee. If the node refuses the transfer, the CLI tries the next address that
+  could pay, and reports the node's reason if none is left.
+
+### Q111. `get_pool` fails on a very full pool (revision 10, 2026-12-15)
+
+Found while revision 10 was applied. `jsonrpsee` limits an answer to 10 MB.
+`get_pool` returns each transaction in full, in hex, so past about 1,800
+waiting transfers it answers with an error instead of the list. The pool
+holds up to 16 MB, about 6,000 transfers. Nothing in this repository calls
+`get_pool`, but the Barn will. Default: unchanged, because the fix changes
+the method's form. The simplest is to leave `raw` out of `get_pool`:
+`get_transaction` returns it for any one transaction.
+
+**Ruled in revision 12:** see R36 and Q114.
+
+### Q112. A share's nonce is still a JSON number (revision 10, 2026-12-15)
+
+R32 changes amounts only. The `nonce` of a share, in `get_share` and
+`get_block`, has the same weakness: it is any 64-bit number the miner chose.
+This node's miner counts up from 0, so its nonces stay small, but another
+miner's may pass 2^53, and JavaScript would then read it wrongly and could
+not compute the share's ID again. Default: unchanged. A decimal string, as
+for amounts, would fix it. An account's nonce counts transactions and stays
+small.
+
+**Ruled in revision 12:** a decimal string. See R37 and Q115.
+
+## Part 19. Open questions
+
+Each question states the default in force. Revision 12 keeps the defaults of
+Q88 to Q94 until they are ruled on. Q95 waits for the start time. Q113 to
+Q120 were logged while revision 12 was applied.
 
 ### Q88. How proof of work is checked off the event loop (revision 9, 2026-12-15)
 
@@ -1938,122 +2086,115 @@ has. The standard library offers no portable way to read another process's
 memory. It is a tool for sizing seed servers, which run Linux, and no part
 of the node or the wallet depends on it.
 
-### Q95. The public network's start time, genesis note and seeds (milestone 7, 2026-12-15)
+### Q95. The public network's start time and genesis note (milestone 7, 2026-12-15)
 
-The public network's genesis takes the announced start as its timestamp, and
-its note includes the ID of a recent Bitcoin block. The specification gives
-neither, and the seed list needs hosts that are not named yet. **Needs an
-answer: the start time, the Bitcoin block, and the seed addresses.**
-Defaults until then:
+Revision 12 names the seeds and how the rest is chosen: the start time T is
+announced at least three days ahead, once the dress rehearsal passes, and the
+Bitcoin block is the newest with at least 6 confirmations one hour before T.
+**Still needs an answer: T.** Until launch day the genesis stays as it is:
+2026-12-14 00:00 UTC, with the note `Scarecrow test network, phase 1.`
 
-- The genesis stays as it is: 2026-12-14 00:00 UTC, with the note
-  `Scarecrow test network, phase 1.` Changing either changes the genesis ID
-  and its independent vectors, and nodes on the old genesis cannot talk to
-  nodes on the new one. That is acceptable, as the test network can be
-  reset, but it is done once, with the real values.
-- The note is planned as `Scarecrow test network, phase 1. Bitcoin <height>
-  <block ID>.`, with the block ID in its usual byte-reversed hex form.
-- `scarecrowd` has no built-in seed list. A node finds peers through
-  `--seed` only. When the seed hosts are named, their addresses become the
-  default for `--seed`.
+### Q113. How WebSockets are counted (revision 12, 2026-12-15)
 
-### Q106. How the token travels (revision 10, 2026-12-15)
+R35 gives the two limits. Defaults:
 
-R31 names a token in a file, but not the file or how a request carries it.
+- An IPv6 address counts as its /64 prefix, and an IPv4 address written as
+  IPv6 counts as IPv4, as bans do (Q90).
+- Connections from a loopback address count toward the 256 only. Behind a
+  reverse proxy every client comes from one, so the limit of 8 would be on
+  all of them together. Such a proxy has to limit its own clients.
+- A WebSocket over either limit is refused with HTTP status 429 before it
+  opens. Plain requests are not counted, and 100 of them at once are still
+  answered beside 256 WebSockets.
+- The server pings each WebSocket every 30 seconds and closes one that does
+  not answer. Without that, a client that vanished would hold its place for
+  good.
+
+### Q114. The form of `get_pool` (revision 12, 2026-12-15)
+
+Defaults: the one parameter is the page, from 0, and 0 if left out. The
+answer holds `total`, `page`, `pages` and `transactions`. Equal fees per byte
+are in the order of their IDs. A page past the last is empty. The pool may
+change between two pages, so a transaction can be seen twice or missed; an
+app that needs a full picture subscribes, or asks again.
+
+### Q115. Which RPC fields are strings (revision 12, 2026-12-15)
+
+R37's rule, applied to every field: amounts, the nonce of a share, the
+difficulties and the total work are strings. Heights, timestamps, days, an
+account's nonce, sizes, counts and the hash rate are numbers. An account's
+nonce counts the transactions it has sent, and none of the others can come
+near 2^53.
+
+### Q116. `--seed` replaces the built-in seeds (revision 12, 2026-12-15)
+
+The specification makes the two seeds the default for `--seed`. Default: as
+for any default, naming a seed replaces both. A private network, or a test on
+one machine, then never calls the public seeds. There is no option for no
+seeds at all: the first node of a private network names any seed, such as its
+own address.
+
+### Q117. Which address a connection leaves from (revision 12, 2026-12-15)
+
+The specification asks that seed 1's outgoing connections leave from the
+address it listens on, through libp2p's port reuse or by binding the source
+address. Port reuse does not do it: libp2p's TCP transport takes the port it
+listens on but binds the address to 0.0.0.0, so the system picks the
+machine's main address. The node therefore binds the source itself, in
+`sc-net::transport`. Defaults:
+
+- With no `--listen`, or with one on every address, nothing changes.
+- When `--listen` names an address, connections of that family leave from it,
+  on a port the system picks, or fail.
+- When every `--listen` names an address and none is IPv6, the node opens no
+  IPv6 connection, and the other way round. Otherwise the machine's own
+  address of that family would show.
+- Loopback addresses are left out of this, on both sides.
+
+A node that dials this way does not use port reuse. That only matters for
+hole punching, which the node does not do.
+
+### Q118. Release keys and signatures (revision 12, 2026-12-15)
+
+The specification names the algorithm and the three commands. Defaults:
+
+- Each signature covers the context string `scarecrow/release/v1`, as the
+  chain's signatures have theirs, so a signature made for anything else does
+  not pass for a release.
+- The public key file is 64 hex digits. The signature file is the 7,856 bytes
+  FIPS 205 gives, named after the signed file with `.sig` added.
+- The secret key file is encrypted under a passphrase the way the wallet's
+  file is, by the same code (Q101). An empty passphrase is refused.
+- Signing uses fresh random bytes, as FIPS 205 recommends, and the tool
+  verifies each signature before it writes it.
+- `create-key` never replaces a file.
+- The library is `slh-dsa`, which has not been audited. A mistake in it could
+  let a false signature pass. NIST's vectors check it, and the checksums can
+  also be compared with a build of one's own.
+
+### Q119. How a release is built (revision 12, 2026-12-15)
+
 Defaults:
 
-- The token is 32 bytes from the operating system's random source, written
-  as 64 hex digits to `rpc-cookie` in the data directory. Each start writes
-  a new file and renames it into place. The file stays when the node stops,
-  and the token in it is then worth nothing.
-- A request carries it as `Authorization: Bearer <token>`, over HTTP and at
-  the start of a WebSocket. A request without it gets HTTP status 401, and
-  one with the wrong Host header gets 403, before the RPC reads either.
-- The node writes the file only after it has opened the database, so a
-  second node started on the same directory fails without replacing the
-  first node's token.
-- The JavaScript of a web page cannot set that header on a WebSocket. An app
-  whose interface is a web page must therefore hold the connection in its
-  own native part, which also keeps the token out of the page.
-- On Unix the file is readable by its owner only. Windows has no such mode,
-  as for the key file (Q105): the default data directory is in the user's
-  profile, which is private by default.
+- The image is the official Rust image on Debian 12, by digest. Its glibc is
+  2.36, so the binaries need that version or an older one, depending on what
+  they call: Debian 12 and Ubuntu 24.04 run them.
+- `release/build.sh` works with podman or docker. The source goes into the
+  container as a copy of the commit, and nothing of the machine is mounted.
+- CMake comes from Kitware's release, checked by SHA-256, because Debian's
+  packages change over time.
+- The archive holds the three programs, the README, both licences and the
+  licence texts of every library linked in, which their licences ask for.
+- `SHA256SUMS` lists the archive.
+- CI builds the release twice and compares the bytes. The check for paths
+  also looks for the names of the machine and its user, unless the name is a
+  word the source itself uses.
 
-### Q107. Which names a public address serves (revision 10, 2026-12-15)
+### Q120. The search before the first push (revision 12, 2026-12-15)
 
-R31 refuses a Host header that is not a name the address serves, but no
-option names them. Defaults:
-
-- On a loopback address: `localhost` and every loopback address, with any
-  port.
-- With a certificate: also the names and IP addresses the certificate is
-  for, wildcards included. The check is the one a TLS client makes, from
-  `rustls-webpki`.
-- A reverse proxy in front of a loopback address must therefore send a
-  loopback Host header to the node. nginx does so by default when
-  `proxy_pass` names the loopback address. Caddy needs `header_up Host
-  {upstream_hostport}`.
-
-### Q108. TLS on the public address (revision 10, 2026-12-15)
-
-Defaults:
-
-- TLS 1.3 only, through `rustls` on the `aws-lc-rs` the node already uses
-  for signatures, so no second cryptography library is added for it. Every
-  current browser speaks TLS 1.3.
-- The certificate file holds the PEM chain, the server's own certificate
-  first. The node reads both files once, before it starts, and stops if they
-  cannot be read or do not belong together. A renewed certificate takes a
-  restart.
-- Either option without the other, or both without `--rpc-public`, is
-  refused. With a certificate, a loopback `--rpc-public` speaks TLS too.
-- `jsonrpsee`'s server has no TLS, so `rpc_server` accepts the connections
-  and hands them to it, for all the addresses alike.
-
-### Q109. A web page can open a WebSocket to the public address (revision 10, 2026-12-15)
-
-The Host check and the missing CORS headers stop a page of another site from
-reading HTTP answers. Browsers do not apply CORS to a WebSocket, so such a
-page can still open one to `--rpc-public` and read what it serves. The full
-RPC is not affected, because it needs the token. Default: this is allowed.
-The address serves public chain data to anyone, it is off by default, and an
-explorer's own page may be served from another name. What a page could learn
-is that this computer runs a node, its peer count and its pool. Refusing a
-WebSocket whose Origin header names another host would close it.
-
-### Q110. How the CLI finds the token, and sends again (revision 10, 2026-12-15)
-
-Defaults:
-
-- `scarecrow-cli` gains `--data-dir <path>`, the node's data directory, to
-  find the token. It defaults to `.scarecrow/testnet` in the home directory,
-  as the node's own does.
-- `--rpc` takes an `http://` URL of a loopback address only. With any other,
-  the CLI would send the token across a network in plain text.
-- `get_account` gives the new value as `next_nonce`, beside `nonce`, which
-  stays the nonce in the state after the best block. A transfer carries the
-  public key exactly when `next_nonce` is 0.
-- A balance does not show what the sender's transfers in the pool will take.
-  The CLI still picks the first address whose balance covers the amount and
-  fee. If the node refuses the transfer, the CLI tries the next address that
-  could pay, and reports the node's reason if none is left.
-
-### Q111. `get_pool` fails on a very full pool (revision 10, 2026-12-15)
-
-Found while revision 10 was applied. `jsonrpsee` limits an answer to 10 MB.
-`get_pool` returns each transaction in full, in hex, so past about 1,800
-waiting transfers it answers with an error instead of the list. The pool
-holds up to 16 MB, about 6,000 transfers. Nothing in this repository calls
-`get_pool`, but the Barn will. Default: unchanged, because the fix changes
-the method's form. The simplest is to leave `raw` out of `get_pool`:
-`get_transaction` returns it for any one transaction.
-
-### Q112. A share's nonce is still a JSON number (revision 10, 2026-12-15)
-
-R32 changes amounts only. The `nonce` of a share, in `get_share` and
-`get_block`, has the same weakness: it is any 64-bit number the miner chose.
-This node's miner counts up from 0, so its nonces stay small, but another
-miner's may pass 2^53, and JavaScript would then read it wrongly and could
-not compute the share's ID again. Default: unchanged. A decimal string, as
-for amounts, would fix it. An account's nonce counts transactions and stays
-small.
+`ci/scan-history.sh` searches the content, message, author and committer of
+every commit for home directories, email addresses, IP addresses and
+trailers. `ci/check.sh` runs it each time. Private words, such as the names
+and domains of a machine's owner, cannot be in the repository, so they are
+given in a file outside it. The search reads text: a name inside a picture or
+an archive would escape it, and the repository holds neither.

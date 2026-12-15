@@ -21,7 +21,7 @@ Exact versions of everything, including indirect dependencies, are in
 | Storage | `redb` | 5.0.1 | MIT or Apache-2.0 | `sc-sharechain`, `sc-chain` | Preferred by the specification. Pure Rust, with transactions, two-phase commit and an in-memory backend for tests. Depends only on `libc`. See Q59. |
 | The error type of `jmt` | `anyhow` | 1.0.105 | MIT or Apache-2.0 | `sc-chain` | `jmt` reports storage errors as `anyhow::Error`, and a tree reader must name that type. Used for that one signature. |
 | Networking | `libp2p` | 0.57.1, default features off; features `tokio`, `tcp`, `noise`, `yamux`, `gossipsub`, `request-response`, `macros`, `ed25519` | MIT | `sc-net` | Named in the specification, with gossipsub, request-response, Noise, Yamux and TCP. Only those features are on. |
-| Async runtime | `tokio` | 1.54.2, default features off; features `rt`, `macros`, `sync`, `time` | MIT | `sc-net` | The runtime libp2p's TCP transport is built for. Each node runs one single-threaded runtime on its own thread, so nothing in the chain needs to be `Send`. |
+| Async runtime | `tokio` | 1.54.2, default features off; features `rt`, `macros`, `net`, `sync`, `time` | MIT | `sc-net` | The runtime libp2p's TCP transport is built for. Each node runs one single-threaded runtime on its own thread, so nothing in the chain needs to be `Send`. |
 | Async helpers | `futures` | 0.3.34 | MIT or Apache-2.0 | `sc-net` | The `AsyncRead` and `AsyncWrite` traits that libp2p's request-response codec is written against, and `StreamExt` for the swarm. libp2p depends on it already. |
 | Logs | `tracing` | 0.1.44 | MIT | `sc-net`, `sc-node` | The logging facade libp2p and `jmt` already use, so all logs go one way. |
 | Log output | `tracing-subscriber` | 0.3.24, default features off; features `fmt`, `std`, `ansi` | MIT | `sc-node` | Prints the logs of `scarecrowd` to standard error. No filter, file or network output. |
@@ -38,8 +38,9 @@ Exact versions of everything, including indirect dependencies, are in
 | Key seeds | `hkdf` (RustCrypto) | 0.13.0 | MIT or Apache-2.0 | `sc-wallet` | HKDF, named in the specification, over `sha3` 0.12. Brings `hmac` 0.13.0. The wallet uses `SimpleHkdf`, the form that works with any hash, because `sha3` 0.12 does not offer the interface the faster form needs. The output is the same RFC 5869 HKDF, as the independent vectors show. See Q100. |
 | Key file key | `argon2` (RustCrypto) | 0.6.0, default features off; feature `alloc` | MIT or Apache-2.0 | `sc-wallet` | Argon2id, named in the specification. Brings `blake2` 0.11 and `base64ct`. |
 | Key file encryption | `chacha20poly1305` (RustCrypto) | 0.11.0, default features off; feature `alloc` | MIT or Apache-2.0 | `sc-wallet` | XChaCha20-Poly1305, named in the specification. The 24-byte nonce can be random without a counter. |
-| Random numbers | `getrandom` | 0.4.4 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | The operating system's random source, for the RPC token and for the wallet's entropy, salt and nonce. Works on Linux, macOS and Windows. |
+| Random numbers | `getrandom` | 0.4.4 | MIT or Apache-2.0 | `sc-node`, `sc-wallet`, `sc-release` | The operating system's random source, for the RPC token, for the wallet's entropy, salt and nonce, and for release keys and signatures. Works on Linux, macOS and Windows. |
 | Passphrase entry | `rpassword` | 7.5.5 | Apache-2.0 | `sc-wallet` | Reads the passphrase from the terminal without showing it, on Unix and Windows. Brings `rtoolbox`, by the same author. |
+| Release signatures | `slh-dsa` (RustCrypto) | exactly 0.2.0; features `alloc`, `zeroize`, and `pkcs8` by default | MIT or Apache-2.0 | `sc-release` | SLH-DSA-SHA2-128s, named in the specification. The maintained pure-Rust implementation of FIPS 205, by the authors of the other RustCrypto libraries here. It has not been audited, as its own README says; key generation, signing and verification are checked against NIST's vectors. It signs releases only: no node or wallet uses it. See Q118. |
 | Wiping secrets | `zeroize` | 1.9.2 | MIT or Apache-2.0 | `sc-wallet` | Clears the entropy, key seeds, phrase and passphrase from memory when they are dropped. Already in the build through the RustCrypto crates. |
 
 Milestone 2 added no library. `sc-runtime` depends only on `sc-primitives`,
@@ -102,12 +103,13 @@ These are never linked into a binary.
 ## Test vectors
 
 Kept under `crates/sc-crypto/tests/vectors`, with their notices in the README
-there.
+there, unless the table says otherwise.
 
 | Vectors | Source | Licence |
 | --- | --- | --- |
 | ML-DSA-44 key generation and signature verification | NIST ACVP-Server repository, commit `c719d09b`, reduced to the ML-DSA-44 groups | NIST software notice |
 | ML-DSA-44 verification edge cases | Project Wycheproof, commit `20b25694`, unchanged | Apache-2.0 |
+| SLH-DSA-SHA2-128s key generation, signing and signature verification | NIST ACVP-Server repository, commit `c719d09b`, reduced to the SLH-DSA-SHA2-128s groups, in `crates/sc-release/tests/vectors` | NIST software notice |
 | RandomX hashes under the Scarecrow salt | Written by a C++ program in the repository that calls RandomX v1.2.3 | Ours |
 | RandomX reference hash tests | RandomX v1.2.3, `src/tests/tests.cpp` | BSD-3-Clause |
 | LWMA-1 reference function | Issue 3 of `zawy12/difficulty-algorithms` on GitHub, fetched 2026-12-14, unchanged | MIT |
@@ -165,6 +167,9 @@ wallet uses for its recovery phrase.
 | CMake | 3.10 or later; 4.5.1 is what the checks run with | Required by RandomX. Not needed by `aws-lc-rs`. |
 | Python 3 | any | Only to regenerate the independent test vectors. Not needed to build or test. |
 | `sha256sum` | any | `ci/check-lwma.sh` checks that the LWMA-1 reference file is unchanged. |
+| Release image | `docker.io/library/rust`, tag `1.100.1-bookworm`, pinned by digest in `release/build.sh` | `release/build.sh` builds releases in it. Debian 12, with GCC 12, glibc 2.36 and Python 3. See Q119. |
+| CMake for releases | 4.5.1, from Kitware's own release, checked against its SHA-256 | The image has no CMake. |
+| podman or docker | any | Runs the release image. Only needed to build a release. |
 | `cargo-deny` | 0.22.3 | Licence, source and advisory checks in `ci/check.sh`. |
 | `cargo-audit` | 0.23.0 | Advisory checks in `ci/check.sh`. |
 | Rust nightly | any recent; 2026-12-14 is what the fuzzing ran with | Only for `ci/fuzz.sh`: libFuzzer needs the sanitizer options of nightly Rust. Not needed to build or test. |

@@ -286,3 +286,22 @@ fn a_block_takes_the_highest_fee_per_byte_first_and_each_sender_in_nonce_order()
     let chosen = pool.select(&state, &NativeRuntime, NETWORK, b0.encoded_len());
     assert_eq!(chosen, vec![b0]);
 }
+
+#[test]
+fn the_pool_lists_its_transactions_by_fee_per_byte() {
+    let state = funded();
+    let mut pool = TxPool::new();
+    let fees = [(0, 500_000), (1, 900_000), (2, 700_000)];
+    for (from, fee) in fees {
+        let transaction = transfer(&state, from, 0, 1, fee);
+        pool.insert(transaction, &state, &NativeRuntime, NETWORK)
+            .unwrap();
+    }
+    let listed = pool.by_fee_rate();
+    let order: Vec<Wisps> = listed.iter().map(|(_, t, _)| t.body.fee).collect();
+    assert_eq!(order, [900_000, 700_000, 500_000]);
+    for (id, transaction, size) in listed {
+        assert_eq!(*id, sc_crypto::transaction_id(transaction));
+        assert_eq!(size, sc_primitives::encode(transaction).len());
+    }
+}

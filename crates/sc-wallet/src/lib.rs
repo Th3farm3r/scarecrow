@@ -16,5 +16,6 @@
 pub mod client;
 pub mod keyfile;
 pub mod keys;
+pub mod passphrase;
 pub mod phrase;
 pub mod transfer;

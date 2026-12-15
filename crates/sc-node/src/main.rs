@@ -6,7 +6,8 @@
 //! - `--data-dir <path>`: where blocks, state, shares and the peer list are
 //!   stored. The default is `.scarecrow/testnet` in the home directory.
 //! - `--seed <address>`: a seed peer, as a multiaddress such as
-//!   `/ip4/192.0.2.1/tcp/28280`. May be repeated.
+//!   `/ip4/192.0.2.1/tcp/28280`. May be repeated. The default is the test
+//!   network's two public seeds; naming any seed replaces them.
 //! - `--listen <ip:port>`: an address to accept peers on, such as
 //!   `0.0.0.0:28280` or `[::]:28280`. May be repeated. The default is port
 //!   28280 on every IPv4 interface.
@@ -37,7 +38,7 @@ use sc_node::mining::{self, MiningStats, wallet_can_sign_for};
 use sc_node::rpc::{MiningInfo, RpcContext};
 use sc_node::rpc_server::{self, Cookie, Endpoint, Tls, check_local_address, check_public_address};
 use sc_pow::{ProofOfWork, SharedCaches, Verifier, self_test};
-use sc_primitives::constants::DEFAULT_RPC_PORT;
+use sc_primitives::constants::{DEFAULT_RPC_PORT, TESTNET_SEEDS};
 use sc_primitives::{Address, Network};
 
 const USAGE: &str = "usage: scarecrowd [--network testnet] [--data-dir <path>] \
@@ -104,7 +105,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
                 let text = value("--listen")?;
                 options
                     .listen
-                    .push(listen_address(socket_address("--listen", &text)?));
+                    .push(tcp_multiaddr(socket_address("--listen", &text)?));
             }
             "--mine" => options.mine = true,
             "--address" => {
@@ -143,6 +144,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             other => return Err(format!("unknown option {other}\n{USAGE}")),
         }
     }
+    if options.seeds.is_empty() {
+        options.seeds = default_seeds();
+    }
     if options.mine && options.address.is_none() {
         return Err("--mine needs --address: the address that receives the rewards".to_string());
     }
@@ -165,7 +169,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
 }
 
 /// The multiaddress for a TCP socket address.
-fn listen_address(address: SocketAddr) -> Multiaddr {
+fn tcp_multiaddr(address: SocketAddr) -> Multiaddr {
     let ip = match address {
         SocketAddr::V4(v4) => format!("/ip4/{}", v4.ip()),
         SocketAddr::V6(v6) => format!("/ip6/{}", v6.ip()),
@@ -173,6 +177,14 @@ fn listen_address(address: SocketAddr) -> Multiaddr {
     format!("{ip}/tcp/{}", address.port())
         .parse()
         .expect("an IP address and a port make a multiaddress")
+}
+
+/// The test network's public seeds.
+fn default_seeds() -> Vec<Multiaddr> {
+    TESTNET_SEEDS
+        .iter()
+        .map(|seed| tcp_multiaddr(seed.parse().expect("a seed is an IP address and port")))
+        .collect()
 }
 
 /// `.scarecrow/testnet` in the home directory, on every platform.
@@ -385,6 +397,16 @@ mod tests {
         .unwrap();
         assert_eq!(options.data_dir, Some(PathBuf::from("node-a")));
         assert_eq!(options.seeds.len(), 2);
+    }
+
+    #[test]
+    fn the_public_seeds_are_the_default_and_a_named_seed_replaces_them() {
+        let seeds = parse(args(&[])).unwrap().seeds;
+        assert_eq!(seeds.len(), 2);
+        assert_eq!(seeds, default_seeds());
+        let named = "/ip4/127.0.0.1/tcp/28280";
+        let seeds = parse(args(&["--seed", named])).unwrap().seeds;
+        assert_eq!(seeds, [named.parse::<Multiaddr>().unwrap()]);
     }
 
     #[test]

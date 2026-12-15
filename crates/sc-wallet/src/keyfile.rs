@@ -65,14 +65,14 @@ impl fmt::Display for KeyFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             KeyFileError::Io(error) => write!(f, "{error}"),
-            KeyFileError::NotAKeyFile => write!(f, "this is not a Scarecrow wallet file"),
+            KeyFileError::NotAKeyFile => write!(f, "this is not a Scarecrow key file"),
             KeyFileError::WrongPassphrase => {
-                write!(f, "the passphrase is wrong, or the wallet file is damaged")
+                write!(f, "the passphrase is wrong, or the key file is damaged")
             }
-            KeyFileError::BadSettings => write!(f, "the wallet file's settings are not valid"),
+            KeyFileError::BadSettings => write!(f, "the key file's settings are not valid"),
             KeyFileError::NoRandomness => write!(f, "the system gave no random numbers"),
             KeyFileError::AlreadyExists => {
-                write!(f, "a wallet file is already there; it is not replaced")
+                write!(f, "a key file is already there; it is not replaced")
             }
         }
     }
@@ -170,8 +170,26 @@ pub fn seal_with(
     passes: u32,
     lanes: u32,
 ) -> Result<Vec<u8>, KeyFileError> {
+    let plain = Plain {
+        entropy: *contents.entropy.as_bytes(),
+        addresses: contents.addresses,
+    };
+    let message = Zeroizing::new(borsh::to_vec(&plain).expect("encoding to memory succeeds"));
+    seal_secret(MAGIC, &message, passphrase, memory_kib, passes, lanes)
+}
+
+/// Encrypts any secret under the passphrase, in a file that starts with
+/// `magic`. The release key's file is made this way too.
+pub fn seal_secret(
+    magic: [u8; 8],
+    secret: &[u8],
+    passphrase: &str,
+    memory_kib: u32,
+    passes: u32,
+    lanes: u32,
+) -> Result<Vec<u8>, KeyFileError> {
     let header = Header {
-        magic: MAGIC,
+        magic,
         format: FORMAT,
         memory_kib,
         passes,
@@ -179,42 +197,45 @@ pub fn seal_with(
         salt: random()?,
         nonce: random()?,
     };
-    let plain = Plain {
-        entropy: *contents.entropy.as_bytes(),
-        addresses: contents.addresses,
-    };
-    let message = Zeroizing::new(borsh::to_vec(&plain).expect("encoding to memory succeeds"));
     let aad = borsh::to_vec(&header).expect("encoding to memory succeeds");
     let ciphertext = cipher(passphrase, &header)?
         .encrypt(
             &XNonce::from(header.nonce),
             Payload {
-                msg: &message,
+                msg: secret,
                 aad: &aad,
             },
         )
-        .map_err(|_| KeyFileError::BadSettings)?;
+        .expect("encrypting to memory succeeds");
     Ok(borsh::to_vec(&File { header, ciphertext }).expect("encoding to memory succeeds"))
 }
 
-/// Decrypts a key file's bytes.
-pub fn open(bytes: &[u8], passphrase: &str) -> Result<WalletContents, KeyFileError> {
+/// Decrypts a file made by [`seal_secret`] with the same `magic`.
+pub fn open_secret(
+    magic: [u8; 8],
+    bytes: &[u8],
+    passphrase: &str,
+) -> Result<Zeroizing<Vec<u8>>, KeyFileError> {
     let file: File = borsh::from_slice(bytes).map_err(|_| KeyFileError::NotAKeyFile)?;
-    if file.header.magic != MAGIC || file.header.format != FORMAT {
+    if file.header.magic != magic || file.header.format != FORMAT {
         return Err(KeyFileError::NotAKeyFile);
     }
     let aad = borsh::to_vec(&file.header).expect("encoding to memory succeeds");
-    let message = Zeroizing::new(
-        cipher(passphrase, &file.header)?
-            .decrypt(
-                &XNonce::from(file.header.nonce),
-                Payload {
-                    msg: &file.ciphertext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| KeyFileError::WrongPassphrase)?,
-    );
+    cipher(passphrase, &file.header)?
+        .decrypt(
+            &XNonce::from(file.header.nonce),
+            Payload {
+                msg: &file.ciphertext,
+                aad: &aad,
+            },
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| KeyFileError::WrongPassphrase)
+}
+
+/// Decrypts a key file.
+pub fn open(bytes: &[u8], passphrase: &str) -> Result<WalletContents, KeyFileError> {
+    let message = open_secret(MAGIC, bytes, passphrase)?;
     let plain: Plain = borsh::from_slice(&message).map_err(|_| KeyFileError::WrongPassphrase)?;
     Ok(WalletContents {
         entropy: Entropy::from_bytes(plain.entropy),

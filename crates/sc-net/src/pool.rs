@@ -313,6 +313,18 @@ impl TxPool {
             .map(|id| &self.entries[id].transaction)
     }
 
+    /// Every transaction in the pool with its ID and encoded size, the
+    /// highest fee per byte first. Equal rates are in the order of their IDs.
+    pub fn by_fee_rate(&self) -> Vec<(&Hash256, &Transaction, usize)> {
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        // Stable, and the entries start in the order of their IDs.
+        entries.sort_by(|(_, a), (_, b)| compare_fee_rate(b, a));
+        entries
+            .into_iter()
+            .map(|(id, entry)| (id, &entry.transaction, entry.size))
+            .collect()
+    }
+
     /// Transactions for a block, up to `max_bytes` of them: the highest fee
     /// per byte first, keeping each sender's transactions in nonce order.
     pub fn select(

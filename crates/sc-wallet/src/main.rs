@@ -32,6 +32,7 @@ use sc_primitives::Network;
 use sc_wallet::client::{Client, ClientError, DEFAULT_RPC_URL};
 use sc_wallet::keyfile::{self, WalletContents};
 use sc_wallet::keys::wallet_key;
+use sc_wallet::passphrase::{new_passphrase, passphrase};
 use sc_wallet::phrase::{Entropy, from_phrase, to_phrase};
 use sc_wallet::transfer::{format_straw, minimum_fee, parse_straw, signed_transfer};
 use zeroize::Zeroizing;
@@ -50,9 +51,6 @@ commands:
   send <address> <amount>  send straw, such as 1.5, to an address
   history [--from <height>]
                            the wallet's transfers and mining payouts";
-
-/// The environment variable that gives the passphrase to scripts.
-const PASSPHRASE_VARIABLE: &str = "SCARECROW_PASSPHRASE";
 
 struct Options {
     wallet: PathBuf,
@@ -102,32 +100,6 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         data_dir,
         command,
     })
-}
-
-fn passphrase(prompt: &str) -> Result<Zeroizing<String>, String> {
-    if let Some(value) = std::env::var_os(PASSPHRASE_VARIABLE) {
-        return value
-            .into_string()
-            .map(Zeroizing::new)
-            .map_err(|_| format!("{PASSPHRASE_VARIABLE} is not valid text"));
-    }
-    rpassword::prompt_password(prompt)
-        .map(Zeroizing::new)
-        .map_err(|error| format!("the passphrase could not be read: {error}"))
-}
-
-fn new_passphrase() -> Result<Zeroizing<String>, String> {
-    let first = passphrase("New passphrase: ")?;
-    if std::env::var_os(PASSPHRASE_VARIABLE).is_none() {
-        let second = passphrase("Again: ")?;
-        if *first != *second {
-            return Err("the passphrases differ".to_string());
-        }
-    }
-    if first.is_empty() {
-        return Err("the passphrase is empty".to_string());
-    }
-    Ok(first)
 }
 
 fn open(options: &Options) -> Result<(WalletContents, Zeroizing<String>), String> {

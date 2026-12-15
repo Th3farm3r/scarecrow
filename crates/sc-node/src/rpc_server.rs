@@ -8,28 +8,34 @@
 //!   address that is not loopback it speaks TLS only, with the certificate
 //!   and key it is given.
 //!
+//! The public address holds at most 256 WebSockets, and 8 from one IP
+//! address.
+//!
 //! Every address refuses a request whose Host header is not a name or an
 //! address it serves, so a web page cannot reach the node by pointing its
 //! own name at it (DNS rebinding). No answer carries a CORS header, so a
 //! browser does not let another site's page read one.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, HOST};
 use http::uri::Authority;
 use http::{HeaderMap, Request, Response, StatusCode};
 use jsonrpsee::server::{
-    HttpBody, Methods, Server, ServerHandle, StopHandle, serve_with_graceful_shutdown, stop_channel,
+    HttpBody, Methods, PingConfig, Server, ServerConfig, ServerHandle, StopHandle,
+    serve_with_graceful_shutdown, stop_channel, ws,
 };
 use sc_crypto::sha3_256;
+use sc_net::peers::BanTarget;
 use sc_primitives::constants::RPC_COOKIE_FILE;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls;
 use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -44,6 +50,15 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait after a connection could not be accepted, for example
 /// because the process has too many open files.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// The most WebSockets the public address holds at once.
+pub const MAX_PUBLIC_WEBSOCKETS: usize = 256;
+
+/// The most WebSockets one IP address holds at once on the public address.
+pub const MAX_PUBLIC_WEBSOCKETS_PER_IP: usize = 8;
+
+/// The most requests an address answers at once, beside open WebSockets.
+const MAX_REQUESTS_AT_ONCE: u32 = 100;
 
 // ---- The cookie token ----
 
@@ -129,7 +144,7 @@ impl Tls {
             .ok_or("the TLS certificate file holds no certificate")?;
         webpki::EndEntityCert::try_from(&own)
             .map_err(|error| format!("the TLS certificate cannot be used: {error}"))?;
-        let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
             .with_protocol_versions(&[&TLS13])
             .and_then(|builder| builder.with_no_client_auth().with_single_cert(chain, key))
             .map_err(|error| format!("the TLS certificate and key cannot be used: {error}"))?;
@@ -268,6 +283,73 @@ fn refuse(status: StatusCode, reason: &'static str) -> Response<HttpBody> {
     response
 }
 
+// ---- The limit on WebSockets ----
+
+/// The WebSockets open on a public address.
+///
+/// They are counted by IP address as bans are: an IPv6 address counts as its
+/// /64 prefix, and loopback addresses are not counted apart, because behind a
+/// reverse proxy every client comes from one.
+#[derive(Clone, Default)]
+struct WebSockets {
+    open: Arc<Mutex<OpenWebSockets>>,
+}
+
+#[derive(Default)]
+struct OpenWebSockets {
+    total: usize,
+    by_address: BTreeMap<BanTarget, usize>,
+}
+
+impl WebSockets {
+    /// A place for one more WebSocket from `ip`, or nothing if a limit is
+    /// reached. The place is free again when the slot is dropped.
+    fn admit(&self, ip: IpAddr) -> Option<WebSocketSlot> {
+        let address = BanTarget::address(ip);
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if open.total >= MAX_PUBLIC_WEBSOCKETS {
+            return None;
+        }
+        if let Some(address) = &address {
+            let count = open.by_address.entry(address.clone()).or_default();
+            if *count >= MAX_PUBLIC_WEBSOCKETS_PER_IP {
+                return None;
+            }
+            *count += 1;
+        }
+        open.total += 1;
+        Some(WebSocketSlot {
+            sockets: self.clone(),
+            address,
+        })
+    }
+}
+
+/// One open WebSocket's place in [`WebSockets`].
+struct WebSocketSlot {
+    sockets: WebSockets,
+    address: Option<BanTarget>,
+}
+
+impl Drop for WebSocketSlot {
+    fn drop(&mut self) {
+        let mut open = self
+            .sockets
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        open.total -= 1;
+        if let Some(address) = &self.address
+            && let Some(count) = open.by_address.get_mut(address)
+        {
+            *count -= 1;
+            if *count == 0 {
+                open.by_address.remove(address);
+            }
+        }
+    }
+}
+
 // ---- The server ----
 
 /// Starts serving `endpoint`'s methods on `address`. Returns the address it
@@ -297,11 +379,26 @@ pub async fn serve(
 }
 
 async fn accept_connections(listener: TcpListener, methods: Methods, gate: Gate, stop: StopHandle) {
-    let builder = Server::builder().to_service_builder();
+    // The limit on WebSockets, on the public address only.
+    let sockets = match gate.endpoint {
+        Endpoint::Local(_) => None,
+        Endpoint::Public(_) => Some(WebSockets::default()),
+    };
+    let connections = match sockets {
+        None => MAX_REQUESTS_AT_ONCE,
+        Some(_) => MAX_REQUESTS_AT_ONCE + MAX_PUBLIC_WEBSOCKETS as u32,
+    };
+    let config = ServerConfig::builder()
+        .max_connections(connections)
+        // Closes a WebSocket whose client is gone, which would otherwise
+        // keep its place for good.
+        .enable_ws_ping(PingConfig::new())
+        .build();
+    let builder = Server::builder().set_config(config).to_service_builder();
     loop {
-        let stream = tokio::select! {
+        let (stream, client) = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok(accepted) => accepted,
                 Err(error) => {
                     tracing::debug!("an RPC connection could not be accepted: {error}");
                     tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
@@ -314,10 +411,30 @@ async fn accept_connections(listener: TcpListener, methods: Methods, gate: Gate,
 
         let rpc = builder.clone().build(methods.clone(), stop.clone());
         let checks = gate.clone();
+        let sockets = sockets.clone();
         // Runs for each request of the connection.
         let service = tower::service_fn(move |request: Request<_>| {
-            let refusal = checks.refusal(&request);
+            let mut refusal = checks.refusal(&request);
             let mut rpc = rpc.clone();
+            if let (None, Some(sockets)) = (&refusal, &sockets)
+                && ws::is_upgrade_request(&request)
+            {
+                match sockets.admit(client.ip()) {
+                    Some(slot) => {
+                        let closed = rpc.on_session_closed();
+                        tokio::spawn(async move {
+                            closed.await;
+                            drop(slot);
+                        });
+                    }
+                    None => {
+                        refusal = Some(refuse(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "too many WebSockets are open\n",
+                        ));
+                    }
+                }
+            }
             async move {
                 match refusal {
                     Some(response) => Ok(response),
@@ -349,5 +466,39 @@ async fn accept_connections(listener: TcpListener, methods: Methods, gate: Gate,
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_ip_address_holds_at_most_8_websockets() {
+        let sockets = WebSockets::default();
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let mut slots: Vec<_> = (0..MAX_PUBLIC_WEBSOCKETS_PER_IP)
+            .map(|_| sockets.admit(ip("192.0.2.1")).unwrap())
+            .collect();
+        assert!(sockets.admit(ip("192.0.2.1")).is_none());
+        assert!(sockets.admit(ip("::ffff:192.0.2.1")).is_none());
+        assert!(sockets.admit(ip("192.0.2.2")).is_some());
+        // One that closes makes room for one.
+        slots.pop();
+        slots.push(sockets.admit(ip("192.0.2.1")).unwrap());
+        assert!(sockets.admit(ip("192.0.2.1")).is_none());
+
+        // An IPv6 host has a whole /64 to itself.
+        let _v6: Vec<_> = (0..MAX_PUBLIC_WEBSOCKETS_PER_IP)
+            .map(|n| sockets.admit(ip(&format!("2001:db8::{n}"))).unwrap())
+            .collect();
+        assert!(sockets.admit(ip("2001:db8::ffff")).is_none());
+        assert!(sockets.admit(ip("2001:db8:0:1::1")).is_some());
+
+        drop(slots);
+        drop(_v6);
+        let open = sockets.open.lock().unwrap();
+        assert_eq!(open.total, 0);
+        assert!(open.by_address.is_empty());
     }
 }

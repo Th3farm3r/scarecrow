@@ -221,6 +221,8 @@ fn the_read_methods_report_the_chain() {
 
     let share = served.ok("get_share", vec![net.best_share(0).to_string().into()]);
     assert_eq!(share["on_best_share_chain"], true);
+    // Any 64-bit number can be a share's nonce, so it is a string.
+    assert!(share["nonce"].as_str().unwrap().parse::<u64>().is_ok());
 
     // Alice's rewards are locked until height 5,760.
     let account = served.ok("get_account", vec![text(&net, &ALICE).into()]);
@@ -240,7 +242,10 @@ fn the_read_methods_report_the_chain() {
         window["next_block_miner_pool"]
     );
 
-    assert_eq!(served.ok("get_pool", vec![]), Value::Array(Vec::new()));
+    let pool = served.ok("get_pool", vec![]);
+    assert_eq!(pool["total"], 0);
+    assert_eq!(pool["pages"], 0);
+    assert_eq!(pool["transactions"], Value::Array(Vec::new()));
     let status = served.ok("get_mining_status", vec![]);
     assert_eq!(status["mining"], false);
 }
@@ -290,7 +295,23 @@ fn a_submitted_transaction_is_in_the_pool_then_in_a_block() {
     assert_eq!(status["status"], "pool");
     assert_eq!(status["transaction"]["amount"], "1000000");
     let pool = served.ok("get_pool", vec![]);
-    assert_eq!(pool[0]["id"], id);
+    assert_eq!(pool["total"], 1);
+    assert_eq!(pool["pages"], 1);
+    let shown = &pool["transactions"][0];
+    assert_eq!(shown["id"], id);
+    assert_eq!(shown["sender"], text(&net, &ALICE));
+    assert_eq!(shown["recipient"], text(&net, &BOB));
+    assert_eq!(shown["amount"], "1000000");
+    assert_eq!(shown["fee"], "1000000");
+    assert_eq!(shown["size"], raw.len() / 2);
+    assert!(shown.get("raw").is_none());
+    let past_the_end = served.ok("get_pool", vec![1.into()]);
+    assert_eq!(past_the_end["total"], 1);
+    assert_eq!(past_the_end["transactions"], Value::Array(Vec::new()));
+    assert_eq!(
+        error_code(served.call("get_pool", vec!["first".into()])),
+        -32602
+    );
 
     // The account's own nonce has not moved, and the next one counts the pool.
     let alice = served.ok("get_account", vec![text(&net, &ALICE).into()]);
@@ -574,4 +595,34 @@ fn a_certificate_without_its_own_key_is_refused() {
     assert!(Tls::load(&one.join("missing.pem"), &key).is_err());
     std::fs::remove_dir_all(one).unwrap();
     std::fs::remove_dir_all(two).unwrap();
+}
+
+#[test]
+fn the_public_address_holds_at_most_256_websockets() {
+    let net = Net::start(1);
+    let public = Served::public(&net, 0);
+    let url = format!("ws://{}", public.address);
+    public.runtime.block_on(async {
+        let connect = || WsClientBuilder::default().build(&url);
+        // Loopback clients are not counted by address, so one test machine
+        // can reach the limit on all of them.
+        let mut open = Vec::new();
+        for _ in 0..rpc_server::MAX_PUBLIC_WEBSOCKETS {
+            open.push(connect().await.unwrap());
+        }
+        assert!(connect().await.is_err());
+        // Plain requests are still answered.
+        let http = public.client();
+        let info: Value = http.request("get_info", rpc_params![]).await.unwrap();
+        assert_eq!(info["network"], "testnet");
+        // A WebSocket that closes makes room for another.
+        drop(open.pop());
+        for _ in 0..100 {
+            if connect().await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("a closed WebSocket did not make room");
+    });
 }

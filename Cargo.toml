@@ -10,6 +10,7 @@ members = [
     "crates/sc-net",
     "crates/sc-node",
     "crates/sc-wallet",
+    "crates/sc-release",
 ]
 # The fuzz targets build with their own settings: see fuzz/Cargo.toml.
 exclude = ["fuzz"]
@@ -31,6 +32,7 @@ sc-sharechain = { path = "crates/sc-sharechain" }
 sc-chain = { path = "crates/sc-chain" }
 sc-net = { path = "crates/sc-net" }
 sc-node = { path = "crates/sc-node" }
+sc-wallet = { path = "crates/sc-wallet" }
 
 anyhow = "1.0.105"
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
@@ -59,6 +61,8 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
 sha3 = "0.12.0"
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "macros", "sync", "time"] }
+# Pinned exactly, as the specification asks: it signs the releases.
+slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
 # TLS for `--rpc-public`, on the aws-lc-rs the node already links.
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }

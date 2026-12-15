@@ -22,6 +22,9 @@ pub const ADDRESS_PREFIX_TESTNET: &str = "tscrw";
 pub const ADDRESS_PREFIX_MAINNET: &str = "scrw";
 /// Default peer-to-peer port.
 pub const DEFAULT_P2P_PORT: u16 = 28280;
+/// The test network's public seed nodes, as IP address and port. A node
+/// dials them unless it is given other seeds.
+pub const TESTNET_SEEDS: [&str; 2] = ["51.222.73.158:28280", "107.175.213.57:28280"];
 /// Default RPC port.
 pub const DEFAULT_RPC_PORT: u16 = 28281;
 /// The file in the node's data directory that holds the token the full RPC

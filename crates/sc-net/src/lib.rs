@@ -9,6 +9,7 @@
 //! - [`headers`]: block headers for sync, and the checks on them.
 //! - [`peers`]: the peer list, bans, offences and proof-of-work budgets.
 //! - [`pool`]: the transaction pool.
+//! - [`transport`]: which local address the node dials from.
 //! - [`verify`]: proof-of-work checks on worker threads.
 //! - [`clock`]: the node's clock.
 //! - [`node`]: the node and its event loop.
@@ -22,6 +23,7 @@ pub mod node;
 pub mod peers;
 pub mod pool;
 pub mod protocol;
+pub mod transport;
 pub mod verify;
 
 pub use clock::{Clock, SystemClock};
