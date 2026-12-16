@@ -33,6 +33,13 @@ trap clean_up EXIT
 
 release/export-source.sh "$work/source"
 
+# The registry turns visitors away when it is busy, so this asks a few times.
+for wait in 20 60 180 0; do
+    "$engine" image inspect "$image" >/dev/null 2>&1 && break
+    "$engine" pull --platform linux/amd64 "$image" && break
+    [ "$wait" -gt 0 ] || exit 1
+    sleep "$wait"
+done
 container=$("$engine" create --platform linux/amd64 --workdir / \
     --env "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" \
     "$image" sh /build/source/release/build-inside.sh)

@@ -60,10 +60,9 @@ fn a_port_that_another_program_uses_stops_the_node_and_is_named() {
     let port = address.port().to_string();
     assert!(error.contains("cannot listen on"), "{error}");
     assert!(error.contains(&port), "{error}");
-    assert!(
-        error.contains("in use") || error.contains("10048"),
-        "{error}"
-    );
+    // Windows answers with either number when another program has the port.
+    let taken = ["in use", "os error 10048", "os error 10013"];
+    assert!(taken.iter().any(|words| error.contains(words)), "{error}");
 }
 
 #[test]
