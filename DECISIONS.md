@@ -2435,3 +2435,9 @@ whole chain, as the Barn and the wallet do, pays for the square of its length.
 The index knows the blocks at each height. Where there is one only, it is on
 every chain that reaches higher, so the walk now starts there. The answer is
 the same, and a test compares the two on a chain with branches.
+
+### Q134. The answers to `--version` and `--help` (A4, 2026-12-16)
+
+Both programs printed them as errors and ended with a failure, which stopped a
+script that only asked for the version. Default: they go to the standard
+output, and the program ends with success. Wrong options are still errors.

@@ -64,7 +64,22 @@ fn in_scarecrow_dir(name: &str) -> Option<PathBuf> {
     Some(std::env::home_dir()?.join(".scarecrow").join(name))
 }
 
-fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
+/// Why the program ends before it begins.
+#[derive(Debug)]
+enum Stop {
+    /// What was asked for: the version, or the help.
+    Answer(String),
+    /// The options are wrong.
+    Mistake(String),
+}
+
+impl<T: Into<String>> From<T> for Stop {
+    fn from(message: T) -> Stop {
+        Stop::Mistake(message.into())
+    }
+}
+
+fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, Stop> {
     let mut wallet = None;
     let mut data_dir = None;
     let mut rpc = DEFAULT_RPC_URL.to_string();
@@ -77,8 +92,13 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--data-dir" => {
                 data_dir = Some(PathBuf::from(args.next().ok_or("--data-dir needs a path")?));
             }
-            "--help" | "-h" => return Err(USAGE.to_string()),
-            "--version" => return Err(format!("scarecrow-cli {}", env!("CARGO_PKG_VERSION"))),
+            "--help" | "-h" => return Err(Stop::Answer(USAGE.to_string())),
+            "--version" => {
+                return Err(Stop::Answer(format!(
+                    "scarecrow-cli {}",
+                    env!("CARGO_PKG_VERSION")
+                )));
+            }
             _ => {
                 command.push(arg);
                 command.extend(args.by_ref());
@@ -86,7 +106,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         }
     }
     if command.is_empty() {
-        return Err(USAGE.to_string());
+        return Err(USAGE.into());
     }
     let wallet = wallet
         .or_else(|| in_scarecrow_dir("testnet-wallet.dat"))
@@ -390,7 +410,11 @@ fn run(options: &Options) -> Result<(), String> {
 fn main() -> ExitCode {
     let options = match parse(std::env::args().skip(1)) {
         Ok(options) => options,
-        Err(message) => {
+        Err(Stop::Answer(answer)) => {
+            println!("{answer}");
+            return ExitCode::SUCCESS;
+        }
+        Err(Stop::Mistake(message)) => {
             eprintln!("{message}");
             return ExitCode::FAILURE;
         }

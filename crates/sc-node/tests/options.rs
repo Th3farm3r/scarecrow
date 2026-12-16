@@ -65,3 +65,19 @@ fn a_port_that_another_program_uses_stops_the_node_and_is_named() {
         "{error}"
     );
 }
+
+#[test]
+fn the_version_and_the_help_are_answers_and_not_failures() {
+    for (option, says) in [
+        ("--version", env!("CARGO_PKG_VERSION")),
+        ("--help", "--rpc-bind"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_scarecrowd"))
+            .arg(option)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{option}");
+        assert!(output.stderr.is_empty(), "{option}");
+        assert!(String::from_utf8(output.stdout).unwrap().contains(says));
+    }
+}

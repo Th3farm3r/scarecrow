@@ -69,7 +69,22 @@ fn socket_address(name: &str, text: &str) -> Result<SocketAddr, String> {
         .map_err(|_| format!("{name}: {text} is not an ip:port address"))
 }
 
-fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
+/// Why the program ends before it begins.
+#[derive(Debug)]
+enum Stop {
+    /// What was asked for: the version, or the help.
+    Answer(String),
+    /// The options are wrong.
+    Mistake(String),
+}
+
+impl<T: Into<String>> From<T> for Stop {
+    fn from(message: T) -> Stop {
+        Stop::Mistake(message.into())
+    }
+}
+
+fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, Stop> {
     let mut options = Options {
         data_dir: None,
         seeds: Vec::new(),
@@ -91,7 +106,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
                 if network != "testnet" {
                     return Err(format!(
                         "unknown network {network}: phase 1 has the test network only"
-                    ));
+                    )
+                    .into());
                 }
             }
             "--data-dir" => options.data_dir = Some(PathBuf::from(value("--data-dir")?)),
@@ -117,7 +133,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
                     return Err(format!(
                         "--address: the wallet cannot sign for {text}, so rewards sent there \
                          could never be spent"
-                    ));
+                    )
+                    .into());
                 }
                 options.address = Some(address);
             }
@@ -140,29 +157,34 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--rpc-public-key" => {
                 options.rpc_public_key = Some(PathBuf::from(value("--rpc-public-key")?));
             }
-            "--version" => return Err(format!("scarecrowd {}", env!("CARGO_PKG_VERSION"))),
-            "--help" | "-h" => return Err(USAGE.to_string()),
-            other => return Err(format!("unknown option {other}\n{USAGE}")),
+            "--version" => {
+                return Err(Stop::Answer(format!(
+                    "scarecrowd {}",
+                    env!("CARGO_PKG_VERSION")
+                )));
+            }
+            "--help" | "-h" => return Err(Stop::Answer(USAGE.to_string())),
+            other => return Err(format!("unknown option {other}\n{USAGE}").into()),
         }
     }
     if options.seeds.is_empty() {
         options.seeds = default_seeds();
     }
     if options.mine && options.address.is_none() {
-        return Err("--mine needs --address: the address that receives the rewards".to_string());
+        return Err("--mine needs --address: the address that receives the rewards".into());
     }
     if !options.mine && (options.address.is_some() || options.threads.is_some()) {
-        return Err("--address and --threads are miner options: give --mine too".to_string());
+        return Err("--address and --threads are miner options: give --mine too".into());
     }
     check_local_address(options.rpc_bind)?;
     if options.rpc_public_cert.is_some() != options.rpc_public_key.is_some() {
-        return Err("--rpc-public-cert and --rpc-public-key go together".to_string());
+        return Err("--rpc-public-cert and --rpc-public-key go together".into());
     }
     let has_tls = options.rpc_public_cert.is_some();
     match options.rpc_public {
         Some(address) => check_public_address(address, has_tls)?,
         None if has_tls => {
-            return Err("--rpc-public-cert and --rpc-public-key need --rpc-public".to_string());
+            return Err("--rpc-public-cert and --rpc-public-key need --rpc-public".into());
         }
         None => {}
     }
@@ -256,7 +278,11 @@ fn main() -> ExitCode {
 
     let options = match parse(std::env::args().skip(1)) {
         Ok(options) => options,
-        Err(message) => {
+        Err(Stop::Answer(answer)) => {
+            println!("{answer}");
+            return ExitCode::SUCCESS;
+        }
+        Err(Stop::Mistake(message)) => {
             eprintln!("{message}");
             return ExitCode::FAILURE;
         }
@@ -351,6 +377,14 @@ mod tests {
         list.iter().map(|arg| arg.to_string()).collect()
     }
 
+    /// What `parse` says about options it refuses.
+    fn mistake(list: &[&str]) -> String {
+        match parse(args(list)) {
+            Err(Stop::Mistake(message)) => message,
+            _ => panic!("{list:?} should be refused"),
+        }
+    }
+
     #[test]
     fn the_options_are_read() {
         let options = parse(args(&[
@@ -439,7 +473,7 @@ mod tests {
     #[test]
     fn the_node_refuses_to_mine_to_an_address_the_wallet_cannot_sign_for() {
         let treasury = sc_crypto::encode_address(Network::Testnet, &sc_crypto::treasury_address());
-        let error = parse(args(&["--mine", "--address", &treasury])).unwrap_err();
+        let error = mistake(&["--mine", "--address", &treasury]);
         assert!(error.contains("cannot sign"), "{error}");
         assert!(parse(args(&["--mine", "--address", &test_address(0x02)])).is_err());
     }
@@ -463,7 +497,7 @@ mod tests {
     #[test]
     fn the_full_rpc_is_refused_on_an_address_that_is_not_loopback() {
         for address in ["0.0.0.0:28281", "192.0.2.1:28281", "[::]:28281"] {
-            let error = parse(args(&["--rpc-bind", address])).unwrap_err();
+            let error = mistake(&["--rpc-bind", address]);
             assert!(error.contains("not a loopback address"), "{error}");
         }
         assert!(parse(args(&["--rpc-bind", "[::1]:28281"])).is_ok());
@@ -472,7 +506,7 @@ mod tests {
     #[test]
     fn the_public_rpc_needs_a_certificate_and_key_away_from_loopback() {
         let public = ["--rpc-public", "0.0.0.0:9001"];
-        let error = parse(args(&public)).unwrap_err();
+        let error = mistake(&public);
         assert!(error.contains("--rpc-public-cert"), "{error}");
         let cert = ["--rpc-public-cert", "cert.pem"];
         let key = ["--rpc-public-key", "key.pem"];
