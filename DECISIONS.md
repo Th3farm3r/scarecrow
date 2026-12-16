@@ -2403,3 +2403,26 @@ RandomX has one later fix for ARM64 that v1.2.3 lacks (pull request 366): in
 light mode the compiled code reads below the stack pointer. Its authors say
 that macOS is not affected. Linux on ARM64 can be, so a release for that
 system would need the question asked again.
+
+### Q131. The node's port, when it is taken (A4, 2026-12-16)
+
+When another program used the port, the node said that it did not start and
+nothing more, because libp2p leaves the reason to the cause of its error. The
+node now names the address and the reason.
+
+Two nodes of one user are another case. On Linux and macOS, libp2p shares the
+port between them, and both start. Each then gets some of the connections from
+outside. Default: this stays as it is. Nothing breaks, and the sharing is what
+lets the node's own connections leave from its port, which helps it to be
+reached behind a router.
+
+### Q132. A node far behind does not ask for the newest shares (A4, 2026-12-16)
+
+Every few seconds a node asked a peer for its 16 newest shares, also while it
+still lacked most blocks. Those shares build on blocks it did not have, so
+they waited, and it fetched the shares behind them too, up to the limit of
+4,096. Each block that sync added then tried all of them again. A new node
+took a chain of 6,450 blocks at about 5 blocks a second, with one core busy
+and no hash to compute. Now it asks only peers that are not ahead of it in
+blocks, as it already did for the share chain, and takes about 260 a second.
+This changes no rule of the chain and no message between nodes.

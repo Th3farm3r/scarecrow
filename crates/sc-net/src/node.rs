@@ -201,6 +201,22 @@ impl std::fmt::Display for NetError {
 
 impl std::error::Error for NetError {}
 
+/// An error with those that caused it. Some of libp2p's errors say nothing
+/// themselves, and leave it to their cause.
+fn reasons(error: &dyn std::error::Error) -> String {
+    let mut reasons: Vec<String> = Vec::new();
+    let mut next = Some(error);
+    while let Some(error) = next {
+        let reason = error.to_string();
+        let known = reasons.iter().any(|known| known.contains(&reason));
+        if !reason.is_empty() && !known {
+            reasons.push(reason);
+        }
+        next = error.source();
+    }
+    reasons.join(": ")
+}
+
 impl From<StorageError> for NetError {
     fn from(error: StorageError) -> NetError {
         NetError::Storage(error)
@@ -539,9 +555,9 @@ impl Node {
                 .map_err(|error| transport(&error))?;
         }
         for address in &config.listen {
-            swarm
-                .listen_on(address.clone())
-                .map_err(|error| transport(&error))?;
+            swarm.listen_on(address.clone()).map_err(|error| {
+                NetError::Transport(format!("cannot listen on {address}: {}", reasons(&error)))
+            })?;
         }
 
         let stored_peers = chain
@@ -673,6 +689,11 @@ impl Node {
                     .as_ref()
                     .is_some_and(|handshake| handshake.best_block_height > ours)
             })
+    }
+
+    /// Whether a share or block waits for something this node lacks.
+    pub fn is_waiting(&self, id: &Hash256) -> bool {
+        self.waiting.iter().any(|entry| entry.item.id() == *id)
     }
 
     /// How many proof-of-work checks are in progress.
@@ -1745,7 +1766,9 @@ impl Node {
     }
 
     /// Asks the peer with the highest best share for its newest shares, if
-    /// no sync is running.
+    /// no sync is running. Not while a peer has more blocks: its newest
+    /// shares build on blocks this node lacks, so they could only wait, and
+    /// every block that sync adds would try all of them again.
     fn check_recent_shares(&mut self) {
         if self.headers_from.is_some()
             || self.share_chain_from.is_some()
@@ -1753,10 +1776,12 @@ impl Node {
         {
             return;
         }
+        let our_block = self.chain.best_block().height();
         let peer = self
             .peers
             .iter()
             .filter_map(|(peer, state)| state.handshake.as_ref().map(|h| (*peer, h)))
+            .filter(|(_, handshake)| handshake.best_block_height <= our_block)
             .max_by_key(|(_, handshake)| handshake.best_share_height)
             .map(|(peer, _)| peer);
         if let Some(peer) = peer {
@@ -2204,7 +2229,7 @@ pub fn start(
                             break address;
                         }
                         SwarmEvent::ListenerError { error, .. } => {
-                            let _ = ready.send(Err(NetError::Transport(error.to_string())));
+                            let _ = ready.send(Err(NetError::Transport(reasons(&error))));
                             return Ok(());
                         }
                         _ => {}

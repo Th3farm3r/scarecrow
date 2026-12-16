@@ -443,3 +443,38 @@ fn a_transaction_in_a_block_undone_by_a_reorganization_returns_to_the_pool_and_i
     drop(net);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn a_node_far_behind_does_not_ask_for_the_newest_shares() {
+    // They build on blocks it lacks, so they could only wait, and it would
+    // try all of them again after each block.
+    const BLOCKS: u64 = 2_500;
+    let dir = std::env::temp_dir().join(format!("scarecrow-test-behind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let now = common::build_chain_in(&dir, *ALICE, BLOCKS);
+    let mut net = Net::start_at(0, common::TestClock::at(now));
+    let mut config = local_config(vec![]);
+    config.data_dir = Some(dir.clone());
+    net.add_node_with(config);
+    let newest = net.best_share(0);
+
+    // Housekeeping often, for many chances to ask for the wrong thing.
+    let mut config = local_config(vec![net.address_of(0)]);
+    config.tick = Duration::from_millis(20);
+    let newcomer = net.add_node_with(config);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let (height, early) = net.call(newcomer, move |node| {
+            (node.chain().best_block().height(), node.is_waiting(&newest))
+        });
+        if height + u64::from(sc_net::protocol::MAX_HEADERS_PER_REQUEST) >= BLOCKS {
+            break;
+        }
+        assert!(!early, "the newest share waits at block {height}");
+        assert!(Instant::now() < deadline, "sync stands at block {height}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    net.wait_agree(&[0, newcomer], 60);
+    drop(net);
+    let _ = std::fs::remove_dir_all(&dir);
+}

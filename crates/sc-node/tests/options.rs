@@ -41,3 +41,27 @@ fn a_certificate_that_cannot_be_read_stops_the_node() {
     ]);
     assert!(error.contains("certificate could not be read"), "{error}");
 }
+
+#[test]
+fn a_port_that_another_program_uses_stops_the_node_and_is_named() {
+    let dir = std::env::temp_dir().join(format!("scarecrow-test-port-{}", std::process::id()));
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_scarecrowd"))
+        .arg("--data-dir")
+        .arg(&dir)
+        .args(["--listen", &address.to_string()])
+        .args(["--seed", "/ip4/127.0.0.1/tcp/1"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    let port = address.port().to_string();
+    assert!(error.contains("cannot listen on"), "{error}");
+    assert!(error.contains(&port), "{error}");
+    assert!(
+        error.contains("in use") || error.contains("10048"),
+        "{error}"
+    );
+}
