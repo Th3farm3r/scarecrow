@@ -2332,3 +2332,46 @@ Defaults:
 
 `get_info` is a read method, so a public RPC address shows these fields too.
 They tell a stranger nothing that helps against the node.
+
+### Q127. Private files on Windows (A1, 2026-12-15)
+
+The page asks for an access control list on the key file. Defaults:
+
+- The list has one entry: full control for the user who runs the program. The
+  folder's own entries are not inherited. Administrators can still take the
+  file over, as root can on Unix.
+- The entry names the user, not the file's owner, because Windows may make the
+  group of administrators the owner of what an administrator creates.
+- The RPC token gets the same list. It now lets its holder redirect the
+  mining rewards.
+- The calls come from the `windows-permissions` library. Windows' own library
+  for Rust needs `unsafe`, which only the RandomX binding may use. Its last
+  release is from 2021.
+- The test reads the list back with Windows' own `icacls`.
+
+### Q128. What the Windows build needed (A1, 2026-12-15)
+
+- RandomX is built by Visual Studio from the same pinned source, with the salt
+  as its one change. `h2inc.ps1`, also from that source, hands the constants to
+  Visual Studio's assembler.
+- The programs carry the C runtime, so they start on a machine without Visual
+  C++'s.
+- Files are checked out as committed, without Windows line ends
+  (`.gitattributes`).
+- A test that kills a mining process waits for its first block now. On a slow
+  disk the process was killed before it had made any, and the test took that
+  for lost work.
+- The shell scripts in `ci/` run on Linux only. Windows runs the lints, every
+  test, and the slow tests with the real RandomX.
+
+### Q129. Windows builds can be repeated, with one condition (A1, 2026-12-15)
+
+Two builds of one commit on GitHub's Windows runner give the same bytes, and
+CI compares them each time. The condition is the version of Visual Studio:
+there is no image of it to pin, and GitHub updates the one on its runners. The
+build therefore prints the versions it used. To repeat a release, someone
+needs the same ones. The folder is always `C:\scarecrow-build`. Default: the
+release notes name the version of Visual Studio.
+
+`scarecrow-release` is not in the Windows archive, because the page names
+`scarecrowd` and `scarecrow-cli` only. It can be built from source there.

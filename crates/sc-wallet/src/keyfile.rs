@@ -250,7 +250,8 @@ pub fn load(path: &Path, passphrase: &str) -> Result<WalletContents, KeyFileErro
 
 /// Writes a key file. A new wallet (`replace` false) never overwrites a
 /// file. The bytes go to a temporary file first, which then takes the name,
-/// so a crash leaves the old file or the new one, never half of one.
+/// so a crash leaves the old file or the new one, never half of one. Only
+/// its owner can read it.
 pub fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<(), KeyFileError> {
     if !replace && path.exists() {
         return Err(KeyFileError::AlreadyExists);
@@ -265,24 +266,16 @@ pub fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<(), KeyFileError
     temporary.push(".new");
     let temporary = std::path::PathBuf::from(temporary);
     {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        restrict_to_owner(&mut options);
-        let mut file = options.open(&temporary)?;
+        // A new file each time, so that one a crash left behind never passes
+        // on its permissions.
+        match std::fs::remove_file(&temporary) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        let mut file = sc_private_file::create(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
     std::fs::rename(&temporary, path)?;
     Ok(())
 }
-
-/// On Unix, a new key file is readable by its owner only. Windows gives a
-/// file in the user's profile the owner's permissions already.
-#[cfg(unix)]
-fn restrict_to_owner(options: &mut std::fs::OpenOptions) {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o600);
-}
-
-#[cfg(not(unix))]
-fn restrict_to_owner(_options: &mut std::fs::OpenOptions) {}

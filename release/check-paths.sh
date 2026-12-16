@@ -6,12 +6,15 @@ cd "$(dirname "$0")/.."
 archive=$1
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-tar -xzf "$archive" -C "$work"
+case "$archive" in
+    *.zip) python -I -m zipfile -e "$archive" "$work" ;;
+    *) tar -xzf "$archive" -C "$work" ;;
+esac
 
 status=0
 for binary in "$work"/*/scarecrow*; do
     found=$(LC_ALL=C grep -aoE \
-        '/(home|Users|root|build|tmp|opt|mnt|srv|github|workspace|usr/local|usr/src|var/lib)/[!-~]*|\.cargo/registry|\.rustup/' \
+        '/(home|Users|root|build|tmp|opt|mnt|srv|github|workspace|usr/local|usr/src|var/lib)/[!-~]*|\.cargo/registry|\.rustup/|[A-Za-z]:[\\/]+(Users|a|Windows|Program Files)[\\/][ -~]*' \
         "$binary" | sort -u || true)
     for word in "$(id -un)" "$(uname -n)" "$(hostname -f 2>/dev/null || true)"; do
         # A name that is also a word of the source, such as "server" or the

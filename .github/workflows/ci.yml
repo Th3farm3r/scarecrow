@@ -22,6 +22,35 @@ jobs:
       - name: Run all checks
         run: ci/check.sh
 
+  windows:
+    runs-on: windows-2025
+    env:
+      # The tests write thousands of blocks, and the system drive is slow.
+      TEMP: D:\temp
+      TMP: D:\temp
+    steps:
+      - name: Make the folder for temporary files
+        run: New-Item -ItemType Directory -Force D:\temp
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+        shell: bash
+      - name: Install NASM, which AWS-LC's Windows code is written for
+        run: ci/install-nasm.sh
+        shell: bash
+      - name: Lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: RandomX, with the slow tests
+        run: cargo test --locked --package sc-pow --test randomx -- --ignored
+      - name: The miner with real RandomX
+        run: |
+          cargo test --locked --package sc-node --test miner -- --ignored the_search_finds one_node_mines_a_block
+          cargo test --locked --package sc-node --test rpc -- --ignored start_mining_runs_the_real_miner
+
   release:
     # Builds the release files twice, compares them, and searches the binaries
     # for local paths. release/build.sh runs the search.
@@ -36,3 +65,33 @@ jobs:
           release/build.sh "$RUNNER_TEMP/second"
       - name: Compare the two builds
         run: diff --recursive "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
+
+  release-windows:
+    # Builds the Windows release files twice and compares them. They are kept
+    # with the run, for the Farmer to sign.
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install NASM, which AWS-LC's Windows code is written for
+        run: ci/install-nasm.sh
+      - name: Build the release files twice
+        run: |
+          release/build-windows.sh "$RUNNER_TEMP/first"
+          release/build-windows.sh "$RUNNER_TEMP/second"
+      - name: Keep the files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scarecrow-windows
+          path: ${{ runner.temp }}/first
+      - name: Compare the two builds
+        run: diff --recursive "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
+      - name: Start the node that was built
+        run: ci/check-release-starts.sh "$RUNNER_TEMP"/first/*.zip

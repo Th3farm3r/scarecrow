@@ -17,6 +17,7 @@ sc-sharechain = { workspace = true }
 sc-chain = { workspace = true }
 sc-net = { workspace = true }
 sc-crypto = { workspace = true }
+sc-private-file = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }

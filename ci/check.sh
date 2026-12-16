@@ -14,7 +14,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 step "Tests"
 cargo test --workspace --locked
 
-step "Fast mode of RandomX (needs 2 GB of memory)"
+step "RandomX: fast mode against light mode, and the compiler against the interpreter"
 cargo test --locked --package sc-pow --test randomx -- --ignored
 
 step "The miner with real RandomX: one share on 1 thread and on many, and one block"

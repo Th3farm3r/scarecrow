@@ -24,8 +24,7 @@ fn light_hash(engine: Engine, key: &[u8], input: &[u8]) -> [u8; 32] {
 
 #[test]
 fn the_compiler_is_used_on_this_platform() {
-    // x86-64 Linux is the supported platform, and verification needs the
-    // compiler to be practical.
+    // Verification needs the compiler to be practical.
     assert_eq!(default_engine(), Engine::Jit);
 }
 
@@ -232,6 +231,38 @@ fn fast_mode_matches_light_mode_and_the_vectors() {
             scope.spawn(move || {
                 let mut machine = FastVm::new(dataset).unwrap();
                 assert_eq!(machine.hash(&vector.input), vector.hash);
+            });
+        }
+    });
+}
+
+/// The compiler writes code for the CPU it runs on, and the interpreter does
+/// not. Where a platform is new, this is the test of its compiler.
+#[test]
+#[ignore = "takes a minute or more on every core; ci/check.sh runs it"]
+fn the_compiler_agrees_with_the_interpreter_on_many_inputs() {
+    const INPUTS: u64 = 1_024;
+    let key = b"compiler and interpreter";
+    let compiled = Arc::new(Cache::with_engine(key, Engine::Jit).unwrap());
+    let interpreted = Arc::new(Cache::with_engine(key, Engine::Interpreter).unwrap());
+    let next = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
+            scope.spawn(|| {
+                let mut compiled = LightVm::new(Arc::clone(&compiled)).unwrap();
+                let mut interpreted = LightVm::new(Arc::clone(&interpreted)).unwrap();
+                loop {
+                    let number = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if number >= INPUTS {
+                        break;
+                    }
+                    let input = number.to_le_bytes();
+                    assert_eq!(
+                        compiled.hash(&input),
+                        interpreted.hash(&input),
+                        "input {number}"
+                    );
+                }
             });
         }
     });

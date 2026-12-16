@@ -1,0 +1,42 @@
+#!/bin/sh
+# Starts the node of a Windows release archive on this machine alone, asks it
+# how it is, mines with it for a moment, and stops it.
+set -eu
+archive=$1
+work=$(mktemp -d)
+python -I -m zipfile -e "$(cygpath --windows "$archive")" "$(cygpath --windows "$work")"
+# No real seed: a peer address where nothing listens. Git's shell on Windows
+# would otherwise turn it into the path of a file.
+MSYS2_ARG_CONV_EXCL='/ip4/' "$work"/*/scarecrowd.exe --data-dir "$(cygpath --windows "$work/data")" \
+    --listen 127.0.0.1:28290 --seed /ip4/127.0.0.1/tcp/28291 2>"$work/log" &
+node=$!
+trap 'kill "$node" 2>/dev/null || true; cat "$work/log"' EXIT
+
+ask() { # method, parameters
+    curl --fail --silent --show-error --retry 30 --retry-delay 1 --retry-all-errors \
+        --header "Authorization: Bearer $(cat "$work/data/rpc-cookie" 2>/dev/null)" \
+        --header "Content-Type: application/json" \
+        --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":$2}" \
+        http://127.0.0.1:28281
+    echo
+}
+
+for _ in $(seq 60); do [ -s "$work/data/rpc-cookie" ] && break; sleep 1; done
+sleep 1
+ask get_info '[]' | tee "$work/info"
+grep -q '"randomx_jit":true' "$work/info"
+grep -q '"enough_memory_to_mine":true' "$work/info"
+
+# The address of a key in this repository's vectors, which anyone can spend from.
+address=$(sed -n 's/.*\(tscrw1q9[0-9a-z]*\).*/\1/p' crates/sc-crypto/tests/vectors/crypto_vectors.txt | head -n 1)
+ask start_mining "[\"$address\",1]"
+for _ in $(seq 120); do
+    ask get_mining_status '[]' >"$work/status"
+    grep -q '"hash_rate":0' "$work/status" || break
+    sleep 1
+done
+cat "$work/status"
+grep -q '"mining":true' "$work/status"
+! grep -q '"hash_rate":0' "$work/status"
+ask stop_mining '[]' | grep -q '"mining":false'
+echo "The release's node starts, mines and stops."

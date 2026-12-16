@@ -223,9 +223,10 @@ impl Dataset {
         };
 
         // SAFETY: the function takes no arguments and returns a constant.
-        // On x86-64 Linux, the one supported platform, the C type
-        // `unsigned long` is 64 bits wide.
-        let item_count: u64 = unsafe { sys::randomx_dataset_item_count() };
+        let item_count = unsafe { sys::randomx_dataset_item_count() };
+        // C's `unsigned long` is 64 bits wide on Linux and 32 on Windows.
+        #[allow(clippy::useless_conversion)]
+        let item_count = u64::from(item_count);
         let target = FillTarget {
             dataset: ptr,
             cache: cache.ptr,
@@ -235,6 +236,11 @@ impl Dataset {
             for (start, count) in fill_ranges(item_count, threads as u64) {
                 scope.spawn(move || {
                     let target = target;
+                    // The item count came as this type, and no number here
+                    // is larger.
+                    let as_long = |number: u64| {
+                        std::ffi::c_ulong::try_from(number).expect("at most the item count")
+                    };
                     // SAFETY: the dataset is allocated and the cache is
                     // initialized, and both outlive this scope. The ranges
                     // from `fill_ranges` do not overlap and together cover
@@ -246,8 +252,8 @@ impl Dataset {
                         sys::randomx_init_dataset(
                             target.dataset.as_ptr(),
                             target.cache.as_ptr(),
-                            start,
-                            count,
+                            as_long(start),
+                            as_long(count),
                         );
                     }
                 });

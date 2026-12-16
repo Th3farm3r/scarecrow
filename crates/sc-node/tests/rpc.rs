@@ -3,6 +3,8 @@
 
 #[path = "../../sc-net/tests/common/mod.rs"]
 mod common;
+#[path = "../../../testing/private_file.rs"]
+mod private_file;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -17,6 +19,7 @@ use jsonrpsee_core::client::{ClientT, Error as ClientError, SubscriptionClientT}
 use jsonrpsee_core::rpc_params;
 use jsonrpsee_http_client::{HeaderMap, HeaderValue, HttpClient, HttpClientBuilder};
 use jsonrpsee_ws_client::WsClientBuilder;
+use private_file::assert_private;
 use sc_node::mining_control::MiningControl;
 use sc_node::rpc::{NOT_FOUND, REJECTED, RpcContext};
 use sc_node::rpc_server::{self, Cookie, Endpoint, Tls};
@@ -625,12 +628,7 @@ fn each_start_writes_a_new_token_that_only_the_owner_can_read() {
     let written = std::fs::read_to_string(&path).unwrap();
     assert_eq!(first.header_value(), format!("Bearer {written}"));
     assert_eq!(written.len(), 64);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
+    assert_private(&path);
     let second = Cookie::create(&dir).unwrap();
     assert_ne!(first.header_value(), second.header_value());
     std::fs::remove_dir_all(dir).unwrap();

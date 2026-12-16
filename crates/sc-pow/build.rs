@@ -33,6 +33,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=vendor/RandomX/CMakeLists.txt");
     println!("cargo:rerun-if-changed=vendor/RandomX/src");
+    println!("cargo:rerun-if-changed=vendor/RandomX/vcxproj/h2inc.ps1");
     println!("cargo:rerun-if-env-changed={WRONG_SALT_VARIABLE}");
 
     assert!(
@@ -63,6 +64,10 @@ fn main() {
     )
     .expect("copy CMakeLists.txt");
     copy_tree(&upstream.join("src"), &patched.join("src"));
+    // The script that gives Visual Studio's assembler the same constants.
+    let for_assembler = Path::new("vcxproj").join("h2inc.ps1");
+    fs::create_dir_all(patched.join("vcxproj")).expect("create a directory");
+    fs::copy(upstream.join(&for_assembler), patched.join(&for_assembler)).expect("copy h2inc.ps1");
 
     patch_salt(&patched.join("src").join("configuration.h"), salt);
 
@@ -75,12 +80,22 @@ fn main() {
         .build_target("randomx")
         .build();
 
-    println!(
-        "cargo:rustc-link-search=native={}",
-        build.join("build").display()
-    );
+    // Visual Studio's build files put the library in a folder named after the
+    // profile. It also names the C++ library to link by itself, and other
+    // compilers do not.
+    let target = |name: &str| env::var(name).expect("set by cargo");
+    let msvc = target("CARGO_CFG_TARGET_ENV") == "msvc";
+    let library = build.join("build").join(if msvc { "Release" } else { "" });
+    println!("cargo:rustc-link-search=native={}", library.display());
     println!("cargo:rustc-link-lib=static=randomx");
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    if msvc {
+        // `SeLockMemoryPrivilege`, which RandomX asks for large pages.
+        println!("cargo:rustc-link-lib=dylib=advapi32");
+    } else if target("CARGO_CFG_TARGET_OS") == "macos" {
+        println!("cargo:rustc-link-lib=dylib=c++");
+    } else {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
 }
 
 /// Replaces the salt line, and fails unless exactly one line was replaced and

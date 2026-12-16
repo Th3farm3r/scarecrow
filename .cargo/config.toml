@@ -1,0 +1,4 @@
+# Windows programs carry the C runtime, so they start on a machine that has
+# no Visual C++ runtime installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

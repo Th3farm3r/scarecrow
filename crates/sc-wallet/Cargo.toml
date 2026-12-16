@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 sc-primitives = { workspace = true }
 sc-crypto = { workspace = true }
+sc-private-file = { workspace = true }
 argon2 = { workspace = true }
 bip39 = { workspace = true }
 borsh = { workspace = true }

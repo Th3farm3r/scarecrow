@@ -1,5 +1,7 @@
 """Prints the licence texts of every library in the release binaries.
 
+    third-party-licences.py <target> <package>...
+
 Their licences ask for this. Run from the repository root, after
 `cargo fetch`. The order is fixed, so the output is the same on each build.
 """
@@ -9,15 +11,17 @@ import pathlib
 import subprocess
 import sys
 
-TARGET = "x86_64-unknown-linux-gnu"
-BINARIES = ("sc-node", "sc-wallet", "sc-release")
+TARGET, *BINARIES = sys.argv[1:]
 NAMES = ("licen", "copying", "notice", "copyright")
 
 
 def cargo(*arguments):
     command = ["cargo", *arguments]
-    return subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout
 
+
+# The same bytes on every system.
+sys.stdout.reconfigure(encoding="utf-8", newline="\n")
 
 metadata = json.loads(
     cargo("metadata", "--frozen", "--format-version=1", f"--filter-platform={TARGET}")
@@ -50,7 +54,7 @@ def section(title, licence, files):
 
 def licence_files(root):
     return sorted(
-        (str(path.relative_to(root)), path)
+        (path.relative_to(root).as_posix(), path)
         for path in root.rglob("*")
         if path.is_file()
         and path.name.lower().startswith(NAMES)

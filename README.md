@@ -43,6 +43,11 @@ Releases are for x86-64 Linux: `scarecrow-<version>-linux-x86_64.tar.gz`,
 `scarecrowd`, `scarecrow-cli` and `scarecrow-release`. On other systems,
 [build from source](#building).
 
+The node and the wallet also build and pass their tests on x86-64 Windows.
+`release/build-windows.sh` makes `scarecrow-<version>-windows-x86_64.zip` with
+`scarecrowd.exe` and `scarecrow-cli.exe`, and GitHub Actions runs it for each
+commit. Those files are not signed or published yet.
+
 ### Verifying it
 
 The checksums are signed with SLH-DSA-SHA2-128s (FIPS 205). The public key is

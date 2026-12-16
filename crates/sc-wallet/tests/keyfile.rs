@@ -1,5 +1,9 @@
 //! The encrypted key file.
 
+#[path = "../../../testing/private_file.rs"]
+mod private_file;
+
+use private_file::assert_private;
 use sc_wallet::keyfile::{KeyFileError, WalletContents, load, open, save, seal_with};
 use sc_wallet::phrase::Entropy;
 
@@ -89,11 +93,6 @@ fn a_new_wallet_never_replaces_a_file() {
     // An update replaces it.
     save(&path, &bytes, true).unwrap();
     assert_eq!(load(&path, "p").unwrap().addresses, 3);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
+    assert_private(&path);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -500,6 +500,9 @@ fn shares_younger_than_7_days_are_not_pruned() {
 
 /// The environment variable that tells [`crash_child`] where to mine.
 const CRASH_DIR: &str = "SCARECROW_CRASH_TEST_DIR";
+/// The environment variable that names the file [`crash_child`] creates once
+/// it has mined a block.
+const CRASH_MINED: &str = "SCARECROW_CRASH_TEST_MINED";
 
 /// Mines forever into the data directory that [`CRASH_DIR`] names, with
 /// block races now and then. Run only by the test below, which kills it.
@@ -512,9 +515,14 @@ fn crash_child() {
     let chain = Chain::open(Box::new(NativeRuntime), std::path::Path::new(&dir)).unwrap();
     let mut sim = Sim::with_chain(chain);
     let mut count: u64 = 0;
+    let mut said = false;
     loop {
         count += 1;
         let mined = sim.mine(alice().address, Vec::new());
+        if mined.is_block && !said {
+            said = true;
+            std::fs::write(std::env::var_os(CRASH_MINED).unwrap(), "").unwrap();
+        }
         if mined.is_block && count.is_multiple_of(3) {
             // A competing block on the same parent, which loses or wins
             // depending on what comes after.
@@ -534,6 +542,8 @@ fn crash_child() {
 fn a_node_killed_during_a_write_restarts_cleanly() {
     const ROUNDS: u32 = 20;
     let dir = ScratchDir::new("crash");
+    let signs = ScratchDir::new("crash-signs");
+    std::fs::create_dir_all(signs.path()).unwrap();
     let exe = std::env::current_exe().unwrap();
     // A fixed sequence of delays, so a failure can be repeated.
     let mut seed: u64 = 0x5eed;
@@ -544,13 +554,21 @@ fn a_node_killed_during_a_write_restarts_cleanly() {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         let delay = 150 + (seed >> 33) % 450;
+        let mined = signs.path().join(round.to_string());
         let mut child = Command::new(&exe)
             .args(["crash_child", "--exact", "--ignored", "--test-threads=1"])
             .env(CRASH_DIR, dir.path())
+            .env(CRASH_MINED, &mined)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        // The delay counts from the first block, however slow the disk is:
+        // each process starts counting its work from zero.
+        let started = std::time::Instant::now();
+        while !mined.exists() && started.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(delay));
         assert!(
             child.try_wait().unwrap().is_none(),

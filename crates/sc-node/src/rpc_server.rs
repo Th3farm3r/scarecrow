@@ -70,8 +70,8 @@ pub struct Cookie {
 
 impl Cookie {
     /// Draws a new token and writes it to [`RPC_COOKIE_FILE`] in `data_dir`,
-    /// in place of the one from the last start. On Unix only the file's
-    /// owner can read it.
+    /// in place of the one from the last start. Only the file's owner can
+    /// read it.
     pub fn create(data_dir: &Path) -> io::Result<Cookie> {
         let mut bytes = [0u8; 32];
         getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
@@ -84,10 +84,7 @@ impl Cookie {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        restrict_to_owner(&mut options);
-        options.open(&temporary)?.write_all(token.as_bytes())?;
+        sc_private_file::create(&temporary)?.write_all(token.as_bytes())?;
         std::fs::rename(&temporary, data_dir.join(RPC_COOKIE_FILE))?;
         Ok(Cookie { token })
     }
@@ -107,18 +104,6 @@ impl Cookie {
         sha3_256(value.as_bytes()) == sha3_256(self.header_value().as_bytes())
     }
 }
-
-/// Makes a file that is about to be created readable by its owner only.
-/// Windows has no such mode: there a file in the user's profile is private
-/// by default.
-#[cfg(unix)]
-fn restrict_to_owner(options: &mut std::fs::OpenOptions) {
-    use std::os::unix::fs::OpenOptionsExt;
-    options.mode(0o600);
-}
-
-#[cfg(not(unix))]
-fn restrict_to_owner(_options: &mut std::fs::OpenOptions) {}
 
 // ---- TLS ----
 

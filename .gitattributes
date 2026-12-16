@@ -1,0 +1,3 @@
+# Every file is checked out as it was committed, on Windows too: vectors are
+# compared byte for byte, and release builds need one source.
+* -text

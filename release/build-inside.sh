@@ -51,7 +51,8 @@ for binary in scarecrowd scarecrow-cli scarecrow-release; do
     cp "$root/target/x86_64-unknown-linux-gnu/release/$binary" "$files/"
 done
 cp README.md LICENSE-MIT LICENSE-APACHE "$files/"
-python3 -I release/third-party-licences.py > "$files/THIRD-PARTY-LICENCES.txt"
+python3 -I release/third-party-licences.py x86_64-unknown-linux-gnu \
+    sc-node sc-wallet sc-release > "$files/THIRD-PARTY-LICENCES.txt"
 
 tar --create --sort=name --format=gnu --mtime="@$SOURCE_DATE_EPOCH" \
     --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX \

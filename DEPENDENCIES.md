@@ -32,6 +32,7 @@ Exact versions of everything, including indirect dependencies, are in
 | TLS for `--rpc-public` | `tokio-rustls`, with `rustls` | 0.26.6 and 0.23.49, default features off; feature `aws_lc_rs` | MIT or Apache-2.0; `rustls` also ISC | `sc-node` | The standard Rust TLS library. Runs on the `aws-lc-rs` the node already links, so it adds no second cryptography library. Server side only: no root certificates. See Q108. |
 | Names in a certificate | `rustls-webpki` | 0.103.17, default features off; feature `std` | ISC | `sc-node` | Tells whether the certificate of `--rpc-public` is for the name in a Host header, as a TLS client would. `rustls` brings it. See Q107. |
 | Free memory | `sysinfo` | 0.40.5, default features off; feature `system` | MIT | `sc-node` | Says how much memory is free, so the RPC can tell whether the machine can mine. Reads `/proc/meminfo` on Linux and asks Windows there, without `unsafe` in this workspace. The most used library for it. Only its memory figures are used. |
+| Private files on Windows | `windows-permissions` | 0.2.4 | MIT | `sc-private-file`, on Windows only | Sets the access control list of the key file and the RPC token, through safe functions, so `unsafe` stays in the RandomX binding. It has had no release since 2021, and the Windows interface it wraps has not changed. No known advisory. See Q127. |
 | RPC values | `serde` | 1.0.230, feature `derive` | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | Turns the RPC's views into JSON and back. `jsonrpsee` is built on it. |
 | JSON | `serde_json` | 1.0.157 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | The JSON `jsonrpsee` uses. Was test-only until milestone 7. |
 | Hex | `hex` | 0.4.3 | MIT or Apache-2.0 | `sc-node`, `sc-wallet` | IDs and raw transactions travel as hex in the RPC. Already in the build through `jmt`. |
@@ -62,7 +63,8 @@ and for the wallet `bip39`, `hkdf`, `argon2`, `chacha20poly1305`,
 gains `rt-multi-thread` and `net` in `sc-node`, for the RPC server's
 runtime. Revision 10 added `tokio-rustls`, `rustls-webpki`, `http`, `tower`
 and `getrandom` to `sc-node`, and `http` to `sc-wallet`, for the RPC's
-security. The apps' milestone A1 added `sysinfo` to `sc-node`.
+security. The apps' milestone A1 added `sysinfo` to `sc-node`, and the
+crate `sc-private-file`, which `sc-node` and `sc-wallet` use.
 
 `jsonrpsee`'s server brings `hyper`, `http`, `tower` and `soketto`, its
 WebSocket library. None of them touches consensus: the RPC reads the node
@@ -165,6 +167,8 @@ wallet uses for its recovery phrase.
 | Rust | 1.100.1, pinned in `rust-toolchain.toml` | The language of the workspace. |
 | Rust target `wasm32-unknown-unknown` | installed by `rust-toolchain.toml` | `ci/check-runtime.sh` builds `sc-runtime` for it, to prove the runtime still compiles to WASM. Nothing runs as WASM in phase 1. |
 | C and C++ compiler | GCC 13.3 is what the checks run with | Builds the AWS-LC code inside `aws-lc-rs`, RandomX, and the two vector generators. The LWMA-1 generator needs the 128-bit integer type of GCC and Clang. |
+| Visual Studio's C++ tools | 2026, version 18.12.1, is what GitHub's runner holds | Windows only: compiles and links what GCC does on Linux. |
+| NASM | 2.16.03, checked against its SHA-256 in `ci/install-nasm.sh` | Windows only: assembles the AWS-LC code inside `aws-lc-rs`. |
 | CMake | 3.10 or later; 4.5.1 is what the checks run with | Required by RandomX. Not needed by `aws-lc-rs`. |
 | Python 3 | any | Only to regenerate the independent test vectors. Not needed to build or test. |
 | `sha256sum` | any | `ci/check-lwma.sh` checks that the LWMA-1 reference file is unchanged. |

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/sc-primitives",
     "crates/sc-crypto",
+    "crates/sc-private-file",
     "crates/sc-pow",
     "crates/sc-runtime",
     "crates/sc-sharechain",
@@ -26,6 +27,7 @@ publish = false
 # Every entry here has a row in DEPENDENCIES.md.
 sc-primitives = { path = "crates/sc-primitives" }
 sc-crypto = { path = "crates/sc-crypto" }
+sc-private-file = { path = "crates/sc-private-file" }
 sc-runtime = { path = "crates/sc-runtime" }
 sc-pow = { path = "crates/sc-pow" }
 sc-sharechain = { path = "crates/sc-sharechain" }
@@ -71,6 +73,9 @@ tracing = "0.1"
 zeroize = "1.9.2"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "ansi"] }
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std"] }
+
+# Windows only: the access control lists of private files.
+windows-permissions = "0.2.4"
 
 # Test-only.
 ml-dsa = "=0.1.3"
