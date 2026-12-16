@@ -239,8 +239,19 @@ impl BlockIndex {
     }
 
     /// The block at `height` on the chain that ends at the block `id`.
+    ///
+    /// The index holds every ancestor of its blocks. So where it knows one
+    /// block at a height, that block is on every chain that reaches higher,
+    /// and the walk back starts there instead of at `id`.
     pub fn ancestor_at_height(&self, id: &Hash256, height: u64) -> Option<&StoredBlock> {
-        self.chain_from(id)
+        let tip = self.blocks.get(id)?;
+        let start = (height..tip.height())
+            .find_map(|above| match self.ids_at_height(above) {
+                [only] => Some(only),
+                _ => None,
+            })
+            .unwrap_or(id);
+        self.chain_from(start)
             .take_while(|block| block.height() >= height)
             .find(|block| block.height() == height)
     }

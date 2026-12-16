@@ -290,3 +290,51 @@ fn after_a_block_race_the_losing_share_returns_as_an_uncle_and_its_children_do_n
         Err(ShareError::UncleParentNotAnAncestor(on_right))
     );
 }
+
+#[test]
+fn the_ancestor_at_a_height_is_the_block_a_walk_back_finds() {
+    let mut sim = Sim::new();
+    // A chain with side branches: one that leaves and goes on for three
+    // blocks, one from that branch, one of a single block, and two tips.
+    sim.mine_blocks(12, alice().address);
+    let main: Vec<Hash256> = {
+        let best = sim.best_block();
+        let blocks = sim.chain.blocks().chain_from(&best);
+        let mut ids: Vec<Hash256> = blocks.map(|block| *block.id()).collect();
+        ids.reverse();
+        ids
+    };
+    let mut branch = |from: Hash256, length: usize| -> Vec<Hash256> {
+        let mut tip = from;
+        let mut added = Vec::new();
+        for _ in 0..length {
+            let mut block = sim.make_block(&tip, &tip, bob().address, Vec::new());
+            block.share_header.uncles = Default::default();
+            tip = sim.add_block(&block).unwrap();
+            added.push(tip);
+        }
+        added
+    };
+    let side = branch(main[4], 3);
+    branch(side[0], 2);
+    branch(main[9], 1);
+    branch(main[11], 1);
+
+    let blocks = sim.chain.blocks();
+    assert_eq!(blocks.len(), 13 + 7);
+    for block in blocks.iter() {
+        for height in 0..=block.height() + 2 {
+            let walked = blocks
+                .chain_from(block.id())
+                .find(|ancestor| ancestor.height() == height);
+            let found = blocks.ancestor_at_height(block.id(), height);
+            assert_eq!(
+                found.map(|ancestor| ancestor.id()),
+                walked.map(|ancestor| ancestor.id()),
+                "height {height} below {}",
+                block.id()
+            );
+        }
+    }
+    assert!(blocks.ancestor_at_height(&Hash256::ZERO, 0).is_none());
+}

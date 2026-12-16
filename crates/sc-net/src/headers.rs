@@ -97,10 +97,10 @@ pub fn headers_after(chain: &Chain, locator: &[Hash256], max: u16) -> Vec<Share>
         })
         .map_or(0, |block| block.height());
     let end = best.height().min(start.saturating_add(u64::from(max)));
+    let last = chain.blocks().ancestor_at_height(best.id(), end);
     let mut headers: Vec<Share> = chain
         .blocks()
-        .chain_from(best.id())
-        .skip_while(|block| block.height() > end)
+        .chain_from(last.unwrap_or(best).id())
         .take_while(|block| block.height() > start)
         .map(|block| Share {
             header: block.block().share_header.clone(),

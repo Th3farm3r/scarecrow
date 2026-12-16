@@ -2426,3 +2426,12 @@ took a chain of 6,450 blocks at about 5 blocks a second, with one core busy
 and no hash to compute. Now it asks only peers that are not ahead of it in
 blocks, as it already did for the share chain, and takes about 260 a second.
 This changes no rule of the chain and no message between nodes.
+
+### Q133. Finding a block by its height (A4, 2026-12-16)
+
+The node found the block at a height by walking back from the best block. On
+a chain of 6,450 blocks the first blocks took 4 ms each, and whoever reads the
+whole chain, as the Barn and the wallet do, pays for the square of its length.
+The index knows the blocks at each height. Where there is one only, it is on
+every chain that reaches higher, so the walk now starts there. The answer is
+the same, and a test compares the two on a chain with branches.
