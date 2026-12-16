@@ -1,0 +1,38 @@
+name: RandomX on Apple silicon
+
+# Checks whether RandomX's compiler gives right hashes on Apple silicon. No
+# release is built for macOS. Started by hand.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  randomx:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Show the machine
+        run: |
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+      - name: RandomX's own tests and benchmark, unchanged source
+        run: |
+          cmake -S crates/sc-pow/vendor/RandomX -B "$RUNNER_TEMP/randomx" -DCMAKE_BUILD_TYPE=Release -DARCH=default
+          cmake --build "$RUNNER_TEMP/randomx" --parallel
+          "$RUNNER_TEMP/randomx/randomx-tests"
+          "$RUNNER_TEMP/randomx/randomx-benchmark" --mine --jit --secure --init 3 --threads 3 --nonces 10000
+      - name: The node's RandomX tests, the slow ones too
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked --package sc-pow
+          cargo test --locked --package sc-pow --test randomx -- --ignored --nocapture
+      - name: The miner with real RandomX
+        run: cargo test --locked --package sc-node --test miner -- --ignored the_search_finds one_node_mines_a_block

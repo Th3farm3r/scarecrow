@@ -2375,3 +2375,31 @@ release notes name the version of Visual Studio.
 
 `scarecrow-release` is not in the Windows archive, because the page names
 `scarecrowd` and `scarecrow-cli` only. It can be built from source there.
+
+### Q130. RandomX's compiler on Apple silicon (A1, 2026-12-16)
+
+The finding: RandomX v1.2.3's JIT compiler gives right hashes on Apple
+silicon, as far as one machine can show. Nothing is released for macOS until
+the page rules on it.
+
+The machine was GitHub's `macos-26` runner: macOS 26.7.3 on a virtual Apple
+M1. `macos-15` was asked for as well, and GitHub had no machine free.
+`.github/workflows/apple-silicon.yml` repeats the check by hand.
+
+- RandomX's own tests pass, from the unchanged source. Three of its tests do
+  not apply to this processor and were skipped.
+- Its benchmark, with the full dataset, the compiler and `--secure`, gives the
+  same result over 10,000 hashes as on x86-64:
+  `aac101905c037428abc2b21e5a5dbf4a520c38a400448c288113b84728bffb54`.
+- The node's own RandomX tests pass. One compares the compiler with the
+  interpreter on 1,024 inputs.
+- The miner's tests with the real RandomX pass, and one mines a block.
+- Three threads of that runner made 684 hashes a second.
+
+What it does not show: newer Apple processors, a machine that is not virtual,
+and the rest of the node, whose other tests were not run on macOS.
+
+RandomX has one later fix for ARM64 that v1.2.3 lacks (pull request 366): in
+light mode the compiled code reads below the stack pointer. Its authors say
+that macOS is not affected. Linux on ARM64 can be, so a release for that
+system would need the question asked again.
