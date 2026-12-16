@@ -56,6 +56,7 @@ use libp2p::{
 };
 use sc_chain::{BlockError, Chain, ChainError, NativeRuntime, StorageError};
 use sc_crypto::{sha3_256, share_id};
+use sc_primitives::constants::DEFAULT_P2P_PORT;
 use sc_primitives::{Block, Hash256, Network, Share, Transaction};
 use sc_sharechain::{ComputedPow, KnownBlocks, PowJob, ShareError};
 use tokio::sync::mpsc;
@@ -134,9 +135,6 @@ fn is_wrong_in_every_state(error: &sc_chain::transaction_rules::AuthError) -> bo
         | AuthError::KeyMissing => false,
     }
 }
-
-/// The default port for peer-to-peer connections.
-pub const DEFAULT_P2P_PORT: u16 = 28280;
 
 /// How a node is set up.
 #[derive(Clone, Debug)]
