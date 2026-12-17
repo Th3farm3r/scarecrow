@@ -12,6 +12,10 @@
 //! The node refuses to mine to an address whose scheme the wallet cannot
 //! sign for ([`wallet_can_sign_for`]): rewards sent there could never be
 //! spent.
+//!
+//! Before the network starts, a miner that is switched on waits: no share
+//! could count yet ([`first_share_counts_at`]). It builds its dataset
+//! [`PREPARE_AHEAD_SECS`] before, and begins by itself.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,7 +25,9 @@ use std::time::{Duration, Instant};
 use sc_chain::{Template, build_template};
 use sc_net::{Clock, NodeClient};
 use sc_pow::meets_difficulty;
-use sc_primitives::constants::{MAX_BLOCK_SIZE, SCHEME_ID_ML_DSA_87};
+use sc_primitives::constants::{
+    GENESIS_TIMESTAMP, MAX_BLOCK_SIZE, SCHEME_ID_ML_DSA_87, TIMESTAMP_FUTURE_LIMIT_SECS,
+};
 use sc_primitives::{Address, Hash256, Share};
 
 use crate::miner::{Miner, MinerError};
@@ -33,6 +39,50 @@ pub const HASHES_PER_THREAD_PER_BATCH: u64 = 256;
 
 /// The span over which the hash rate is measured.
 pub const HASH_RATE_SPAN: Duration = Duration::from_secs(60);
+
+/// How long before the start a waiting miner builds its dataset, which takes
+/// about 2 GB of memory and up to a minute on a slow machine.
+pub const PREPARE_AHEAD_SECS: u64 = 180;
+
+/// How often a waiting miner looks at the clock and at its switch.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+
+/// The first moment, by the node's clock, at which a share can count.
+///
+/// The first share's time is one second after the genesis's, because a
+/// share's time follows its chain's. A node accepts a share at most
+/// [`TIMESTAMP_FUTURE_LIMIT_SECS`] ahead of its own clock.
+pub fn first_share_counts_at() -> u64 {
+    (GENESIS_TIMESTAMP + 1).saturating_sub(TIMESTAMP_FUTURE_LIMIT_SECS)
+}
+
+/// What a miner that is switched on does at the time `now`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// It waits, and holds no dataset.
+    Wait {
+        /// When it begins.
+        begins: u64,
+    },
+    /// It waits, with its dataset built.
+    Prepare {
+        /// When it begins.
+        begins: u64,
+    },
+    /// It mines.
+    Mine,
+}
+
+/// What a miner does at `now`, when shares count from `begins` on.
+pub fn moment(now: u64, begins: u64) -> Moment {
+    if now >= begins {
+        Moment::Mine
+    } else if now.saturating_add(PREPARE_AHEAD_SECS) >= begins {
+        Moment::Prepare { begins }
+    } else {
+        Moment::Wait { begins }
+    }
+}
 
 /// Whether the wallet can sign for an address: only ML-DSA-87 addresses.
 /// The treasury's scheme, 0x00, and unknown schemes cannot sign.
@@ -49,11 +99,19 @@ pub struct MiningStats {
     pub shares: AtomicU64,
     /// Blocks found.
     pub blocks: AtomicU64,
+    /// While the miner waits for the network to start: when it begins, as
+    /// a Unix time. Zero while it does not wait.
+    pub begins_at: AtomicU64,
     /// The hash count at moments over the last [`HASH_RATE_SPAN`].
     samples: Mutex<VecDeque<(Instant, u64)>>,
 }
 
 impl MiningStats {
+    /// When a miner that waits for the network's start begins.
+    pub fn begins(&self) -> Option<u64> {
+        Some(self.begins_at.load(Ordering::Relaxed)).filter(|at| *at != 0)
+    }
+
     fn add_hashes(&self, count: u64) {
         let total = self.hashes.fetch_add(count, Ordering::Relaxed) + count;
         let now = Instant::now();
@@ -137,6 +195,22 @@ pub fn run(
     }
     let mut miner = Miner::new(threads).map_err(MiningError::Miner)?;
     let batch = HASHES_PER_THREAD_PER_BATCH * threads as u64;
+    if !wait_for_start(clock.as_ref(), first_share_counts_at(), stop, stats, |_| {
+        // The dataset for the genesis's key, which the first shares use.
+        let template = node
+            .call(move |node| {
+                build_template(node.chain(), address, GENESIS_TIMESTAMP + 1, Vec::new())
+            })
+            .ok_or(MiningError::NodeStopped)?;
+        let key = template
+            .map_err(|error| MiningError::Miner(MinerError::Template(error)))?
+            .randomx_key;
+        miner
+            .prepare(&key)
+            .map_err(|error| MiningError::Miner(MinerError::Randomx(error)))
+    })? {
+        return Ok(());
+    }
     while !stop.load(Ordering::Relaxed) {
         let now = clock.now();
         let (template, basis) = node
@@ -235,6 +309,47 @@ pub fn run(
     Ok(())
 }
 
+/// Waits until shares count from `begins` on, while `stop` is not set. Calls
+/// `prepare` once, [`PREPARE_AHEAD_SECS`] before. Returns whether to mine:
+/// false if the miner was switched off meanwhile.
+pub fn wait_for_start(
+    clock: &dyn Clock,
+    begins: u64,
+    stop: &AtomicBool,
+    stats: &MiningStats,
+    mut prepare: impl FnMut(u64) -> Result<(), MiningError>,
+) -> Result<bool, MiningError> {
+    let mut prepared = false;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            stats.begins_at.store(0, Ordering::Relaxed);
+            return Ok(false);
+        }
+        match moment(clock.now(), begins) {
+            Moment::Mine => {
+                if stats.begins().is_some() {
+                    tracing::info!("the network has started: mining begins");
+                }
+                stats.begins_at.store(0, Ordering::Relaxed);
+                return Ok(true);
+            }
+            Moment::Prepare { .. } if !prepared => {
+                stats.begins_at.store(begins, Ordering::Relaxed);
+                tracing::info!("the network starts soon: building the dataset");
+                prepare(begins)?;
+                prepared = true;
+            }
+            Moment::Wait { .. } | Moment::Prepare { .. } => {
+                if stats.begins().is_none() {
+                    tracing::info!(begins, "mining waits for the network to start");
+                }
+                stats.begins_at.store(begins, Ordering::Relaxed);
+                std::thread::sleep(LOOK_EVERY);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +368,98 @@ mod tests {
             address.scheme_id = other;
             assert!(!wallet_can_sign_for(&address));
         }
+    }
+
+    struct At(AtomicU64);
+
+    impl Clock for At {
+        fn now(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn the_first_share_counts_59_seconds_before_the_genesis() {
+        assert_eq!(first_share_counts_at(), GENESIS_TIMESTAMP - 59);
+        let begins = 10_000;
+        assert_eq!(moment(begins - 181, begins), Moment::Wait { begins });
+        assert_eq!(moment(begins - 180, begins), Moment::Prepare { begins });
+        assert_eq!(moment(begins - 1, begins), Moment::Prepare { begins });
+        assert_eq!(moment(begins, begins), Moment::Mine);
+        assert_eq!(moment(begins + 86_400, begins), Moment::Mine);
+    }
+
+    #[test]
+    fn a_miner_that_waits_prepares_once_and_begins_at_the_second() {
+        let begins = 10_000;
+        let clock = Arc::new(At(AtomicU64::new(begins - 3_600)));
+        let (stop, stats) = (AtomicBool::new(false), Arc::new(MiningStats::default()));
+        let prepared = Arc::new(Mutex::new(Vec::new()));
+        let result = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                wait_for_start(clock.as_ref(), begins, &stop, &stats, |at| {
+                    prepared.lock().unwrap().push(clock.now().min(at));
+                    Ok(())
+                })
+            });
+            let until = |what: &str, done: &dyn Fn() -> bool| {
+                let start = Instant::now();
+                while !done() {
+                    assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            until("it says when it begins", &|| stats.begins() == Some(begins));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                prepared.lock().unwrap().is_empty(),
+                "no dataset an hour before"
+            );
+            clock.0.store(begins - 180, Ordering::SeqCst);
+            until("the dataset", &|| prepared.lock().unwrap().len() == 1);
+            clock.0.store(begins - 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!waiting.is_finished(), "one second early");
+            assert_eq!(stats.begins(), Some(begins));
+            clock.0.store(begins, Ordering::SeqCst);
+            waiting.join().unwrap()
+        });
+        assert!(result.unwrap());
+        assert_eq!(*prepared.lock().unwrap(), vec![begins - 180]);
+        assert_eq!(stats.begins(), None);
+        assert_eq!(stats.hashes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn after_the_start_a_miner_does_not_wait_at_all() {
+        let clock = At(AtomicU64::new(GENESIS_TIMESTAMP + 1));
+        let (stop, stats) = (AtomicBool::new(false), MiningStats::default());
+        let started = Instant::now();
+        let go = wait_for_start(&clock, first_share_counts_at(), &stop, &stats, |_| {
+            panic!("nothing to prepare ahead")
+        });
+        assert!(go.unwrap());
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(stats.begins(), None);
+    }
+
+    #[test]
+    fn a_miner_switched_off_while_it_waits_ends_at_once() {
+        let begins = 10_000;
+        let clock = At(AtomicU64::new(begins - 60));
+        let (stop, stats) = (AtomicBool::new(false), MiningStats::default());
+        let ended = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| wait_for_start(&clock, begins, &stop, &stats, |_| Ok(())));
+            std::thread::sleep(Duration::from_millis(250));
+            assert_eq!(stats.begins(), Some(begins));
+            let switched = Instant::now();
+            stop.store(true, Ordering::Relaxed);
+            let result = waiting.join().unwrap();
+            (result, switched.elapsed())
+        });
+        assert!(!ended.0.unwrap());
+        assert!(ended.1 < Duration::from_millis(500), "{:?}", ended.1);
+        assert_eq!(stats.begins(), None);
     }
 
     #[test]

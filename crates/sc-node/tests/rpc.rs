@@ -308,6 +308,7 @@ fn mining_is_switched_while_the_node_runs() {
     assert_eq!(status["address"], alice);
     assert_eq!(status["threads"], 1);
     assert_eq!(status["error"], Value::Null);
+    assert_eq!(status["begins_at"], Value::Null);
     // Alice mined every share of the window, so the estimate is the pool.
     let window = served.ok("get_share_window", vec![]);
     assert_eq!(
@@ -399,6 +400,62 @@ fn start_mining_runs_the_real_miner() {
         wait_until(30, "the miner's end", || !mining.holds_memory());
         assert_eq!(mining.state().error, None);
     }
+}
+
+/// Before the network starts, the real miner waits, says until when, and
+/// computes nothing. Switched off it ends at once; switched on again it waits
+/// again.
+#[test]
+fn the_miner_waits_for_the_network_to_start() {
+    use sc_node::mining::first_share_counts_at;
+    use sc_primitives::constants::GENESIS_TIMESTAMP;
+    let net = Net::start_at(1, TestClock::at(GENESIS_TIMESTAMP - 3 * 3_600));
+    let mining = MiningControl::new(net.node(0).client(), net.clock.clone());
+    let served = Served::with_miner(&net, 0, cookie("waits"), mining.clone());
+    let alice = text(&net, &ALICE);
+    for _ in 0..2 {
+        served.ok("start_mining", vec![alice.clone().into(), 2.into()]);
+        wait_until(10, "it waits", || {
+            served.ok("get_mining_status", vec![])["begins_at"] == first_share_counts_at()
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        let status = served.ok("get_mining_status", vec![]);
+        assert_eq!(status["mining"], true);
+        assert_eq!(status["hash_rate"], 0);
+        assert_eq!(status["error"], Value::Null);
+        let stats = mining.state().running.unwrap().stats;
+        assert_eq!(stats.hashes.load(Ordering::Relaxed), 0);
+        let switched = std::time::Instant::now();
+        assert_eq!(served.ok("stop_mining", vec![])["begins_at"], Value::Null);
+        wait_until(2, "it ends at once", || !mining.holds_memory());
+        assert!(switched.elapsed() < Duration::from_secs(1));
+    }
+}
+
+/// The waiting real miner builds its dataset shortly before the start, and
+/// begins at the start's second.
+#[test]
+#[ignore = "builds the 2 GB dataset; ci/check.sh runs it"]
+fn the_waiting_miner_begins_at_the_start() {
+    use sc_node::mining::first_share_counts_at;
+    let begins = first_share_counts_at();
+    let net = Net::start_at(1, TestClock::at(begins - 10));
+    let mining = MiningControl::new(net.node(0).client(), net.clock.clone());
+    mining.start(*ALICE, 2).unwrap();
+    let stats = mining.state().running.unwrap().stats;
+    wait_until(10, "it waits", || stats.begins() == Some(begins));
+    std::thread::sleep(Duration::from_secs(20));
+    assert_eq!(stats.hashes.load(Ordering::Relaxed), 0, "nothing before");
+    net.clock.advance(10);
+    wait_until(120, "the first share, which the node takes", || {
+        assert_eq!(mining.state().error, None);
+        stats.shares.load(Ordering::Relaxed) + stats.blocks.load(Ordering::Relaxed) > 0
+    });
+    assert_eq!(stats.begins(), None);
+    // The node took it. The test network checks proof of work with a
+    // stand-in, so a share of real RandomX goes no further.
+    mining.stop();
+    wait_until(30, "the miner's end", || !mining.holds_memory());
 }
 
 /// A node whose data directory holds a chain of 5,762 blocks mined by

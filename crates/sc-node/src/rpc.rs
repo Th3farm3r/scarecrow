@@ -327,6 +327,9 @@ pub struct MiningStatus {
     pub estimated_next_block_payout: Amount,
     /// Why the miner ended, if it did so by itself.
     pub error: Option<String>,
+    /// While the miner waits for the network to start: when it begins, as
+    /// a Unix time. It computes nothing until then.
+    pub begins_at: Option<u64>,
 }
 
 /// The answer to `get_transaction`.
@@ -799,6 +802,7 @@ pub fn mining_status(node: &Node, state: MiningState) -> Result<MiningStatus, Er
             blocks_found: 0,
             estimated_next_block_payout: Amount(0),
             error: state.error,
+            begins_at: None,
         });
     };
     let chain = node.chain();
@@ -817,6 +821,7 @@ pub fn mining_status(node: &Node, state: MiningState) -> Result<MiningStatus, Er
         blocks_found: mining.stats.blocks.load(ordering),
         estimated_next_block_payout: Amount(estimate),
         error: None,
+        begins_at: mining.stats.begins(),
     })
 }
 

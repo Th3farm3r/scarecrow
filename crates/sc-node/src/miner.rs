@@ -119,7 +119,7 @@ impl Miner {
     }
 
     /// Makes the machines for `key` ready, unless they already are.
-    fn prepare(&mut self, key: &Hash256) -> Result<(), RandomxError> {
+    pub fn prepare(&mut self, key: &Hash256) -> Result<(), RandomxError> {
         if self.key.as_ref() == Some(key) {
             return Ok(());
         }
