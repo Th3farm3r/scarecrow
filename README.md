@@ -129,7 +129,9 @@ default half the cores. Rewards go to `--address`, which must be an address
 the wallet can sign for. They unlock after the lock period, and can be spent
 from the block after the one that unlocks them: `scarecrow-cli balance` shows
 both heights. The RPC's `start_mining` and `stop_mining` switch the miner while
-the node runs.
+the node runs. Before the network starts, a miner that is switched on
+waits: it computes nothing, builds its dataset three minutes ahead, and
+begins once a share can count, 59 seconds before the genesis time.
 
 ### RPC
 
@@ -170,7 +172,7 @@ IP address.
 | `get_transaction` | transaction ID | Whether it is in the pool, in a block, or unknown |
 | `get_pool` | page, from 0 (default 0) | Up to 500 transactions of the pool, the highest fee per byte first: ID, sender, recipient, amount, fee and size. Also how many there are, and how many pages |
 | `submit_transaction` | Borsh encoding in hex | The transaction ID. Local address only |
-| `get_mining_status` | | Hash rate, shares and blocks found, estimated payout, and why the miner ended if it failed. Local address only |
+| `get_mining_status` | | Hash rate, shares and blocks found, estimated payout, why the miner ended if it failed, and `begins_at` while it waits for the network to start. Local address only |
 | `start_mining` | address, threads | Mines to the address, in place of any other miner of the node, and returns the mining status. Local address only |
 | `stop_mining` | | Stops mining, and returns the mining status. Local address only |
 | `subscribe` | | Over WebSocket: new shares, new blocks and best-chain changes |
