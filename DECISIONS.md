@@ -2521,3 +2521,17 @@ Default: the gossip topics and the sync protocol name the first 8 bytes of the
 genesis ID after the chain ID. A peer that does not speak the sync protocol is
 dropped at once, as before, and dialled again less and less often. No message,
 rule or stored data changes.
+
+### Q138. The port a node dials from (2026-12-17)
+
+libp2p dials from the port that the node listens on. When such a connection
+closes, the system blocks that pair of ports for up to some minutes. Linux
+answers the next dial with an error on which libp2p takes another port. Windows
+answers with a different one, and the dial fails. Twice on GitHub's Windows
+machines, local nodes did not find each other again within 30 and 60 seconds. A
+Windows node whose connection to a seed ends would wait in the same way.
+
+Default: every dial leaves from a port the system picks. A node that listens on
+a named address, such as the seeds, did so already. The handshake carries the
+listening port, so no peer needs to read it from the connection. Libp2p shares
+the port to get through home routers, which this node does not try.

@@ -7,6 +7,12 @@
 //! every `--listen` names an address, this transport binds each connection
 //! it dials to that address before connecting, and dials no address family
 //! it has no address in. If the address cannot be bound, the dial fails.
+//!
+//! Every connection is dialed from a port the system picks, never from the
+//! one the node listens on. After a connection closes, its pair of ports is
+//! blocked for minutes. On Windows a dial from the listening port to the same
+//! peer then fails until that time is over. The handshake says which port a
+//! node listens on, so nothing needs the two to be the same.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -15,7 +21,7 @@ use std::task::{Context, Poll};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use libp2p::core::transport::{DialOpts, ListenerId, TransportError, TransportEvent};
+use libp2p::core::transport::{DialOpts, ListenerId, PortUse, TransportError, TransportEvent};
 use libp2p::multiaddr::Protocol;
 use libp2p::tcp::tokio::{TcpStream, Transport as Tcp};
 use libp2p::{Multiaddr, Transport};
@@ -134,7 +140,13 @@ impl Transport for TcpFromListenAddress {
             return Err(TransportError::MultiaddrNotSupported(address));
         };
         match source_for(&self.listen, target.ip()) {
-            Source::Any => Ok(self.tcp.dial(address, options)?.boxed()),
+            Source::Any => {
+                let options = DialOpts {
+                    port_use: PortUse::New,
+                    ..options
+                };
+                Ok(self.tcp.dial(address, options)?.boxed())
+            }
             Source::From(ip) => Ok(connect_from(ip, target).boxed()),
             Source::Nowhere => Err(TransportError::MultiaddrNotSupported(address)),
         }
@@ -183,6 +195,71 @@ mod tests {
             assert_eq!(source(&["127.0.0.1"], target), Source::Any);
         }
         assert_eq!(source(&["192.0.2.1"], "127.0.0.1"), Source::Any);
+    }
+
+    /// Listens with `transport`, dials a peer, closes, and dials it again at
+    /// once. Returns the listening port, and for each dial the port it came
+    /// from or its error.
+    async fn dial_close_and_dial_again<T>(
+        mut transport: T,
+    ) -> (u16, Vec<Result<u16, io::ErrorKind>>)
+    where
+        T: Transport<Output = TcpStream, Error = io::Error> + Unpin,
+        T::Dial: Send,
+    {
+        use futures::AsyncWriteExt;
+        transport
+            .listen_on(ListenerId::next(), "/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let own = loop {
+            let next = std::future::poll_fn(|cx| Pin::new(&mut transport).poll(cx));
+            if let TransportEvent::NewAddress { listen_addr, .. } = next.await {
+                break socket_address(&listen_addr).unwrap().port();
+            }
+        };
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let address: Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap();
+        let mut from = Vec::new();
+        for _ in 0..3 {
+            let options = DialOpts {
+                role: libp2p::core::Endpoint::Dialer,
+                port_use: PortUse::Reuse,
+            };
+            match transport.dial(address.clone(), options).unwrap().await {
+                Ok(mut stream) => {
+                    let (accepted, seen) = peer.accept().await.unwrap();
+                    from.push(Ok(seen.port()));
+                    // The side that closes first keeps the ports blocked.
+                    stream.close().await.unwrap();
+                    accepted.readable().await.unwrap();
+                    assert_eq!(accepted.try_read(&mut [0; 8]).unwrap(), 0);
+                }
+                Err(error) => from.push(Err(error.kind())),
+            }
+        }
+        (own, from)
+    }
+
+    #[tokio::test]
+    async fn a_peer_can_be_dialed_again_at_once() {
+        let listen = ["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        let ours = TcpFromListenAddress::new(libp2p::tcp::Config::default(), &listen);
+        let (own, from) = dial_close_and_dial_again(ours).await;
+        assert!(
+            from.iter().all(|port| port.is_ok_and(|port| port != own)),
+            "{from:?}"
+        );
+    }
+
+    /// Why the node does not dial from the port it listens on.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_refuses_a_second_dial_from_the_listening_port() {
+        let tcp = Tcp::new(libp2p::tcp::Config::default());
+        let (own, from) = dial_close_and_dial_again(tcp).await;
+        assert_eq!(from[0], Ok(own));
+        assert!(from[1].is_err(), "{from:?}");
     }
 
     /// Linux answers on all of 127.0.0.0/8, so one machine shows the source
