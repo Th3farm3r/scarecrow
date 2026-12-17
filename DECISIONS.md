@@ -2420,9 +2420,9 @@ node now names the address and the reason.
 
 Two nodes of one user are another case. On Linux and macOS, libp2p shares the
 port between them, and both start. Each then gets some of the connections from
-outside. Default: this stays as it is. Nothing breaks, and the sharing is what
-lets the node's own connections leave from its port, which helps it to be
-reached behind a router.
+outside. Default: this stays as it is. Nothing breaks. The sharing also let the
+node's own connections leave from its port, a small help to be reached behind a
+router, which Q138 gives up.
 
 ### Q132. A node far behind does not ask for the newest shares (A4, 2026-12-16)
 
@@ -2534,4 +2534,5 @@ Windows node whose connection to a seed ends would wait in the same way.
 Default: every dial leaves from a port the system picks. A node that listens on
 a named address, such as the seeds, did so already. The handshake carries the
 listening port, so no peer needs to read it from the connection. Libp2p shares
-the port to get through home routers, which this node does not try.
+the port to get through home routers, which this node does not try. Only the port
+is left to the system, never the address: what Q117 says still holds.
