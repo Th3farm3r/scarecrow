@@ -1,6 +1,8 @@
 #!/bin/sh
-# Fails if `unsafe` is used as code outside the RandomX binding, which is
-# crates/sc-pow/src/randomx, or if a crate other than sc-pow does not forbid it.
+# Fails if `unsafe` is used as code outside its two places, or if a crate does
+# not forbid it. The places are the RandomX binding, crates/sc-pow/src/randomx,
+# and the calls that make a file private on Windows,
+# crates/sc-private-file/src/windows.rs.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -9,9 +11,10 @@ status=0
 # The lint name `unsafe_code` and comment lines are not uses of the keyword.
 hits=$(grep -rnw --include='*.rs' 'unsafe' crates \
     | grep -v '^crates/sc-pow/' \
+    | grep -v '^crates/sc-private-file/src/windows.rs:' \
     | grep -v -E '^[^:]+:[0-9]+:[[:space:]]*//' || true)
 if [ -n "$hits" ]; then
-    echo "unsafe found outside crates/sc-pow:"
+    echo "unsafe found outside its two places:"
     echo "$hits"
     status=1
 fi
@@ -26,19 +29,25 @@ if [ -n "$hits" ]; then
     echo "$hits"
     status=1
 fi
-if ! grep -q '^#!\[deny(unsafe_code)\]' crates/sc-pow/src/lib.rs; then
-    echo "crates/sc-pow/src/lib.rs does not deny unsafe_code"
-    status=1
-fi
-if [ "$(grep -c 'allow(unsafe_code)' crates/sc-pow/src/lib.rs)" -ne 1 ] \
-    || grep -rn 'allow(unsafe_code)' crates --include='*.rs' | grep -v '^crates/sc-pow/src/lib.rs:' | grep -v '^crates/sc-pow/vendor/' | grep -q .; then
-    echo "unsafe_code may be allowed once, on the randomx module of sc-pow"
+for root in crates/sc-pow/src/lib.rs crates/sc-private-file/src/lib.rs; do
+    if ! grep -q '^#!\[deny(unsafe_code)\]' "$root"; then
+        echo "$root does not deny unsafe_code"
+        status=1
+    fi
+    if [ "$(grep -c 'allow(unsafe_code)' "$root")" -ne 1 ]; then
+        echo "$root must allow unsafe_code once, on the module that needs it"
+        status=1
+    fi
+done
+if grep -rn 'allow(unsafe_code)' crates --include='*.rs' \
+    | grep -v -E '^crates/(sc-pow|sc-private-file)/src/lib.rs:' | grep -v '^crates/sc-pow/vendor/' | grep -q .; then
+    echo "unsafe_code is allowed outside sc-pow and sc-private-file"
     status=1
 fi
 
 for root in crates/*/src/lib.rs crates/*/src/main.rs; do
     [ -f "$root" ] || continue
-    case "$root" in crates/sc-pow/*) continue ;; esac
+    case "$root" in crates/sc-pow/* | crates/sc-private-file/*) continue ;; esac
     if ! grep -q '^#!\[forbid(unsafe_code)\]' "$root"; then
         echo "$root does not forbid unsafe_code"
         status=1

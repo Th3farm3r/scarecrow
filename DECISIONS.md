@@ -227,6 +227,9 @@ Every crate except `sc-pow` carries `#![forbid(unsafe_code)]`. `sc-pow` denies
 it at the crate root and will allow it on the one FFI module. `ci/check.sh`
 fails if the word appears as code anywhere else.
 
+Since 2026-12-17 there is a second place, the Windows module of
+`sc-private-file` (Q127).
+
 ### D3. No floating point
 
 Clippy's `float_arithmetic` and `float_cmp` lints are denied across the
@@ -2347,9 +2350,10 @@ The page asks for an access control list on the key file. Defaults:
   group of administrators the owner of what an administrator creates.
 - The RPC token gets the same list. It now lets its holder redirect the
   mining rewards.
-- The calls come from the `windows-permissions` library. Windows' own library
-  for Rust needs `unsafe`, which only the RandomX binding may use. Its last
-  release is from 2021.
+- The calls come from `windows-sys`, Microsoft's own library, since 2026-12-17
+  (ruling). Before, they came from `windows-permissions`, whose last release is
+  from 2021. `windows-sys` needs `unsafe`, so one module of `sc-private-file`
+  may use it: six calls, each with its reason beside it.
 - The test reads the list back with Windows' own `icacls`.
 
 ### Q128. What the Windows build needed (A1, 2026-12-15)
