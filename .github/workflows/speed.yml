@@ -1,0 +1,45 @@
+name: Speed of the chain
+
+# How long a chain of blocks takes to make and to store on each system, with
+# the stand-in for RandomX. Started by hand.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  speed:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install NASM, which AWS-LC's Windows code is written for
+        if: runner.os == 'Windows'
+        run: ci/install-nasm.sh
+      - name: What Windows Defender watches
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, AMServiceEnabled, OnAccessProtectionEnabled
+          Get-MpPreference | Format-List ExclusionPath, DisableRealtimeMonitoring
+      - name: Build
+        run: cargo test --locked -p sc-chain --test speed --no-run
+      - name: On the system's disk
+        run: cargo test --locked -p sc-chain --test speed -- --ignored --nocapture --test-threads 1
+      - name: On the other disk
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: cargo test --locked -p sc-chain --test speed -- --ignored --nocapture --test-threads 1 b_one
