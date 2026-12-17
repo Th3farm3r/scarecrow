@@ -34,6 +34,28 @@ jobs:
         run: |
           Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, AMServiceEnabled, OnAccessProtectionEnabled
           Get-MpPreference | Format-List ExclusionPath, DisableRealtimeMonitoring
+      - name: What the disks can do
+        # A block is about 45 pages written all over the file and 4 flushes.
+        run: |
+          cat > "$RUNNER_TEMP/disk.py" <<'END'
+          import os, random, sys, time
+          PAGES = 4096
+          for folder in sys.argv[1:]:
+              path = os.path.join(folder, "pages.bin")
+              with open(path, "w+b", buffering=0) as file:
+                  file.write(os.urandom(4096) * PAGES)
+                  os.fsync(file.fileno())
+                  for pages in (1, 11, 45):
+                      start = time.perf_counter()
+                      for _ in range(100):
+                          for _ in range(pages):
+                              file.seek(4096 * random.randrange(PAGES))
+                              file.write(os.urandom(4096))
+                          os.fsync(file.fileno())
+                      print(f"{folder}: {(time.perf_counter() - start) * 10:.2f} ms for {pages} pages and a flush")
+              os.remove(path)
+          END
+          python "$RUNNER_TEMP/disk.py" "${TEMP:-/tmp}" "$RUNNER_TEMP"
       - name: Build
         run: cargo test --locked -p sc-chain --test speed --no-run
       - name: On the system's disk
@@ -42,4 +64,4 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --locked -p sc-chain --test speed -- --ignored --nocapture --test-threads 1 b_one
+        run: cargo test --locked -p sc-chain --test speed -- --ignored --nocapture --test-threads 1 on_disk
