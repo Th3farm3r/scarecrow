@@ -69,7 +69,7 @@ fn the_genesis_timestamp_is_the_start_of_the_network() {
 fn the_genesis_note_is_short_text() {
     assert_eq!(
         GENESIS_NOTE,
-        b"Scarecrow test network, phase 1. Bitcoin 980558 00000000000000000000b42a5caed9ba9a5755844c9ef88f133b387f09a49a88."
+        b"Scarecrow final rehearsal. This is not the test network. Bitcoin 980558 00000000000000000000b42a5caed9ba9a5755844c9ef88f133b387f09a49a88."
     );
     assert!(GENESIS_NOTE.is_ascii());
 }

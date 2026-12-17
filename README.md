@@ -1,5 +1,9 @@
 # Scarecrow
 
+> **The test network has not started.** This code holds a release candidate for a
+> final rehearsal, whose chain is thrown away after a day. The start will be
+> announced on <https://donotbuystraw.com> at least three days ahead.
+
 Scarecrow is an experimental proof-of-work blockchain. This repository holds
 phase 1: a public test network with RandomX mining, a built-in share-chain pool
 and post-quantum accounts signed with ML-DSA-87.
