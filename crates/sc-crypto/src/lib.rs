@@ -10,7 +10,7 @@ pub mod address;
 pub mod hash;
 pub mod id;
 pub mod merkle;
-pub mod ml_dsa_44;
+pub mod ml_dsa_87;
 pub mod scheme;
 
 pub use address::{

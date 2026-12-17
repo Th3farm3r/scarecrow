@@ -3,7 +3,7 @@
 //! These decide what a transfer does. The rules that decide who may act are
 //! the host's, in `sc-chain`.
 
-use sc_primitives::constants::SCHEME_ID_ML_DSA_44;
+use sc_primitives::constants::SCHEME_ID_ML_DSA_87;
 
 use crate::interface::{Rejection, TransferInput};
 
@@ -28,10 +28,10 @@ pub fn fee_covers_encoded_size(input: &TransferInput<'_>) -> Result<(), Rejectio
     Ok(())
 }
 
-/// Rule: the recipient is a scheme 0x01 address, or the treasury address.
+/// Rule: the recipient is a scheme 0x03 address, or the treasury address.
 pub fn recipient_is_allowed(input: &TransferInput<'_>) -> Result<(), Rejection> {
     let recipient = &input.body.recipient;
-    if recipient.scheme_id == SCHEME_ID_ML_DSA_44 || *recipient == input.settings.treasury_address {
+    if recipient.scheme_id == SCHEME_ID_ML_DSA_87 || *recipient == input.settings.treasury_address {
         return Ok(());
     }
     Err(Rejection::RecipientNotAllowed)

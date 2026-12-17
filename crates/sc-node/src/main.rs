@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn the_miner_options_are_read() {
-        let address = test_address(sc_primitives::constants::SCHEME_ID_ML_DSA_44);
+        let address = test_address(sc_primitives::constants::SCHEME_ID_ML_DSA_87);
         let options = parse(args(&["--mine", "--address", &address, "--threads", "3"])).unwrap();
         assert!(options.mine);
         assert_eq!(options.threads, Some(3));
@@ -464,7 +464,7 @@ mod tests {
     #[test]
     fn mining_needs_an_address_and_miner_options_need_mining() {
         assert!(parse(args(&["--mine"])).is_err());
-        let address = test_address(sc_primitives::constants::SCHEME_ID_ML_DSA_44);
+        let address = test_address(sc_primitives::constants::SCHEME_ID_ML_DSA_87);
         assert!(parse(args(&["--address", &address])).is_err());
         assert!(parse(args(&["--threads", "2"])).is_err());
         assert!(parse(args(&["--mine", "--address", &address, "--threads", "0"])).is_err());
@@ -475,7 +475,9 @@ mod tests {
         let treasury = sc_crypto::encode_address(Network::Testnet, &sc_crypto::treasury_address());
         let error = mistake(&["--mine", "--address", &treasury]);
         assert!(error.contains("cannot sign"), "{error}");
-        assert!(parse(args(&["--mine", "--address", &test_address(0x02)])).is_err());
+        for other in [0x01, 0x02] {
+            assert!(parse(args(&["--mine", "--address", &test_address(other)])).is_err());
+        }
     }
 
     #[test]

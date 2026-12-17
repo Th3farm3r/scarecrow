@@ -6,7 +6,9 @@ use sc_chain::{
 use sc_primitives::Network;
 use sc_wallet::keys::wallet_key;
 use sc_wallet::phrase::Entropy;
-use sc_wallet::transfer::{AmountError, format_straw, minimum_fee, parse_straw, signed_transfer};
+use sc_wallet::transfer::{
+    AmountError, can_receive, format_straw, minimum_fee, parse_straw, signed_transfer,
+};
 
 #[test]
 fn amounts_are_read_in_straw_down_to_the_wisp() {
@@ -98,4 +100,24 @@ fn a_signed_transfer_is_valid_and_pays_the_smallest_fee() {
     )
     .unwrap();
     assert_eq!(state.balance(&recipient), 200_000_000);
+}
+
+#[test]
+fn a_transfer_has_the_size_and_fee_the_documentation_names() {
+    // A first send is 7,324 bytes, with the 2,592-byte public key and the
+    // 4,627-byte signature. Later ones are 4,728 bytes.
+    assert_eq!(format_straw(minimum_fee(true)), "0.007324");
+    assert_eq!(format_straw(minimum_fee(false)), "0.004728");
+}
+
+#[test]
+fn only_an_address_the_chain_accepts_can_receive() {
+    let mut address = wallet_key(&Entropy::from_bytes([5; 32]), 0).address;
+    assert!(can_receive(&address));
+    assert!(can_receive(&sc_crypto::treasury_address()));
+    // 0x01 was ML-DSA-44.
+    for other in [0x00, 0x01, 0x02] {
+        address.scheme_id = other;
+        assert!(!can_receive(&address));
+    }
 }

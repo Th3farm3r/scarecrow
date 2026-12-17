@@ -13,7 +13,7 @@ import hmac
 import json
 import sys
 
-SALT = b"scarecrow/wallet/v1"
+SALT = b"scarecrow/wallet/v2"
 INDICES = [0, 1, 2, 255, 256, 4294967295]
 
 

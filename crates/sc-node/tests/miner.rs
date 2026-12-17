@@ -44,7 +44,7 @@ fn miner_address(position: u64) -> Address {
         _ => 0xC3,
     };
     Address {
-        scheme_id: 1,
+        scheme_id: 3,
         key_hash: [who; 32],
     }
 }

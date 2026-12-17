@@ -3,7 +3,7 @@
 use std::fmt;
 
 use sc_primitives::constants::{
-    CHAIN_ID_TESTNET, FEE_RATE_WISPS_PER_BYTE, ML_DSA_44_SIGNATURE_LEN, SCHEME_ID_ML_DSA_44,
+    CHAIN_ID_TESTNET, FEE_RATE_WISPS_PER_BYTE, ML_DSA_87_SIGNATURE_LEN, SCHEME_ID_ML_DSA_87,
     TRANSACTION_SIGNATURE_CONTEXT, TRANSACTION_VERSION, WISPS_PER_STRAW,
 };
 use sc_primitives::{Address, Transaction, TransactionBody, Wisps};
@@ -95,13 +95,20 @@ pub fn format_straw(wisps: Wisps) -> String {
     format!("{whole}.{}", digits.trim_end_matches('0'))
 }
 
+/// Whether the chain lets an address receive a transfer: an ML-DSA-87
+/// address, or the treasury's. An address from before the move to ML-DSA-87
+/// is well formed, so only this tells its owner that it is of no use.
+pub fn can_receive(address: &Address) -> bool {
+    address.scheme_id == SCHEME_ID_ML_DSA_87 || *address == sc_crypto::treasury_address()
+}
+
 /// The size of a signed transfer, which sets its fee. It depends only on
 /// whether the transfer carries the sender's public key: every other field
-/// has a fixed size, and so has an ML-DSA-44 signature.
+/// has a fixed size, and so has an ML-DSA-87 signature.
 fn encoded_size(body: &TransactionBody) -> usize {
     let placeholder = Transaction {
         body: body.clone(),
-        signature: vec![0; ML_DSA_44_SIGNATURE_LEN],
+        signature: vec![0; ML_DSA_87_SIGNATURE_LEN],
     };
     sc_primitives::encode(&placeholder).len()
 }
@@ -111,20 +118,20 @@ pub fn minimum_fee(carries_key: bool) -> Wisps {
     let body = TransactionBody {
         version: TRANSACTION_VERSION,
         chain_id: CHAIN_ID_TESTNET,
-        scheme_id: SCHEME_ID_ML_DSA_44,
+        scheme_id: SCHEME_ID_ML_DSA_87,
         sender: Address {
-            scheme_id: SCHEME_ID_ML_DSA_44,
+            scheme_id: SCHEME_ID_ML_DSA_87,
             key_hash: [0; 32],
         },
         nonce: 0,
         recipient: Address {
-            scheme_id: SCHEME_ID_ML_DSA_44,
+            scheme_id: SCHEME_ID_ML_DSA_87,
             key_hash: [0; 32],
         },
         amount: 0,
         fee: 0,
         public_key: carries_key
-            .then(|| vec![0; sc_primitives::constants::ML_DSA_44_PUBLIC_KEY_LEN]),
+            .then(|| vec![0; sc_primitives::constants::ML_DSA_87_PUBLIC_KEY_LEN]),
     };
     encoded_size(&body) as Wisps * FEE_RATE_WISPS_PER_BYTE
 }
@@ -142,7 +149,7 @@ pub fn signed_transfer(
     let body = TransactionBody {
         version: TRANSACTION_VERSION,
         chain_id: CHAIN_ID_TESTNET,
-        scheme_id: SCHEME_ID_ML_DSA_44,
+        scheme_id: SCHEME_ID_ML_DSA_87,
         sender: key.address,
         nonce,
         recipient,

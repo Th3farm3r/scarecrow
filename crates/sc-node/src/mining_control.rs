@@ -184,11 +184,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const ALICE: Address = Address {
-        scheme_id: 1,
+        scheme_id: 3,
         key_hash: [1; 32],
     };
     const BOB: Address = Address {
-        scheme_id: 1,
+        scheme_id: 3,
         key_hash: [2; 32],
     };
 

@@ -4,17 +4,17 @@ Fixtures for the tests of `sc-crypto`. None of them is used outside tests.
 
 | File | Source | Licence |
 | --- | --- | --- |
-| `acvp_ml_dsa_44_keygen.json` | NIST ACVP-Server repository on GitHub (`usnistgov/ACVP-Server`), file `gen-val/json-files/ML-DSA-keyGen-FIPS204/internalProjection.json`, commit `c719d09b` | NIST software notice, below |
-| `acvp_ml_dsa_44_sigver.json` | The same repository and commit, file `gen-val/json-files/ML-DSA-sigVer-FIPS204/internalProjection.json` | NIST software notice, below |
-| `wycheproof_mldsa_44_verify_test.json` | Project Wycheproof repository on GitHub (`C2SP/wycheproof`), file `testvectors_v1/mldsa_44_verify_test.json`, commit `20b25694` | Apache-2.0 |
+| `acvp_ml_dsa_87_keygen.json` | NIST ACVP-Server repository on GitHub (`usnistgov/ACVP-Server`), file `gen-val/json-files/ML-DSA-keyGen-FIPS204/internalProjection.json`, commit `c719d09b` | NIST software notice, below |
+| `acvp_ml_dsa_87_sigver.json` | The same repository and commit, file `gen-val/json-files/ML-DSA-sigVer-FIPS204/internalProjection.json` | NIST software notice, below |
+| `wycheproof_mldsa_87_verify_test.json` | Project Wycheproof repository on GitHub (`C2SP/wycheproof`), file `testvectors_v1/mldsa_87_verify_test.json`, commit `20b25694` | Apache-2.0 |
 | `crypto_vectors.txt` | Written by `crypto_vectors.py` in this directory | Same as this repository |
 
 ## Changes to the NIST files
 
-Both NIST files were changed on 2026-12-14. Each keeps one test group of the
+Both NIST files were changed on 2026-12-17. Each keeps one test group of the
 original and drops the others, and the secret key field is removed from every
-test. The key generation file keeps the ML-DSA-44 group. The signature
-verification file keeps the ML-DSA-44 group that uses the external interface in
+test. The key generation file keeps the ML-DSA-87 group. The signature
+verification file keeps the ML-DSA-87 group that uses the external interface in
 pure mode, which is the mode Scarecrow uses. No value was altered.
 
 The Wycheproof file is unchanged.

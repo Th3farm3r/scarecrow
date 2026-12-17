@@ -12,9 +12,9 @@ use sc_chain::emission::block_rewards;
 use sc_chain::lock_schedule::{bucket_day, maturity_height};
 use sc_chain::{State, credit_rewards, release_matured_buckets};
 use sc_crypto::address_from_public_key;
-use sc_crypto::ml_dsa_44::SigningKey;
+use sc_crypto::ml_dsa_87::SigningKey;
 use sc_primitives::constants::{
-    CHAIN_ID_TESTNET, FEE_RATE_WISPS_PER_BYTE, SCHEME_ID_ML_DSA_44, TRANSACTION_SIGNATURE_CONTEXT,
+    CHAIN_ID_TESTNET, FEE_RATE_WISPS_PER_BYTE, SCHEME_ID_ML_DSA_87, TRANSACTION_SIGNATURE_CONTEXT,
     TRANSACTION_VERSION,
 };
 use sc_primitives::{Address, Transaction, TransactionBody, Wisps};
@@ -40,7 +40,7 @@ impl Wallet {
     pub fn from_fill(fill: u8) -> Wallet {
         let signing_key = SigningKey::from_seed(&[fill; 32]).expect("a seed makes a key");
         let public_key = signing_key.public_key();
-        let address = address_from_public_key(SCHEME_ID_ML_DSA_44, &public_key);
+        let address = address_from_public_key(SCHEME_ID_ML_DSA_87, &public_key);
         Wallet {
             signing_key,
             public_key,
@@ -83,13 +83,13 @@ pub fn sign_with_context(wallet: &Wallet, body: TransactionBody, context: &[u8])
     transaction
 }
 
-/// The smallest fee the fee rule accepts for a transfer from an ML-DSA-44
+/// The smallest fee the fee rule accepts for a transfer from an ML-DSA-87
 /// sender, with or without the public key in it.
 pub fn minimum_fee(with_key: bool) -> Wisps {
     // Version, chain ID, scheme ID, two addresses, nonce, amount and fee.
     let fixed = 1 + 4 + 1 + 33 + 8 + 33 + 8 + 8;
-    let key = if with_key { 1 + 4 + 1_312 } else { 1 };
-    let signature = 4 + 2_420;
+    let key = if with_key { 1 + 4 + 2_592 } else { 1 };
+    let signature = 4 + 4_627;
     (fixed + key + signature) * FEE_RATE_WISPS_PER_BYTE
 }
 
@@ -100,7 +100,7 @@ pub fn transfer_body(state: &State, from: &Wallet, to: Address, amount: Wisps) -
     TransactionBody {
         version: TRANSACTION_VERSION,
         chain_id: CHAIN_ID_TESTNET,
-        scheme_id: SCHEME_ID_ML_DSA_44,
+        scheme_id: SCHEME_ID_ML_DSA_87,
         sender: from.address,
         nonce: state.nonce(&from.address),
         recipient: to,

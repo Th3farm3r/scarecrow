@@ -18,11 +18,11 @@ use std::time::{Duration, Instant};
 
 use fake_pow::FakePow;
 use sc_chain::template::{candidate_on, share_header_on};
-use sc_crypto::ml_dsa_44::SigningKey;
+use sc_crypto::ml_dsa_87::SigningKey;
 use sc_crypto::{address_from_public_key, block_candidate_id, tx_root};
 use sc_net::{Clock, Config, Multiaddr, Node, NodeHandle, PowFactory, start};
 use sc_pow::ProofOfWork;
-use sc_primitives::constants::{GENESIS_TIMESTAMP, MAX_BLOCK_SIZE, SCHEME_ID_ML_DSA_44};
+use sc_primitives::constants::{GENESIS_TIMESTAMP, MAX_BLOCK_SIZE, SCHEME_ID_ML_DSA_87};
 use sc_primitives::{Address, Block, BlockCandidate, Hash256, Network, Share};
 
 /// Simulated hashes a second.
@@ -55,7 +55,7 @@ impl Clock for TestClock {
 /// A test address, derived from a key made from 32 copies of `fill`.
 pub fn address(fill: u8) -> Address {
     let key = SigningKey::from_seed(&[fill; 32]).expect("a seed makes a key");
-    address_from_public_key(SCHEME_ID_ML_DSA_44, &key.public_key())
+    address_from_public_key(SCHEME_ID_ML_DSA_87, &key.public_key())
 }
 
 pub static ALICE: LazyLock<Address> = LazyLock::new(|| address(1));
@@ -440,7 +440,7 @@ pub fn transfer(
     let body = sc_primitives::TransactionBody {
         version: TRANSACTION_VERSION,
         chain_id: CHAIN_ID_TESTNET,
-        scheme_id: SCHEME_ID_ML_DSA_44,
+        scheme_id: SCHEME_ID_ML_DSA_87,
         sender,
         nonce,
         recipient,

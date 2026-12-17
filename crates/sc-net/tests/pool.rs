@@ -7,10 +7,10 @@ use sc_chain::{
     NativeRuntime, State, apply_transaction, credit_rewards, host_settings, release_matured_buckets,
 };
 use sc_crypto::address_from_public_key;
-use sc_crypto::ml_dsa_44::SigningKey;
+use sc_crypto::ml_dsa_87::SigningKey;
 use sc_net::{PoolError, TxPool};
 use sc_primitives::constants::{
-    CHAIN_ID_TESTNET, SCHEME_ID_ML_DSA_44, TRANSACTION_SIGNATURE_CONTEXT, TRANSACTION_VERSION,
+    CHAIN_ID_TESTNET, SCHEME_ID_ML_DSA_87, TRANSACTION_SIGNATURE_CONTEXT, TRANSACTION_VERSION,
 };
 use sc_primitives::{Address, Network, Transaction, TransactionBody, Wisps};
 
@@ -25,7 +25,7 @@ struct Wallet {
 fn wallet(fill: u8) -> Wallet {
     let key = SigningKey::from_seed(&[fill; 32]).unwrap();
     let public_key = key.public_key();
-    let address = address_from_public_key(SCHEME_ID_ML_DSA_44, &public_key);
+    let address = address_from_public_key(SCHEME_ID_ML_DSA_87, &public_key);
     Wallet {
         key,
         public_key,
@@ -55,7 +55,7 @@ fn transfer(state: &State, from: usize, nonce: u64, amount: Wisps, fee: Wisps) -
     let body = TransactionBody {
         version: TRANSACTION_VERSION,
         chain_id: CHAIN_ID_TESTNET,
-        scheme_id: SCHEME_ID_ML_DSA_44,
+        scheme_id: SCHEME_ID_ML_DSA_87,
         sender: sender.address,
         nonce,
         recipient: WALLETS[3].address,
@@ -79,7 +79,7 @@ fn transfer(state: &State, from: usize, nonce: u64, amount: Wisps, fee: Wisps) -
 
 /// A fee that pays `rate` wisps a byte for a transfer that carries a key.
 fn fee_at(rate: u64) -> Wisps {
-    4_000 * rate
+    7_500 * rate
 }
 
 /// The wallet counts a reward as spendable once the block that unlocks it is
@@ -120,7 +120,7 @@ fn a_valid_transaction_enters_and_the_next_of_its_sender_may_follow() {
         &first,
     )
     .unwrap();
-    let second = transfer(&after, 0, 1, 1_000, 300_000);
+    let second = transfer(&after, 0, 1, 1_000, 500_000);
     pool.insert(second, &state, &NativeRuntime, NETWORK)
         .unwrap();
     assert_eq!(pool.len(), 2);
@@ -199,7 +199,7 @@ fn evicting_a_transaction_evicts_the_later_ones_of_its_sender() {
         &first,
     )
     .unwrap();
-    let second = transfer(&after, 0, 1, 1_000, 1_000_000);
+    let second = transfer(&after, 0, 1, 1_000, 2_000_000);
     let other = transfer(&state, 1, 0, 1_000, fee_at(200));
     let mut pool = TxPool::with_capacity(first.encoded_len() + second.encoded_len() + 10);
     pool.insert(first, &state, &NativeRuntime, NETWORK).unwrap();
@@ -295,7 +295,7 @@ fn a_block_takes_the_highest_fee_per_byte_first_and_each_sender_in_nonce_order()
     let mut after = state.clone();
     apply_transaction(&mut after, &NativeRuntime, &host_settings(), NETWORK, &a0).unwrap();
     // A high fee behind a low one.
-    let a1 = transfer(&after, 0, 1, 1_000, 5_000_000);
+    let a1 = transfer(&after, 0, 1, 1_000, 10_000_000);
     let b0 = transfer(&state, 1, 0, 1_000, fee_at(200));
     for transaction in [&a0, &a1, &b0] {
         pool.insert(transaction.clone(), &state, &NativeRuntime, NETWORK)
@@ -312,7 +312,7 @@ fn a_block_takes_the_highest_fee_per_byte_first_and_each_sender_in_nonce_order()
 fn the_pool_lists_its_transactions_by_fee_per_byte() {
     let state = funded();
     let mut pool = TxPool::new();
-    let fees = [(0, 500_000), (1, 900_000), (2, 700_000)];
+    let fees = [(0, 1_000_000), (1, 1_800_000), (2, 1_400_000)];
     for (from, fee) in fees {
         let transaction = transfer(&state, from, 0, 1, fee);
         pool.insert(transaction, &state, &NativeRuntime, NETWORK)
@@ -320,7 +320,7 @@ fn the_pool_lists_its_transactions_by_fee_per_byte() {
     }
     let listed = pool.by_fee_rate();
     let order: Vec<Wisps> = listed.iter().map(|(_, t, _)| t.body.fee).collect();
-    assert_eq!(order, [900_000, 700_000, 500_000]);
+    assert_eq!(order, [1_800_000, 1_400_000, 1_000_000]);
     for (id, transaction, size) in listed {
         assert_eq!(*id, sc_crypto::transaction_id(transaction));
         assert_eq!(size, sc_primitives::encode(transaction).len());

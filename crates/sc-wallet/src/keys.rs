@@ -1,22 +1,22 @@
 //! The keys of a wallet.
 //!
-//! The key for address number *i* comes from ML-DSA-44 key generation with
+//! The key for address number *i* comes from ML-DSA-87 key generation with
 //! a 32-byte seed: HKDF-SHA3-256 with the wallet's entropy as input key
-//! material, `scarecrow/wallet/v1` as salt, and *i* as a 4-byte
+//! material, `scarecrow/wallet/v2` as salt, and *i* as a 4-byte
 //! little-endian integer as info.
 
 use hkdf::SimpleHkdf;
 use sc_crypto::address_from_public_key;
-use sc_crypto::ml_dsa_44::SigningKey;
+use sc_crypto::ml_dsa_87::SigningKey;
 use sc_primitives::Address;
-use sc_primitives::constants::SCHEME_ID_ML_DSA_44;
+use sc_primitives::constants::SCHEME_ID_ML_DSA_87;
 use sha3::Sha3_256;
 use zeroize::Zeroizing;
 
 use crate::phrase::Entropy;
 
 /// The HKDF salt.
-pub const WALLET_SALT: &[u8] = b"scarecrow/wallet/v1";
+pub const WALLET_SALT: &[u8] = b"scarecrow/wallet/v2";
 
 /// The seed of the key for address number `index`.
 ///
@@ -32,7 +32,7 @@ pub fn key_seed(entropy: &Entropy, index: u32) -> Zeroizing<[u8; 32]> {
 
 /// The signing key for address number `index`.
 pub fn signing_key(entropy: &Entropy, index: u32) -> SigningKey {
-    SigningKey::from_seed(&key_seed(entropy, index)).expect("ML-DSA-44 accepts any 32-byte seed")
+    SigningKey::from_seed(&key_seed(entropy, index)).expect("ML-DSA-87 accepts any 32-byte seed")
 }
 
 /// Address number `index`, with its key.
@@ -53,7 +53,7 @@ pub fn wallet_key(entropy: &Entropy, index: u32) -> WalletKey {
     let public_key = signing_key.public_key();
     WalletKey {
         index,
-        address: address_from_public_key(SCHEME_ID_ML_DSA_44, &public_key),
+        address: address_from_public_key(SCHEME_ID_ML_DSA_87, &public_key),
         public_key,
         signing_key,
     }

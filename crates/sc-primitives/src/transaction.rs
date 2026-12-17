@@ -16,13 +16,13 @@ pub struct TransactionBody {
     pub version: u8,
     /// Must match the network.
     pub chain_id: u32,
-    /// Signature scheme of the sender. Must be 0x01.
+    /// Signature scheme of the sender. Must be 0x03.
     pub scheme_id: u8,
     /// Pays the amount and the fee.
     pub sender: Address,
     /// Must equal the sender's account nonce.
     pub nonce: u64,
-    /// Receives the amount. Scheme 0x01, or the treasury address.
+    /// Receives the amount. Scheme 0x03, or the treasury address.
     pub recipient: Address,
     /// Wisps transferred. At least 1.
     pub amount: Wisps,

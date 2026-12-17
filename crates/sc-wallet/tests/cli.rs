@@ -9,11 +9,13 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use common::{Net, TestClock, local_config};
+use sc_chain::state_root::state_root;
 use sc_crypto::encode_address;
 use sc_node::mining_control::MiningControl;
 use sc_node::rpc::RpcContext;
 use sc_node::rpc_server::{self, Cookie, Endpoint};
 use sc_primitives::Network;
+use sc_primitives::constants::{LOCK_BUCKET_BLOCKS, LOCK_RELEASE_AFTER_BUCKETS};
 use sc_wallet::keys::wallet_key;
 use sc_wallet::phrase::from_phrase;
 
@@ -192,6 +194,15 @@ fn restore_new_address_balance_send_and_history_work_against_a_node() {
         "{balance}"
     );
 
+    // An address from before ML-DSA-87 is refused before anything is signed.
+    let mut old = sc_crypto::treasury_address();
+    old.scheme_id = 0x01;
+    let error = cli.fails(
+        &["send", &encode_address(Network::Testnet, &old), "1.5"],
+        "",
+    );
+    assert!(error.contains("signature scheme"), "{error}");
+
     // Send 1.5 straw from address 0 to address 1, and mine it.
     let output = cli.ok(&["send", &address(1), "1.5"], "");
     assert!(
@@ -284,4 +295,96 @@ fn wait_for_pool(net: &Net, node: usize) {
     common::wait_until(10, "the transfer reaches the pool", || {
         net.call(node, |node| !node.pool().is_empty())
     });
+}
+
+#[test]
+fn a_reorganization_across_an_unlock_undoes_the_wallet_s_transfer_on_every_node() {
+    // Three nodes start from one chain, mined to the wallet's address 0, that
+    // ends three blocks before its first rewards unlock.
+    const UNLOCK: u64 = LOCK_BUCKET_BLOCKS * LOCK_RELEASE_AFTER_BUCKETS;
+    let dir = temp("unlock");
+    let built = dir.join("built");
+    std::fs::create_dir_all(&built).unwrap();
+    let entropy = from_phrase(PHRASE).unwrap();
+    let saver = wallet_key(&entropy, 0).address;
+    let receiver = wallet_key(&entropy, 1).address;
+    let last = common::build_chain_in(&built, saver, UNLOCK - 3);
+    let mut net = Net::start_at(0, TestClock::at(last));
+    for index in 0..3 {
+        let data = dir.join(format!("node-{index}"));
+        common::copy_dir(&built, &data);
+        let seeds = (0..index).map(|other| net.address_of(other)).collect();
+        let mut config = local_config(seeds);
+        config.data_dir = Some(data);
+        net.add_node_with(config);
+    }
+    net.wait_fully_connected(&[0, 1, 2]);
+    let data_dir = dir.join("node-0");
+    let (_runtime, url) = serve(&net, 0, Cookie::create(&data_dir).unwrap());
+    let cli = Cli {
+        wallet: dir.join("wallet.dat"),
+        rpc: url,
+        data_dir,
+    };
+    cli.ok(&["restore", "--addresses", "2"], &format!("{PHRASE}\n"));
+    let balances = |index: usize| {
+        net.call(index, move |node| {
+            let state = node.chain().best_state();
+            (state.balance(&saver), state.balance(&receiver))
+        })
+    };
+    let mine = |index: usize, miner, reaches: &[usize]| {
+        let id = net.mine_block_now(index, miner, common::BLOCK_GAP);
+        net.wait_for_share(reaches, id);
+    };
+
+    // The third node goes its own way. On the side of the other two, the
+    // reward cannot be sent until the block that unlocks it is there.
+    net.call(2, |node| node.pause());
+    for _ in UNLOCK - 2..UNLOCK {
+        mine(0, *common::ALICE, &[0, 1]);
+    }
+    assert_eq!(balances(0), (0, 0));
+    cli.fails(&["send", &address(1), "1.5"], "");
+    mine(0, *common::ALICE, &[0, 1]);
+    let (reward, _) = balances(0);
+    assert!(reward > 0);
+    cli.ok(&["send", &address(1), "1.5"], "");
+    wait_for_pool(&net, 1);
+    mine(1, *common::ALICE, &[0, 1]);
+    net.wait_agree(&[0, 1], 30);
+    let sent = (
+        reward - 150_000_000 - sc_wallet::transfer::minimum_fee(true),
+        150_000_000,
+    );
+    assert_eq!((balances(0), balances(1)), (sent, sent));
+
+    // The third node's side crosses the unlock without the transfer, and is
+    // the longer one.
+    for _ in UNLOCK - 2..=UNLOCK + 3 {
+        mine(2, *common::CAROL, &[2]);
+    }
+    assert_eq!(balances(2), (reward, 0));
+    let longer = net.best_block(2);
+    net.call(2, |node| node.resume());
+    net.wait_agree(&[2, 0, 1], 60);
+    assert_eq!(net.best_block(0), longer);
+    assert_eq!((balances(0), balances(1)), ((reward, 0), (reward, 0)));
+
+    // The transfer waits again, and is mined on the side all now follow.
+    wait_for_pool(&net, 0);
+    mine(0, *common::ALICE, &[0, 1, 2]);
+    net.wait_agree(&[0, 1, 2], 30);
+    for index in 0..3 {
+        assert_eq!(balances(index), sent, "node {index}");
+    }
+    let root = |index: usize| net.call(index, |node| state_root(node.chain().best_state()));
+    assert_eq!((root(0), root(0)), (root(1), root(2)));
+    let balance = cli.ok(&["balance"], "");
+    assert!(
+        balance.contains(&format!("{}  1.5 straw spendable", address(1))),
+        "{balance}"
+    );
+    drop(net);
+    let _ = std::fs::remove_dir_all(&dir);
 }

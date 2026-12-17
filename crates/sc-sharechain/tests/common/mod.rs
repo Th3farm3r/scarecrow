@@ -42,7 +42,7 @@ impl KnownBlocks for Blocks {
 /// A miner's address. Different numbers give different miners.
 pub fn miner(number: u8) -> Address {
     Address {
-        scheme_id: 1,
+        scheme_id: 3,
         key_hash: [number; 32],
     }
 }

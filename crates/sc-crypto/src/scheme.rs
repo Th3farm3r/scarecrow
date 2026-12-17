@@ -6,10 +6,10 @@
 use std::fmt;
 
 use sc_primitives::constants::{
-    ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, SCHEME_ID_ML_DSA_44,
+    ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN, SCHEME_ID_ML_DSA_87,
 };
 
-use crate::ml_dsa_44;
+use crate::ml_dsa_87;
 
 /// Longest context string a signature may be bound to, in bytes.
 pub const MAX_CONTEXT_LEN: usize = 255;
@@ -35,11 +35,11 @@ pub struct Scheme {
 /// Every scheme that can sign. Scheme 0x00, the treasury's, is not here: it
 /// has no signature rule, so nothing signed under it can be valid.
 static SCHEMES: [Scheme; 1] = [Scheme {
-    id: SCHEME_ID_ML_DSA_44,
-    name: "ML-DSA-44",
-    public_key_len: ML_DSA_44_PUBLIC_KEY_LEN,
-    signature_len: ML_DSA_44_SIGNATURE_LEN,
-    verify: ml_dsa_44::verify,
+    id: SCHEME_ID_ML_DSA_87,
+    name: "ML-DSA-87",
+    public_key_len: ML_DSA_87_PUBLIC_KEY_LEN,
+    signature_len: ML_DSA_87_SIGNATURE_LEN,
+    verify: ml_dsa_87::verify,
 }];
 
 /// Why a signature was not accepted.

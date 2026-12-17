@@ -1,4 +1,4 @@
-//! ML-DSA-44 known-answer tests, and the cross-check between `aws-lc-rs` and
+//! ML-DSA-87 known-answer tests, and the cross-check between `aws-lc-rs` and
 //! RustCrypto `ml-dsa`.
 //!
 //! Two libraries that disagree on one signature would split the chain, so
@@ -8,14 +8,14 @@ mod common;
 
 use common::{hex, reference_public_key, reference_verify};
 use proptest::prelude::*;
-use sc_crypto::ml_dsa_44::SigningKey;
+use sc_crypto::ml_dsa_87::SigningKey;
 use sc_crypto::verify;
-use sc_primitives::constants::{SCHEME_ID_ML_DSA_44, TRANSACTION_SIGNATURE_CONTEXT};
+use sc_primitives::constants::{SCHEME_ID_ML_DSA_87, TRANSACTION_SIGNATURE_CONTEXT};
 use serde_json::Value;
 
 /// Verifies with the consensus library, through the scheme table.
 fn consensus_verify(public_key: &[u8], message: &[u8], context: &[u8], signature: &[u8]) -> bool {
-    verify(SCHEME_ID_ML_DSA_44, public_key, message, context, signature).is_ok()
+    verify(SCHEME_ID_ML_DSA_87, public_key, message, context, signature).is_ok()
 }
 
 fn field<'a>(value: &'a Value, name: &str) -> &'a str {
@@ -27,7 +27,7 @@ fn field<'a>(value: &'a Value, name: &str) -> &'a str {
 #[test]
 fn key_generation_matches_the_nist_vectors_in_both_libraries() {
     let file: Value =
-        serde_json::from_str(include_str!("vectors/acvp_ml_dsa_44_keygen.json")).unwrap();
+        serde_json::from_str(include_str!("vectors/acvp_ml_dsa_87_keygen.json")).unwrap();
     let tests = file["tests"].as_array().unwrap();
     assert_eq!(tests.len(), 25);
     for test in tests {
@@ -46,7 +46,7 @@ fn key_generation_matches_the_nist_vectors_in_both_libraries() {
 #[test]
 fn verification_matches_the_nist_vectors_in_both_libraries() {
     let file: Value =
-        serde_json::from_str(include_str!("vectors/acvp_ml_dsa_44_sigver.json")).unwrap();
+        serde_json::from_str(include_str!("vectors/acvp_ml_dsa_87_sigver.json")).unwrap();
     let tests = file["tests"].as_array().unwrap();
     assert_eq!(tests.len(), 15);
     let mut passing = 0;
@@ -76,8 +76,8 @@ fn verification_matches_the_nist_vectors_in_both_libraries() {
 #[test]
 fn verification_matches_the_wycheproof_vectors_in_both_libraries() {
     let file: Value =
-        serde_json::from_str(include_str!("vectors/wycheproof_mldsa_44_verify_test.json")).unwrap();
-    assert_eq!(file["algorithm"], "ML-DSA-44");
+        serde_json::from_str(include_str!("vectors/wycheproof_mldsa_87_verify_test.json")).unwrap();
+    assert_eq!(file["algorithm"], "ML-DSA-87");
     let mut count = 0;
     let mut valid = 0;
     for group in file["testGroups"].as_array().unwrap() {
@@ -107,7 +107,7 @@ fn verification_matches_the_wycheproof_vectors_in_both_libraries() {
         }
     }
     assert_eq!(count, file["numberOfTests"].as_u64().unwrap() as usize);
-    assert_eq!(count, 180);
+    assert_eq!(count, 241);
     assert!(valid > 0 && valid < count);
 }
 
@@ -128,7 +128,7 @@ proptest! {
     fn both_libraries_agree_on_signatures(
         seed in any::<[u8; 32]>(),
         message in proptest::collection::vec(any::<u8>(), 0..200),
-        position in 0usize..2420,
+        position in 0usize..4627,
         flip in 1u8..=255,
     ) {
         let key = SigningKey::from_seed(&seed).unwrap();

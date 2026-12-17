@@ -278,7 +278,7 @@ fn header(nonce: u64) -> ShareHeader {
         prev_share: Hash256([0x11; 32]),
         uncles: Uncles::new(vec![Hash256([0x22; 32])]).unwrap(),
         miner: Address {
-            scheme_id: 1,
+            scheme_id: 3,
             key_hash: [0x33; 32],
         },
         share_difficulty: 5_000,

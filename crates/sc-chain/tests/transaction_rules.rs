@@ -13,7 +13,7 @@ use common::{
 use sc_chain::transaction_rules::AuthError;
 use sc_chain::{NativeRuntime, State, TransactionError, apply_transaction, host_settings};
 use sc_crypto::{SignatureError, address_from_public_key, treasury_address};
-use sc_primitives::constants::{CHAIN_ID_MAINNET, SCHEME_ID_ML_DSA_44, SCHEME_ID_TREASURY};
+use sc_primitives::constants::{CHAIN_ID_MAINNET, SCHEME_ID_ML_DSA_87, SCHEME_ID_TREASURY};
 use sc_primitives::{Address, Network, Transaction, Wisps};
 use sc_runtime::Rejection;
 
@@ -50,7 +50,7 @@ fn a_valid_first_spend_moves_coins_raises_the_nonce_and_stores_the_key() {
     let mut state = funded_state(alice().address);
     let transaction = transfer(&state, alice(), bob().address, 1_000);
     let fee = minimum_fee(true);
-    assert_eq!(fee, 383_700);
+    assert_eq!(fee, 732_400);
 
     assert_eq!(apply(&mut state, &transaction), Ok(fee));
 
@@ -72,7 +72,7 @@ fn a_later_spend_carries_no_key_and_pays_a_smaller_fee() {
     let mut state = state_with_alice_key_stored();
     let transaction = transfer(&state, alice(), bob().address, 2_000);
     assert_eq!(transaction.body.public_key, None);
-    assert_eq!(minimum_fee(false), 252_100);
+    assert_eq!(minimum_fee(false), 472_800);
 
     assert_eq!(apply(&mut state, &transaction), Ok(minimum_fee(false)));
     assert_eq!(state.nonce(&alice().address), 2);
@@ -179,13 +179,15 @@ fn rule_key_hashes_to_sender() {
 fn rule_key_hashes_to_sender_binds_the_scheme_id() {
     // The right key under another scheme ID gives another address.
     let state = funded_state(alice().address);
-    let mut body = transfer_body(&state, alice(), bob().address, 1_000);
-    body.scheme_id = 0x02;
-    assert_refused(
-        &state,
-        &sign(alice(), body),
-        TransactionError::Auth(AuthError::KeyDoesNotMatchSender),
-    );
+    for scheme_id in [0x01, 0x02] {
+        let mut body = transfer_body(&state, alice(), bob().address, 1_000);
+        body.scheme_id = scheme_id;
+        assert_refused(
+            &state,
+            &sign(alice(), body),
+            TransactionError::Auth(AuthError::KeyDoesNotMatchSender),
+        );
+    }
 }
 
 #[test]
@@ -262,26 +264,30 @@ fn rule_signature_verifies_rejects_a_signature_of_the_wrong_length() {
         &state,
         &transaction,
         TransactionError::Auth(AuthError::Signature(SignatureError::WrongSignatureLength {
-            expected: 2_420,
-            actual: 2_419,
+            expected: 4_627,
+            actual: 4_626,
         })),
     );
 }
 
 #[test]
 fn rule_signature_verifies_rejects_an_unknown_scheme() {
-    // An address made under scheme 0x02 from Alice's key. The key hashes to
-    // the sender, so only the scheme table refuses it.
-    let sender = address_from_public_key(0x02, &alice().public_key);
-    let state = funded_state(sender);
-    let mut body = transfer_body(&state, alice(), bob().address, 1_000);
-    body.scheme_id = 0x02;
-    body.sender = sender;
-    assert_refused(
-        &state,
-        &sign(alice(), body),
-        TransactionError::Auth(AuthError::Signature(SignatureError::UnknownScheme(0x02))),
-    );
+    // An address made under another scheme from Alice's key. The key hashes to
+    // the sender, so only the scheme table refuses it. 0x01 was ML-DSA-44.
+    for scheme_id in [0x01, 0x02] {
+        let sender = address_from_public_key(scheme_id, &alice().public_key);
+        let state = funded_state(sender);
+        let mut body = transfer_body(&state, alice(), bob().address, 1_000);
+        body.scheme_id = scheme_id;
+        body.sender = sender;
+        assert_refused(
+            &state,
+            &sign(alice(), body),
+            TransactionError::Auth(AuthError::Signature(SignatureError::UnknownScheme(
+                scheme_id,
+            ))),
+        );
+    }
 }
 
 #[test]
@@ -290,7 +296,7 @@ fn nothing_can_spend_from_the_treasury() {
     let state = funded_state(alice().address);
     assert!(state.balance(&treasury_address()) > 0);
 
-    for scheme_id in [SCHEME_ID_TREASURY, SCHEME_ID_ML_DSA_44] {
+    for scheme_id in [SCHEME_ID_TREASURY, SCHEME_ID_ML_DSA_87] {
         let mut body = transfer_body(&state, alice(), bob().address, 1_000);
         body.sender = treasury_address();
         body.scheme_id = scheme_id;
@@ -379,14 +385,14 @@ fn rule_fee_covers_encoded_size() {
         &state,
         &sign(alice(), body.clone()),
         TransactionError::Rejected(Rejection::FeeTooLow {
-            minimum: 383_700,
-            offered: 383_699,
+            minimum: 732_400,
+            offered: 732_399,
         }),
     );
 
     // One wisp more and the same transfer is valid.
     body.fee += 1;
-    assert_eq!(apply(&mut state, &sign(alice(), body)), Ok(383_700));
+    assert_eq!(apply(&mut state, &sign(alice(), body)), Ok(732_400));
 }
 
 #[test]
@@ -414,6 +420,11 @@ fn rule_recipient_is_allowed() {
         Address {
             scheme_id: 0x02,
             key_hash: treasury_address().key_hash,
+        },
+        // Bob's hash under ML-DSA-44's old scheme ID, and under an unknown one.
+        Address {
+            scheme_id: 0x01,
+            key_hash: bob().address.key_hash,
         },
         Address {
             scheme_id: 0xFF,

@@ -15,7 +15,7 @@ if [ -n "$paths" ]; then
     status=1
 fi
 
-emails=$(git grep -nI -E '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}' -- . ":!$self" ':!ci/scan-history.sh' ':!Cargo.lock' \
+emails=$(git grep -nI -P '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}' -- . ":!$self" ':!ci/scan-history.sh' ':!Cargo.lock' \
     | grep -vE 'thefarm3r@proton\.me|journald@scarecrow\.conf' || true)
 if [ -n "$emails" ]; then
     echo "Email addresses in tracked files:"

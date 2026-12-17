@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa44, Signature, VerifyingKey};
+use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa87, Signature, VerifyingKey};
 
 /// Decodes a hex string. Panics on anything that is not hex.
 pub fn hex(text: &str) -> Vec<u8> {
@@ -32,21 +32,21 @@ pub fn reference_verify(
     context: &[u8],
     signature: &[u8],
 ) -> bool {
-    let Ok(public_key) = EncodedVerifyingKey::<MlDsa44>::try_from(public_key) else {
+    let Ok(public_key) = EncodedVerifyingKey::<MlDsa87>::try_from(public_key) else {
         return false;
     };
-    let Ok(signature) = EncodedSignature::<MlDsa44>::try_from(signature) else {
+    let Ok(signature) = EncodedSignature::<MlDsa87>::try_from(signature) else {
         return false;
     };
-    let Some(signature) = Signature::<MlDsa44>::decode(&signature) else {
+    let Some(signature) = Signature::<MlDsa87>::decode(&signature) else {
         return false;
     };
-    VerifyingKey::<MlDsa44>::decode(&public_key).verify_with_context(message, context, &signature)
+    VerifyingKey::<MlDsa87>::decode(&public_key).verify_with_context(message, context, &signature)
 }
 
 /// The public key RustCrypto `ml-dsa` derives from a seed.
 pub fn reference_public_key(seed: &[u8; 32]) -> Vec<u8> {
     use ml_dsa::Keypair;
-    let signing_key = ml_dsa::SigningKey::<MlDsa44>::from_seed(&(*seed).into());
+    let signing_key = ml_dsa::SigningKey::<MlDsa87>::from_seed(&(*seed).into());
     signing_key.verifying_key().encode().to_vec()
 }

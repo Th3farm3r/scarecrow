@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use sc_chain::{Template, build_template};
 use sc_net::{Clock, NodeClient};
 use sc_pow::meets_difficulty;
-use sc_primitives::constants::{MAX_BLOCK_SIZE, SCHEME_ID_ML_DSA_44};
+use sc_primitives::constants::{MAX_BLOCK_SIZE, SCHEME_ID_ML_DSA_87};
 use sc_primitives::{Address, Hash256, Share};
 
 use crate::miner::{Miner, MinerError};
@@ -34,10 +34,10 @@ pub const HASHES_PER_THREAD_PER_BATCH: u64 = 256;
 /// The span over which the hash rate is measured.
 pub const HASH_RATE_SPAN: Duration = Duration::from_secs(60);
 
-/// Whether the wallet can sign for an address: only ML-DSA-44 addresses.
+/// Whether the wallet can sign for an address: only ML-DSA-87 addresses.
 /// The treasury's scheme, 0x00, and unknown schemes cannot sign.
 pub fn wallet_can_sign_for(address: &Address) -> bool {
-    address.scheme_id == SCHEME_ID_ML_DSA_44
+    address.scheme_id == SCHEME_ID_ML_DSA_87
 }
 
 /// What the mining loop has done, for the RPC, logs and measurements.
@@ -240,17 +240,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_ml_dsa_44_address_can_receive_mining_rewards() {
+    fn only_an_ml_dsa_87_address_can_receive_mining_rewards() {
         let mut address = Address {
-            scheme_id: SCHEME_ID_ML_DSA_44,
+            scheme_id: SCHEME_ID_ML_DSA_87,
             key_hash: [7; 32],
         };
         assert!(wallet_can_sign_for(&address));
         address.scheme_id = 0x00;
         assert!(!wallet_can_sign_for(&address));
         assert!(!wallet_can_sign_for(&sc_crypto::treasury_address()));
-        address.scheme_id = 0x02;
-        assert!(!wallet_can_sign_for(&address));
+        for other in [0x01, 0x02] {
+            address.scheme_id = other;
+            assert!(!wallet_can_sign_for(&address));
+        }
     }
 
     #[test]

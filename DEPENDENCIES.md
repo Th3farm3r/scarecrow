@@ -13,7 +13,7 @@ Exact versions of everything, including indirect dependencies, are in
 | --- | --- | --- | --- | --- | --- |
 | Encoding | `borsh` | 1.9.0 | MIT or Apache-2.0 | `sc-primitives`, `sc-crypto`, and `sc-runtime` through `sc-primitives` | Named in the specification. One canonical encoding for everything hashed or signed. |
 | Hashing | `sha3` (RustCrypto) | 0.12.0 | MIT or Apache-2.0 | `sc-crypto` | The standard pure-Rust SHA3-256. Compiles to WASM. |
-| Signatures | `aws-lc-rs` | exactly 1.20.0, feature `unstable` | ISC and Apache-2.0. The AWS-LC code it builds adds MIT and BSD-3-Clause parts. | `sc-crypto` | Best maintained ML-DSA-44 with context strings. Pinned exactly because context strings sit behind `unstable`. See V4. |
+| Signatures | `aws-lc-rs` | exactly 1.20.0, feature `unstable` | ISC and Apache-2.0. The AWS-LC code it builds adds MIT and BSD-3-Clause parts. | `sc-crypto` | Best maintained ML-DSA-87 with context strings. Pinned exactly because context strings sit behind `unstable`. See V4 and Q135. |
 | Address text | `bech32` | 0.12.0 | MIT | `sc-crypto` | The Bech32m crate from the rust-bitcoin project. |
 | Proof of work | RandomX (C++), official repository, as a git submodule at `crates/sc-pow/vendor/RandomX` | v1.2.3, commit `12f2c2ff` | BSD-3-Clause | `sc-pow` | Named in the specification. Built from source by `sc-pow/build.rs` with one line changed, the Argon salt. Linked statically. See V1 to V3. |
 | RandomX build | `cmake` crate | 0.1.58 | MIT or Apache-2.0 | `sc-pow` build script | Drives RandomX's own build files, so no build logic is copied. Brings in `cc` 1.14.0, by the same authors. |
@@ -95,11 +95,11 @@ These are never linked into a binary.
 
 | Need | Library | Version | Licence | Used by | Why |
 | --- | --- | --- | --- | --- | --- |
-| Signature cross-check | `ml-dsa` (RustCrypto) | exactly 0.1.3 | MIT or Apache-2.0 | `sc-crypto` tests | A second ML-DSA-44 implementation. Every known-answer vector runs through both. See V4. |
+| Signature cross-check | `ml-dsa` (RustCrypto) | exactly 0.1.3 | MIT or Apache-2.0 | `sc-crypto` tests | A second ML-DSA-87 implementation. Every known-answer vector runs through both. See V4 and Q135. |
 | Property tests | `proptest` | 1.12.0 | MIT or Apache-2.0 | `sc-primitives`, `sc-crypto`, `sc-runtime`, `sc-pow`, `sc-sharechain` and `sc-chain` tests | The most widely used property-testing crate for Rust. Shrinks failing cases to small ones. |
 | A stored tree to compare against | `jmt`, feature `mocks` | exactly 0.12.0 | Apache-2.0 | `sc-chain` tests | The crate's own in-memory store. A property test writes the same entries in several versions and random order, and requires the same root as the tree built from nothing. Brings `parking_lot`. |
 | Reading test vectors | `serde_json` | 1.0.157 | MIT or Apache-2.0 | `sc-crypto` and `sc-wallet` tests | Reads the NIST, Wycheproof and wallet vector files, which are JSON. |
-| Key cross-check | `ml-dsa` (RustCrypto) | exactly 0.1.3 | MIT or Apache-2.0 | `sc-wallet` tests | Each wallet key seed is turned into a key by both ML-DSA-44 libraries, which must agree. |
+| Key cross-check | `ml-dsa` (RustCrypto) | exactly 0.1.3 | MIT or Apache-2.0 | `sc-wallet` tests | Each wallet key seed is turned into a key by both ML-DSA-87 libraries, which must agree. |
 | RPC clients | `jsonrpsee-http-client`, `jsonrpsee-ws-client` and `jsonrpsee-core`, default features off | 0.26.2 | MIT | `sc-node` tests | Call the RPC over HTTP, and `subscribe` over WebSocket, without TLS. |
 | Certificates | `rcgen` | 0.14.12, default features off; features `aws_lc_rs`, `pem` | MIT or Apache-2.0 | `sc-node` tests | Makes the self-signed certificates of the TLS tests as they run, so no private key is in the repository. By the authors of `rustls`. |
 
@@ -110,8 +110,8 @@ there, unless the table says otherwise.
 
 | Vectors | Source | Licence |
 | --- | --- | --- |
-| ML-DSA-44 key generation and signature verification | NIST ACVP-Server repository, commit `c719d09b`, reduced to the ML-DSA-44 groups | NIST software notice |
-| ML-DSA-44 verification edge cases | Project Wycheproof, commit `20b25694`, unchanged | Apache-2.0 |
+| ML-DSA-87 key generation and signature verification | NIST ACVP-Server repository, commit `c719d09b`, reduced to the ML-DSA-87 groups | NIST software notice |
+| ML-DSA-87 verification edge cases | Project Wycheproof, commit `20b25694`, unchanged | Apache-2.0 |
 | SLH-DSA-SHA2-128s key generation, signing and signature verification | NIST ACVP-Server repository, commit `c719d09b`, reduced to the SLH-DSA-SHA2-128s groups, in `crates/sc-release/tests/vectors` | NIST software notice |
 | RandomX hashes under the Scarecrow salt | Written by a C++ program in the repository that calls RandomX v1.2.3 | Ours |
 | RandomX reference hash tests | RandomX v1.2.3, `src/tests/tests.cpp` | BSD-3-Clause |

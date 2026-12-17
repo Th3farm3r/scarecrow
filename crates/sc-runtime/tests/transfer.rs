@@ -1,7 +1,7 @@
 //! The runtime's rules, each broken on its own, and the shape of its output.
 
 use proptest::prelude::*;
-use sc_primitives::constants::{FEE_RATE_WISPS_PER_BYTE, SCHEME_ID_ML_DSA_44, SCHEME_ID_TREASURY};
+use sc_primitives::constants::{FEE_RATE_WISPS_PER_BYTE, SCHEME_ID_ML_DSA_87, SCHEME_ID_TREASURY};
 use sc_primitives::{Address, TransactionBody, Wisps};
 use sc_runtime::{BalanceChange, Rejection, Settings, TransferInput, apply_transfer, rules};
 
@@ -16,11 +16,11 @@ fn address(scheme_id: u8, fill: u8) -> Address {
 }
 
 fn sender() -> Address {
-    address(SCHEME_ID_ML_DSA_44, 0xA1)
+    address(SCHEME_ID_ML_DSA_87, 0xA1)
 }
 
 fn recipient() -> Address {
-    address(SCHEME_ID_ML_DSA_44, 0xB2)
+    address(SCHEME_ID_ML_DSA_87, 0xB2)
 }
 
 fn treasury() -> Address {
@@ -39,7 +39,7 @@ fn valid_body() -> TransactionBody {
     TransactionBody {
         version: 1,
         chain_id: 2,
-        scheme_id: SCHEME_ID_ML_DSA_44,
+        scheme_id: SCHEME_ID_ML_DSA_87,
         sender: sender(),
         nonce: 0,
         recipient: recipient(),
@@ -138,6 +138,7 @@ fn rule_recipient_is_allowed() {
     // Another scheme 0x00 address is not, and neither is an unknown scheme.
     for not_allowed in [
         address(SCHEME_ID_TREASURY, 0x78),
+        address(0x01, 0xB2),
         address(0x02, 0xB2),
         address(0xFF, 0xB2),
     ] {
@@ -205,7 +206,7 @@ fn each_rule_function_can_be_called_on_its_own() {
 }
 
 fn any_address() -> impl Strategy<Value = Address> {
-    (0u8..3, 0u8..4).prop_map(|(scheme_id, fill)| address(scheme_id, fill))
+    (0u8..5, 0u8..4).prop_map(|(scheme_id, fill)| address(scheme_id, fill))
 }
 
 proptest! {

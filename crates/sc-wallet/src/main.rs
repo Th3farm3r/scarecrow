@@ -34,7 +34,7 @@ use sc_wallet::keyfile::{self, WalletContents};
 use sc_wallet::keys::wallet_key;
 use sc_wallet::passphrase::{new_passphrase, passphrase};
 use sc_wallet::phrase::{Entropy, from_phrase, to_phrase};
-use sc_wallet::transfer::{format_straw, minimum_fee, parse_straw, signed_transfer};
+use sc_wallet::transfer::{can_receive, format_straw, minimum_fee, parse_straw, signed_transfer};
 use zeroize::Zeroizing;
 
 const NETWORK: Network = Network::Testnet;
@@ -282,6 +282,9 @@ fn send(options: &Options, args: &[String]) -> Result<(), String> {
     };
     let recipient = decode_address(NETWORK, recipient)
         .map_err(|error| format!("{recipient} is not an address: {error}"))?;
+    if !can_receive(&recipient) {
+        return Err("that address has a signature scheme this network does not use".to_string());
+    }
     let amount = parse_straw(amount).map_err(|error| error.to_string())?;
     let (contents, _) = open(options)?;
     let client = connect(options)?;

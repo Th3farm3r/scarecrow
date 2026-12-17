@@ -4,17 +4,17 @@ mod common;
 
 use common::{hex, vector};
 use proptest::prelude::*;
-use sc_crypto::ml_dsa_44::SigningKey;
+use sc_crypto::ml_dsa_87::SigningKey;
 use sc_crypto::{
     AddressError, address_from_public_key, decode_address, encode_address, treasury_address,
 };
-use sc_primitives::constants::{SCHEME_ID_ML_DSA_44, SCHEME_ID_TREASURY};
+use sc_primitives::constants::{SCHEME_ID_ML_DSA_87, SCHEME_ID_TREASURY};
 use sc_primitives::{Address, Network};
 
 fn key_address() -> Address {
     let seed: [u8; 32] = hex(vector("KEY_SEED")).try_into().unwrap();
     let public_key = SigningKey::from_seed(&seed).unwrap().public_key();
-    address_from_public_key(SCHEME_ID_ML_DSA_44, &public_key)
+    address_from_public_key(SCHEME_ID_ML_DSA_87, &public_key)
 }
 
 #[test]
@@ -35,7 +35,7 @@ fn treasury_address_matches_fixed_vector() {
 #[test]
 fn address_of_a_public_key_matches_fixed_vector() {
     let address = key_address();
-    assert_eq!(address.scheme_id, SCHEME_ID_ML_DSA_44);
+    assert_eq!(address.scheme_id, SCHEME_ID_ML_DSA_87);
     assert_eq!(
         address.to_bytes().to_vec(),
         hex(vector("KEY_ADDRESS_BYTES"))
@@ -52,7 +52,7 @@ fn address_of_a_public_key_matches_fixed_vector() {
 
 #[test]
 fn the_scheme_id_is_part_of_the_hash() {
-    let public_key = [7u8; 1312];
+    let public_key = [7u8; 2592];
     let one = address_from_public_key(1, &public_key);
     let two = address_from_public_key(2, &public_key);
     assert_ne!(one.key_hash, two.key_hash);

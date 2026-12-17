@@ -89,7 +89,7 @@ fn a_new_chain_holds_only_the_genesis_block() {
 
 fn miner(index: usize) -> Address {
     Address {
-        scheme_id: 1,
+        scheme_id: 3,
         key_hash: [index as u8; 32],
     }
 }

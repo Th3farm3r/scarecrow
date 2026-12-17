@@ -107,6 +107,9 @@ the choice.
 
 ### V4. ML-DSA-44 library: aws-lc-rs, with a pure-Rust cross-check
 
+The accounts use ML-DSA-87 since 2026-12-17, with the same two libraries. See
+Q135.
+
 **Finding.** No candidate has an independent audit of its ML-DSA code that could
 be confirmed. Two candidates support context strings and are actively
 maintained.
@@ -1363,7 +1366,7 @@ runs its own node and miner, and a block explorer called the Barn. Milestone
   `scarecrow/wallet/v1` as salt, and *i* as a 4-byte little-endian integer as
   info. The key file stays encrypted under a passphrase, and the phrase is
   never written to disk. The CLI wallet and the graphical wallet use the same
-  derivation.
+  derivation. Q135 changed the level and the salt.
 - **RPC for the apps.** Read methods cover blocks with their transactions,
   shares, the payout window, accounts with their lock buckets, the pool and a
   transaction's status. A WebSocket subscription reports new blocks, new
@@ -1778,8 +1781,8 @@ Defaults:
 - `--threads` defaults to half the logical cores the system reports, at
   least 1. The node's proof-of-work workers are separate (Q88).
 - The miner refuses an address whose scheme is not ML-DSA-44, the one
-  scheme the wallet signs for. It checks this when the options are read,
-  before the node starts.
+  scheme the wallet signs for (ML-DSA-87 since Q135). It checks this when the
+  options are read, before the node starts.
 - The miner uses RandomX's fast mode, which needs about 2 GB of memory for
   its dataset, as at R29's measurement. The dataset is rebuilt when the key
   changes.
@@ -2441,3 +2444,36 @@ the same, and a test compares the two on a chain with branches.
 Both programs printed them as errors and ended with a failure, which stopped a
 script that only asked for the version. Default: they go to the standard
 output, and the program ends with success. Wrong options are still errors.
+
+### Q135. Accounts sign with ML-DSA-87 (revision 14, 2026-12-17)
+
+In November 2026 a theoretical attack on the lattice problems behind ML-DSA was
+published. It breaks nothing, but the Cryptography Incident Review Group advises
+the highest level an application can support, and Scarecrow can afford it. So
+before the test network starts:
+
+- ML-DSA-87 is the only account scheme, with scheme ID `0x03`. `0x01`, which was
+  ML-DSA-44, is an unknown scheme like any other: the signature check, the
+  recipient rule, the pool, the miner and the wallet refuse it. The table of
+  schemes stays, so that another can be added as a row.
+- The libraries are the same two at the same versions, and NIST's and
+  Wycheproof's vectors for ML-DSA-87 pass in both.
+- The wallet's salt is `scarecrow/wallet/v2`. The same 24 words give other keys
+  than before, and other addresses. The first scheme was used in rehearsals only.
+- A public key is 2,592 bytes and a signature 4,627. An address's first transfer
+  is 7,324 bytes and costs 0.007324 straw, later ones 4,728 bytes and 0.004728.
+  The limit of 8,192 bytes a transfer stays: 868 are left.
+
+Two things beside the ruling:
+
+- The genesis block does not change. The only address in it is the treasury's,
+  whose scheme is `0x00`. The start time will change it (Q95). Until then, a node
+  built before this change connects to one built after it, and they part at the
+  first block with a transfer.
+- The wallet left it to the node to refuse a recipient whose scheme the chain
+  does not accept. Now it says so itself, before it signs.
+
+The reorganization across an unlock that revision 14 asks for again is a test of
+`sc-wallet` now, and CI runs it: three nodes, the wallet sending, and the real
+lock of seven days. The stand-in for RandomX makes its 5,760 blocks in seconds,
+so no build with a shorter lock was needed.

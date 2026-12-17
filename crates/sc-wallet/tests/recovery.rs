@@ -3,7 +3,7 @@
 //! key seeds come from Python's own HMAC and SHA3-256, and the keys are
 //! checked against RustCrypto's ML-DSA as well as the wallet's library.
 
-use ml_dsa::{Keypair, MlDsa44};
+use ml_dsa::{Keypair, MlDsa87};
 use sc_wallet::keys::{key_seed, signing_key, wallet_key};
 use sc_wallet::phrase::{Entropy, PhraseError, from_phrase, to_phrase};
 use serde_json::Value;
@@ -59,7 +59,7 @@ fn both_ml_dsa_libraries_make_the_same_key_from_each_seed() {
         for index in [0u32, 1, 4_294_967_295] {
             let seed = key_seed(&entropy, index);
             let ours = signing_key(&entropy, index).public_key();
-            let theirs = ml_dsa::SigningKey::<MlDsa44>::from_seed(&(*seed).into())
+            let theirs = ml_dsa::SigningKey::<MlDsa87>::from_seed(&(*seed).into())
                 .verifying_key()
                 .encode()
                 .to_vec();

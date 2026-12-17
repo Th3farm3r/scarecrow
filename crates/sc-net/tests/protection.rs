@@ -287,8 +287,8 @@ fn the_node_warns_when_most_shares_from_peers_are_far_ahead_of_its_clock() {
 
 #[test]
 fn a_transaction_with_a_bad_signature_is_not_passed_on_and_counts_as_an_offence() {
-    use sc_crypto::ml_dsa_44::SigningKey;
-    use sc_primitives::constants::{CHAIN_ID_TESTNET, SCHEME_ID_ML_DSA_44, TRANSACTION_VERSION};
+    use sc_crypto::ml_dsa_87::SigningKey;
+    use sc_primitives::constants::{CHAIN_ID_TESTNET, SCHEME_ID_ML_DSA_87, TRANSACTION_VERSION};
     use sc_primitives::{Transaction, TransactionBody};
 
     let mut net = Net::start(1);
@@ -299,7 +299,7 @@ fn a_transaction_with_a_bad_signature_is_not_passed_on_and_counts_as_an_offence(
     let body = TransactionBody {
         version: TRANSACTION_VERSION,
         chain_id: CHAIN_ID_TESTNET,
-        scheme_id: SCHEME_ID_ML_DSA_44,
+        scheme_id: SCHEME_ID_ML_DSA_87,
         sender: *ALICE,
         nonce: 0,
         recipient: *BOB,
@@ -309,7 +309,7 @@ fn a_transaction_with_a_bad_signature_is_not_passed_on_and_counts_as_an_offence(
     };
     let transaction = Transaction {
         body,
-        signature: vec![0; 2420],
+        signature: vec![0; 4627],
     };
     let bytes = sc_primitives::encode(&transaction);
     let transaction: Transaction = sc_primitives::decode(&bytes).unwrap();

@@ -298,7 +298,7 @@ fn a_tx_root_that_does_not_match_the_transactions_is_rejected() {
 
     // A transaction the root does not cover.
     let mut block = next_block(&mut sim, Vec::new());
-    block.transactions.push(filler(2_420));
+    block.transactions.push(filler(4_627));
     assert_eq!(sim.add_block(&block), Err(BlockError::WrongTxRoot));
     assert_eq!(
         tx_root_matches(&block.candidate, &block.transactions),

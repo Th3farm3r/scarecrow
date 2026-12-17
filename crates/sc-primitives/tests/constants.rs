@@ -47,7 +47,7 @@ fn the_salt_meets_the_randomx_minimum_length() {
 
 #[test]
 fn a_transaction_with_a_key_and_a_signature_fits_the_size_limit() {
-    const { assert!(ML_DSA_44_PUBLIC_KEY_LEN + ML_DSA_44_SIGNATURE_LEN + 200 < MAX_TRANSACTION_SIZE) };
+    const { assert!(ML_DSA_87_PUBLIC_KEY_LEN + ML_DSA_87_SIGNATURE_LEN + 200 < MAX_TRANSACTION_SIZE) };
 }
 
 #[test]

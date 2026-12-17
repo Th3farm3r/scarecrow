@@ -142,12 +142,12 @@ pub const MAX_TRANSACTION_SIZE: usize = 8_192;
 /// Scheme ID of the treasury address. It has no signature rule, so no
 /// transaction from it can ever be valid.
 pub const SCHEME_ID_TREASURY: u8 = 0x00;
-/// Scheme ID of ML-DSA-44.
-pub const SCHEME_ID_ML_DSA_44: u8 = 0x01;
-/// Bytes in an ML-DSA-44 public key.
-pub const ML_DSA_44_PUBLIC_KEY_LEN: usize = 1_312;
-/// Bytes in an ML-DSA-44 signature.
-pub const ML_DSA_44_SIGNATURE_LEN: usize = 2_420;
+/// Scheme ID of ML-DSA-87.
+pub const SCHEME_ID_ML_DSA_87: u8 = 0x03;
+/// Bytes in an ML-DSA-87 public key.
+pub const ML_DSA_87_PUBLIC_KEY_LEN: usize = 2_592;
+/// Bytes in an ML-DSA-87 signature.
+pub const ML_DSA_87_SIGNATURE_LEN: usize = 4_627;
 /// Context string bound into every transaction signature.
 pub const TRANSACTION_SIGNATURE_CONTEXT: &[u8] = b"scarecrow/tx/v1";
 /// Text hashed to give the treasury address.

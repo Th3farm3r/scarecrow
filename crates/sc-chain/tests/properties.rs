@@ -21,7 +21,7 @@ use sc_chain::{
     host_settings, release_matured_buckets,
 };
 use sc_crypto::treasury_address;
-use sc_primitives::constants::SCHEME_ID_ML_DSA_44;
+use sc_primitives::constants::SCHEME_ID_ML_DSA_87;
 use sc_primitives::{Address, Network, Transaction, Wisps};
 use sc_runtime::{BalanceChange, RuntimeOutput, TransferInput};
 
@@ -61,7 +61,7 @@ fn recipients() -> Vec<Address> {
     let mut all: Vec<Address> = WALLETS.iter().map(|wallet| wallet.address).collect();
     all.push(treasury_address());
     all.push(Address {
-        scheme_id: SCHEME_ID_ML_DSA_44,
+        scheme_id: SCHEME_ID_ML_DSA_87,
         key_hash: [0xEE; 32],
     });
     all
@@ -334,7 +334,7 @@ fn named_addresses() -> [Address; 5] {
         carol().address,
         treasury_address(),
         Address {
-            scheme_id: SCHEME_ID_ML_DSA_44,
+            scheme_id: SCHEME_ID_ML_DSA_87,
             key_hash: [0xEE; 32],
         },
     ]

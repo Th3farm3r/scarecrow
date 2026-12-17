@@ -52,7 +52,7 @@ pub enum Rejection {
         /// The fee the transaction offers.
         offered: Wisps,
     },
-    /// The recipient is neither a scheme 0x01 address nor the treasury.
+    /// The recipient is neither a scheme 0x03 address nor the treasury.
     RecipientNotAllowed,
     /// The amount plus the fee is more than the sender's balance.
     InsufficientBalance {

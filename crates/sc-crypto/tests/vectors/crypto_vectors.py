@@ -64,10 +64,10 @@ print("TREASURY_BYTES", treasury.hex())
 print("TREASURY_TESTNET", bech32m("tscrw", treasury))
 print("TREASURY_MAINNET", bech32m("scrw", treasury))
 
-with open(os.path.join(HERE, "acvp_ml_dsa_44_keygen.json")) as f:
+with open(os.path.join(HERE, "acvp_ml_dsa_87_keygen.json")) as f:
     first = json.load(f)["tests"][0]
 public_key = bytes.fromhex(first["pk"])
-address = b"\x01" + sha3(b"\x01" + public_key)
+address = b"\x03" + sha3(b"\x03" + public_key)
 print("KEY_SEED", first["seed"].lower())
 print("KEY_ADDRESS_BYTES", address.hex())
 print("KEY_ADDRESS_TESTNET", bech32m("tscrw", address))

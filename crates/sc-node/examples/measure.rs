@@ -24,12 +24,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use sc_crypto::address_from_public_key;
-use sc_crypto::ml_dsa_44::SigningKey;
+use sc_crypto::ml_dsa_87::SigningKey;
 use sc_net::{Config, Multiaddr, NodeHandle, SystemClock, start};
 use sc_node::mining::{self, MiningStats};
 use sc_pow::{ProofOfWork, SharedCaches, Verifier};
 use sc_primitives::Address;
-use sc_primitives::constants::SCHEME_ID_ML_DSA_44;
+use sc_primitives::constants::SCHEME_ID_ML_DSA_87;
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(2);
 
@@ -62,7 +62,7 @@ fn parse() -> Result<Options, String> {
 
 fn test_address(fill: u8) -> Address {
     let key = SigningKey::from_seed(&[fill; 32]).expect("a seed makes a key");
-    address_from_public_key(SCHEME_ID_ML_DSA_44, &key.public_key())
+    address_from_public_key(SCHEME_ID_ML_DSA_87, &key.public_key())
 }
 
 /// A mining node in this process.

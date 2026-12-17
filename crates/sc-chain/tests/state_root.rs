@@ -115,7 +115,7 @@ fn the_entries_are_every_balance_record_and_bucket() {
     let record = value_of(auth_record_key(&alice().address));
     // Nonce 1, then the stored key as an optional byte vector.
     assert_eq!(record[..8], encode(&1u64));
-    assert_eq!(record.len(), 8 + 1 + 4 + 1_312);
+    assert_eq!(record.len(), 8 + 1 + 4 + 2_592);
     assert_eq!(
         value_of(lock_ledger_key(
             FUNDING_HEIGHT / BLOCKS_PER_DAY,

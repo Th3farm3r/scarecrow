@@ -2,7 +2,7 @@
 
 Scarecrow is an experimental proof-of-work blockchain. This repository holds
 phase 1: a public test network with RandomX mining, a built-in share-chain pool
-and post-quantum accounts signed with ML-DSA-44.
+and post-quantum accounts signed with ML-DSA-87.
 
 The coin is called straw. One straw divides into 100,000,000 wisps.
 

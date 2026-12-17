@@ -2,11 +2,11 @@
 
 mod common;
 
-use sc_crypto::ml_dsa_44::SigningKey;
+use sc_crypto::ml_dsa_87::SigningKey;
 use sc_crypto::scheme::MAX_CONTEXT_LEN;
 use sc_crypto::{SignatureError, scheme, verify};
 use sc_primitives::constants::{
-    ML_DSA_44_PUBLIC_KEY_LEN, ML_DSA_44_SIGNATURE_LEN, SCHEME_ID_ML_DSA_44, SCHEME_ID_TREASURY,
+    ML_DSA_87_PUBLIC_KEY_LEN, ML_DSA_87_SIGNATURE_LEN, SCHEME_ID_ML_DSA_87, SCHEME_ID_TREASURY,
     TRANSACTION_SIGNATURE_CONTEXT,
 };
 
@@ -23,21 +23,21 @@ fn the_context_string_is_the_one_in_the_specification() {
 }
 
 #[test]
-fn the_table_has_a_row_for_ml_dsa_44() {
-    let row = scheme(SCHEME_ID_ML_DSA_44).unwrap();
-    assert_eq!(row.id, 0x01);
-    assert_eq!(row.name, "ML-DSA-44");
-    assert_eq!(row.public_key_len, 1_312);
-    assert_eq!(row.signature_len, 2_420);
+fn the_table_has_a_row_for_ml_dsa_87() {
+    let row = scheme(SCHEME_ID_ML_DSA_87).unwrap();
+    assert_eq!(row.id, 0x03);
+    assert_eq!(row.name, "ML-DSA-87");
+    assert_eq!(row.public_key_len, 2_592);
+    assert_eq!(row.signature_len, 4_627);
 }
 
 #[test]
 fn key_and_signature_have_the_lengths_in_the_table() {
     let key = key();
-    assert_eq!(key.public_key().len(), ML_DSA_44_PUBLIC_KEY_LEN);
+    assert_eq!(key.public_key().len(), ML_DSA_87_PUBLIC_KEY_LEN);
     assert_eq!(
         key.sign(MESSAGE, CONTEXT).unwrap().len(),
-        ML_DSA_44_SIGNATURE_LEN
+        ML_DSA_87_SIGNATURE_LEN
     );
 }
 
@@ -47,7 +47,7 @@ fn a_signature_verifies_for_its_key_message_and_context() {
     let signature = key.sign(MESSAGE, CONTEXT).unwrap();
     assert_eq!(
         verify(
-            SCHEME_ID_ML_DSA_44,
+            SCHEME_ID_ML_DSA_87,
             &key.public_key(),
             MESSAGE,
             CONTEXT,
@@ -64,7 +64,7 @@ fn a_signature_with_the_wrong_context_string_fails() {
     for wrong in [&b"scarecrow/tx/v2"[..], b"", b"scarecrow/tx/v1 "] {
         assert_eq!(
             verify(
-                SCHEME_ID_ML_DSA_44,
+                SCHEME_ID_ML_DSA_87,
                 &key.public_key(),
                 MESSAGE,
                 wrong,
@@ -77,7 +77,7 @@ fn a_signature_with_the_wrong_context_string_fails() {
     let bare = key.sign(MESSAGE, b"").unwrap();
     assert_eq!(
         verify(
-            SCHEME_ID_ML_DSA_44,
+            SCHEME_ID_ML_DSA_87,
             &key.public_key(),
             MESSAGE,
             CONTEXT,
@@ -93,7 +93,7 @@ fn a_signature_for_another_message_fails() {
     let signature = key.sign(MESSAGE, CONTEXT).unwrap();
     assert_eq!(
         verify(
-            SCHEME_ID_ML_DSA_44,
+            SCHEME_ID_ML_DSA_87,
             &key.public_key(),
             b"a transfer of two wisps",
             CONTEXT,
@@ -109,7 +109,7 @@ fn a_signature_under_another_key_fails() {
     let other = SigningKey::from_seed(&[43; 32]).unwrap();
     assert_eq!(
         verify(
-            SCHEME_ID_ML_DSA_44,
+            SCHEME_ID_ML_DSA_87,
             &other.public_key(),
             MESSAGE,
             CONTEXT,
@@ -123,7 +123,7 @@ fn a_signature_under_another_key_fails() {
 fn an_unknown_scheme_is_rejected() {
     let key = key();
     let signature = key.sign(MESSAGE, CONTEXT).unwrap();
-    for id in [0x02, 0x7f, 0xff] {
+    for id in [0x01, 0x02, 0x7f, 0xff] {
         assert!(scheme(id).is_none());
         assert_eq!(
             verify(id, &key.public_key(), MESSAGE, CONTEXT, &signature),
@@ -157,15 +157,15 @@ fn a_public_key_of_the_wrong_length_is_rejected() {
     public_key.pop();
     assert_eq!(
         verify(
-            SCHEME_ID_ML_DSA_44,
+            SCHEME_ID_ML_DSA_87,
             &public_key,
             MESSAGE,
             CONTEXT,
             &signature
         ),
         Err(SignatureError::WrongPublicKeyLength {
-            expected: 1_312,
-            actual: 1_311
+            expected: 2_592,
+            actual: 2_591
         })
     );
 }
@@ -177,15 +177,15 @@ fn a_signature_of_the_wrong_length_is_rejected() {
     signature.push(0);
     assert_eq!(
         verify(
-            SCHEME_ID_ML_DSA_44,
+            SCHEME_ID_ML_DSA_87,
             &key.public_key(),
             MESSAGE,
             CONTEXT,
             &signature
         ),
         Err(SignatureError::WrongSignatureLength {
-            expected: 2_420,
-            actual: 2_421
+            expected: 4_627,
+            actual: 4_628
         })
     );
 }
@@ -197,7 +197,7 @@ fn a_context_longer_than_255_bytes_is_rejected() {
     let signature = key.sign(MESSAGE, &longest).unwrap();
     assert_eq!(
         verify(
-            SCHEME_ID_ML_DSA_44,
+            SCHEME_ID_ML_DSA_87,
             &key.public_key(),
             MESSAGE,
             &longest,
@@ -209,7 +209,7 @@ fn a_context_longer_than_255_bytes_is_rejected() {
     assert!(key.sign(MESSAGE, &too_long).is_err());
     assert_eq!(
         verify(
-            SCHEME_ID_ML_DSA_44,
+            SCHEME_ID_ML_DSA_87,
             &key.public_key(),
             MESSAGE,
             &too_long,
@@ -228,7 +228,7 @@ fn signing_is_randomized_and_every_signature_verifies() {
     for signature in [first, second] {
         assert_eq!(
             verify(
-                SCHEME_ID_ML_DSA_44,
+                SCHEME_ID_ML_DSA_87,
                 &key.public_key(),
                 MESSAGE,
                 CONTEXT,
