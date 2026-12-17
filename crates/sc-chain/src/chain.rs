@@ -420,7 +420,7 @@ impl Chain {
 
         let batch = self.storage.begin()?;
         batch.save_share(&record)?;
-        batch.commit()?;
+        commit(batch, share.header.timestamp, now)?;
 
         self.choose_best_share();
         Ok(id)
@@ -544,7 +544,7 @@ impl Chain {
         block_rules::state_root_matches(candidate, &state).map_err(invalid)?;
 
         let diff = StateDiff::between(&parent_state, &state);
-        self.accept_block(id, block.clone(), cumulative_difficulty, state, diff)?;
+        self.accept_block(id, block.clone(), cumulative_difficulty, state, diff, now)?;
         Ok(id)
     }
 
@@ -557,7 +557,9 @@ impl Chain {
         cumulative_difficulty: u128,
         state: State,
         diff: StateDiff,
+        now: u64,
     ) -> Result<(), StorageError> {
+        let timestamp = block.share_header.timestamp;
         let arrival = self.next_block_arrival;
         self.next_block_arrival += 1;
         let stored = self
@@ -587,7 +589,7 @@ impl Chain {
             }
             change = Some((new_state, plan));
         }
-        batch.commit()?;
+        commit(batch, timestamp, now)?;
 
         match change {
             Some((new_state, plan)) => {
@@ -611,7 +613,7 @@ impl Chain {
     /// stored versions, the tree is rebuilt from genesis.
     fn move_tree_to(
         &self,
-        batch: &Batch,
+        batch: &Batch<'_>,
         new_best: &Hash256,
         new_state: State,
     ) -> Result<State, StorageError> {
@@ -675,7 +677,7 @@ impl Chain {
     /// reachable.
     fn rebuild_tree(
         &self,
-        batch: &Batch,
+        batch: &Batch<'_>,
         new_best: &Hash256,
         new_state: State,
     ) -> Result<State, StorageError> {
@@ -714,7 +716,7 @@ impl Chain {
 
     /// Prunes the tree versions and the stored changes that the last 720
     /// blocks below `best_height` no longer need.
-    fn prune_old_states(&self, batch: &Batch, best_height: u64) -> Result<(), StorageError> {
+    fn prune_old_states(&self, batch: &Batch<'_>, best_height: u64) -> Result<(), StorageError> {
         let previous = batch.tree_oldest()?;
         let oldest = previous.max(best_height.saturating_sub(REACHABLE_BLOCKS - 1));
         if oldest <= previous {
@@ -761,7 +763,22 @@ impl Chain {
     }
 }
 
-fn stored_diff_in(batch: &Batch, id: &Hash256) -> Result<StateDiff, StorageError> {
+/// A share or a block whose timestamp is further behind the node's clock than
+/// this is old. While the node is synced, none is.
+pub const OLD_AFTER_SECS: u64 = 3_600;
+
+/// Commits what follows from a share or a block with this timestamp. What is
+/// old was mined long ago, and other nodes hold it, so it need not wait for the
+/// disk. Only the node's own clock decides: no peer has a say in it.
+fn commit(batch: Batch<'_>, timestamp: u64, now: u64) -> Result<(), StorageError> {
+    if timestamp.saturating_add(OLD_AFTER_SECS) < now {
+        batch.commit_old()
+    } else {
+        batch.commit()
+    }
+}
+
+fn stored_diff_in(batch: &Batch<'_>, id: &Hash256) -> Result<StateDiff, StorageError> {
     batch
         .diff(id)?
         .ok_or_else(|| corrupt(format!("the change made by block {id} is not stored")))

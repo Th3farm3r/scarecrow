@@ -2,6 +2,8 @@
 //! after a restart, the stored state tree, and share pruning.
 
 mod common;
+#[path = "../../../testing/disk.rs"]
+mod disk;
 
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -9,12 +11,16 @@ use std::time::Duration;
 use common::scratch::ScratchDir;
 use common::sim::Sim;
 use common::{alice, bob};
+use disk::Disk;
 use proptest::prelude::*;
 use redb::{Database, TableDefinition};
 use sc_chain::State;
+use sc_chain::chain::OLD_AFTER_SECS;
 use sc_chain::genesis::genesis_id;
 use sc_chain::state_root::state_root;
-use sc_chain::storage::{DATABASE_FILE, REACHABLE_BLOCKS, STORAGE_FORMAT};
+use sc_chain::storage::{
+    DATABASE_FILE, REACHABLE_BLOCKS, STORAGE_FORMAT, Storage, WRITE_OUT_COMMITS, WRITE_OUT_TIME,
+};
 use sc_chain::{Chain, NativeRuntime, StorageError};
 use sc_crypto::block_id;
 use sc_primitives::constants::SHARE_PRUNE_AFTER_SECS;
@@ -503,6 +509,9 @@ const CRASH_DIR: &str = "SCARECROW_CRASH_TEST_DIR";
 /// The environment variable that names the file [`crash_child`] creates once
 /// it has mined a block.
 const CRASH_MINED: &str = "SCARECROW_CRASH_TEST_MINED";
+/// The environment variable that makes everything [`crash_child`] adds old, as
+/// for a node that catches up.
+const CRASH_OLD: &str = "SCARECROW_CRASH_TEST_OLD";
 
 /// Mines forever into the data directory that [`CRASH_DIR`] names, with
 /// block races now and then. Run only by the test below, which kills it.
@@ -514,6 +523,9 @@ fn crash_child() {
     };
     let chain = Chain::open(Box::new(NativeRuntime), std::path::Path::new(&dir)).unwrap();
     let mut sim = Sim::with_chain(chain);
+    if std::env::var_os(CRASH_OLD).is_some() {
+        sim.age = 2 * OLD_AFTER_SECS;
+    }
     let mut count: u64 = 0;
     let mut said = false;
     loop {
@@ -540,9 +552,19 @@ fn crash_child() {
 /// committed work is lost.
 #[test]
 fn a_node_killed_during_a_write_restarts_cleanly() {
+    kill_and_restart("crash", false);
+}
+
+/// The same while the node catches up, when most commits wait in memory.
+#[test]
+fn a_node_killed_while_it_catches_up_restarts_cleanly() {
+    kill_and_restart("crash-catching-up", true);
+}
+
+fn kill_and_restart(name: &str, catching_up: bool) {
     const ROUNDS: u32 = 20;
-    let dir = ScratchDir::new("crash");
-    let signs = ScratchDir::new("crash-signs");
+    let dir = ScratchDir::new(name);
+    let signs = ScratchDir::new(&format!("{name}-signs"));
     std::fs::create_dir_all(signs.path()).unwrap();
     let exe = std::env::current_exe().unwrap();
     // A fixed sequence of delays, so a failure can be repeated.
@@ -555,7 +577,11 @@ fn a_node_killed_during_a_write_restarts_cleanly() {
             .wrapping_add(1442695040888963407);
         let delay = 150 + (seed >> 33) % 450;
         let mined = signs.path().join(round.to_string());
-        let mut child = Command::new(&exe)
+        let mut command = Command::new(&exe);
+        if catching_up {
+            command.env(CRASH_OLD, "1");
+        }
+        let mut child = command
             .args(["crash_child", "--exact", "--ignored", "--test-threads=1"])
             .env(CRASH_DIR, dir.path())
             .env(CRASH_MINED, &mined)
@@ -596,4 +622,131 @@ fn a_node_killed_during_a_write_restarts_cleanly() {
         chain.best_block().height() > first_height.unwrap(),
         "no progress across {ROUNDS} restarts"
     );
+}
+
+fn chain_on(disk: &Disk) -> Chain {
+    let storage = Storage::with_backend(disk.clone()).unwrap();
+    Chain::with_storage(Box::new(NativeRuntime), storage).unwrap()
+}
+
+/// The next number of a fixed sequence, so a failure can be repeated.
+fn next(random: &mut u64) -> u64 {
+    *random = random
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *random >> 33
+}
+
+/// The power is cut after every share of a growing chain, with any part of
+/// the unflushed writes on the disk. Each time the chain opens, whole, and
+/// lost no more than the commits that waited: none when what it adds is new.
+fn cut_the_power(age: u64) {
+    let disk = Disk::default();
+    let mut sim = Sim::with_chain(chain_on(&disk));
+    sim.age = age;
+    let old = age > OLD_AFTER_SECS;
+    let mut random: u64 = 0x5eed;
+    let mut lost_most = 0;
+    for _ in 0..3 * WRITE_OUT_COMMITS {
+        sim.mine(alice().address, Vec::new());
+        let waiting = sim.chain.storage().unwritten_commits() as usize;
+        assert!(waiting < WRITE_OUT_COMMITS as usize);
+        assert!(old || waiting == 0);
+        // Nothing kept, everything kept, and two mixtures.
+        for cut in 0..4 {
+            let left = disk.after_a_power_cut(|| match cut {
+                0 => false,
+                1 => true,
+                _ => next(&mut random) & 1 == 1,
+            });
+            let chain = chain_on(&left);
+            assert_stored_tree_matches(&chain);
+            assert_every_stored_version_matches(&chain);
+            let lost = sim.chain.shares().len() - chain.shares().len();
+            assert!(lost <= waiting, "{lost} shares lost, {waiting} waited");
+            lost_most = lost_most.max(lost);
+        }
+    }
+    assert_eq!(lost_most > 0, old);
+
+    sim.chain.storage().write_out().unwrap();
+    let chain = chain_on(&disk.after_a_power_cut(|| false));
+    assert_eq!(chain.shares().len(), sim.chain.shares().len());
+    assert_eq!(chain.best_block().id(), sim.chain.best_block().id());
+}
+
+#[test]
+fn a_power_cut_loses_nothing_new() {
+    cut_the_power(0);
+    // Exactly an hour behind the clock is not old yet. Mining a share takes
+    // the miners' clock on, so the share is as old as `age` says.
+    cut_the_power(OLD_AFTER_SECS);
+}
+
+#[test]
+fn a_power_cut_loses_only_the_newest_commits_of_old_data() {
+    cut_the_power(2 * OLD_AFTER_SECS);
+}
+
+/// The first new share writes out every old one before it, and so does a write
+/// of the peer list.
+#[test]
+fn whatever_waits_for_the_disk_takes_the_rest_along() {
+    let disk = Disk::default();
+    let mut sim = Sim::with_chain(chain_on(&disk));
+    let still_there = |sim: &Sim| {
+        let chain = chain_on(&disk.after_a_power_cut(|| false));
+        sim.chain.storage().unwritten_commits() == 0
+            && chain.shares().len() == sim.chain.shares().len()
+    };
+    for _ in 0..2 {
+        sim.age = 2 * OLD_AFTER_SECS;
+        for _ in 0..5 {
+            sim.mine_share(alice().address);
+        }
+        assert!(sim.chain.storage().write_out_at().is_some());
+        assert!(!still_there(&sim));
+        sim.age = 0;
+        sim.mine_share(alice().address);
+        assert!(sim.chain.storage().write_out_at().is_none());
+        assert!(still_there(&sim));
+    }
+    sim.age = 2 * OLD_AFTER_SECS;
+    sim.mine_share(alice().address);
+    assert!(!still_there(&sim));
+    sim.chain.storage().save_peers(&[]).unwrap();
+    assert!(still_there(&sim));
+}
+
+/// No commit waits longer than the limit, counted from the oldest.
+#[test]
+fn the_time_counts_from_the_oldest_commit_that_waits() {
+    let disk = Disk::default();
+    let mut sim = Sim::with_chain(chain_on(&disk));
+    sim.age = 2 * OLD_AFTER_SECS;
+    sim.mine_share(alice().address);
+    let at = sim.chain.storage().write_out_at().unwrap();
+    assert!(at <= std::time::Instant::now() + WRITE_OUT_TIME);
+    sim.mine_share(alice().address);
+    assert_eq!(sim.chain.storage().write_out_at(), Some(at));
+    std::thread::sleep(WRITE_OUT_TIME);
+    // Late, the next commit writes everything out itself.
+    sim.mine_share(alice().address);
+    assert_eq!(sim.chain.storage().unwritten_commits(), 0);
+}
+
+/// Old data flushes the disk far less often.
+#[test]
+fn old_data_spares_the_disk() {
+    let flushes = |age| {
+        let disk = Disk::default();
+        let mut sim = Sim::with_chain(chain_on(&disk));
+        sim.age = age;
+        let before = disk.flushes();
+        for _ in 0..2 * WRITE_OUT_COMMITS {
+            sim.mine(alice().address, Vec::new());
+        }
+        disk.flushes() - before
+    };
+    assert!(flushes(2 * OLD_AFTER_SECS) * 10 < flushes(0));
 }

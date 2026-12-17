@@ -1177,7 +1177,8 @@ The specification prefers redb and accepts RocksDB.
 Default: redb 5.0.1, one file `chain.redb` in the data directory. It is
 written in Rust, depends only on `libc`, and needs no C++ build. Every write
 uses two-phase commit and waits until the data is on disk, so a crash
-during a commit leaves the previous commit in force. Tests that do not
+during a commit leaves the previous commit in force. Old data need not wait
+(Q136). Tests that do not
 restart use redb's in-memory backend through `Chain::new`.
 
 ### Q60. What "one version per block" means (milestone 5, 2026-12-14)
@@ -1284,8 +1285,8 @@ have grown. A version of the code that writes the best block apart from the
 tree fails this test.
 
 A kill does not lose what the operating system holds in its write cache. A
-power cut could. That case rests on redb's two-phase commit and is not
-tested.
+power cut could. Since 2026-12-17 that is tested too, on a disk made for it
+(Q136).
 
 ### Q67. The peer list, checkpoints and `scarecrowd` (milestone 5, 2026-12-14)
 
@@ -2481,3 +2482,30 @@ The reorganization across an unlock that revision 14 asks for again is a test of
 `sc-wallet` now, and CI runs it: three nodes, the wallet sending, and the real
 lock of seven days. The stand-in for RandomX makes its 5,760 blocks in seconds,
 so no build with a shorter lock was needed.
+
+### Q136. Old data need not wait for the disk (2026-12-17)
+
+Storing one block takes 4 flushes and about 45 pages of 4 KB all over the file.
+A good SSD does not notice. A cheap server's disk or a hard disk needs about a
+tenth of a second, so a node that had to catch up by days stored blocks more
+slowly than it checked them.
+
+Ruled:
+
+- A commit may skip the disk only when the share or block it stores has a
+  timestamp more than 1 hour behind the node's clock. No peer has a say in it.
+- Everything is written out at every 60th such commit, and 5 seconds after the
+  oldest one that waits. A timer sees to that, so a sync that stalls leaves
+  nothing hanging.
+- Everything else waits for the disk as before, and takes along what waits: new
+  shares and blocks, the peer list and the bans. What the node mined is on disk
+  before any peer hears of it. A clean stop writes everything out.
+- What is written out keeps the two-phase commit.
+
+A crash loses the commits since the last one written out, never part of one. The
+node fetches them again.
+
+Tests: a simulated disk loses power after each of 180 shares, with none, all
+or a random part of the unflushed writes on it. The chain opens whole every time,
+with nothing new lost. A real node over what such a disk kept syncs on to the
+same tip. The test that kills a node 20 times also runs with old data only.

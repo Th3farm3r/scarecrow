@@ -776,6 +776,7 @@ impl Node {
                 // Held already, or a block whose share is held: no hash is
                 // needed.
                 let outcome = self.finish_item(&item, None)?;
+                self.chain.storage().write_out()?;
                 if self.judge(item, Source::Local, outcome) {
                     let _ = self.retry_waiting();
                 }
@@ -1128,6 +1129,11 @@ impl Node {
                     // Its sender was banned while it waited.
                     None => Outcome::Ignored,
                 };
+                // What this node mined is on disk before anyone hears of it:
+                // no one else could give it back after a crash.
+                if matches!(source, Source::Local) {
+                    self.chain.storage().write_out()?;
+                }
                 if self.judge(*item, source, outcome) {
                     self.retry_waiting()?;
                 }
@@ -2089,6 +2095,7 @@ impl Node {
     ) -> Result<(), NetError> {
         let mut tick = tokio::time::interval(self.config.tick);
         let result = loop {
+            let write_out_at = self.chain.storage().write_out_at();
             tokio::select! {
                 event = self.swarm.select_next_some() => {
                     if let Err(error) = self.on_swarm_event(event) {
@@ -2109,10 +2116,26 @@ impl Node {
                         break Err(error);
                     }
                 }
+                // Old data need not wait for the disk, but not for long. The
+                // timer does not depend on more of it coming.
+                () = until(write_out_at) => {
+                    if let Err(error) = self.chain.storage().write_out() {
+                        break Err(error.into());
+                    }
+                }
             }
         };
+        let written = self.chain.storage().write_out();
         let saved = self.save_peers();
-        result.and(saved)
+        result.and(written.map_err(NetError::from)).and(saved)
+    }
+}
+
+/// Waits until `time`, or for ever.
+async fn until(time: Option<std::time::Instant>) {
+    match time {
+        Some(time) => tokio::time::sleep_until(time.into()).await,
+        None => std::future::pending().await,
     }
 }
 

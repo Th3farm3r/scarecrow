@@ -23,4 +23,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# A database on a simulated disk, for the test that cuts the power.
+redb.workspace = true
 sc-runtime.workspace = true

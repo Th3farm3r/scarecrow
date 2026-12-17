@@ -34,6 +34,9 @@ pub struct Sim {
     pub work: u128,
     /// Hashes computed since the last block was found.
     pub work_since_block: u128,
+    /// How far the clock of the node that adds shares is ahead of the miners',
+    /// in seconds: what it adds is that old.
+    pub age: u64,
 }
 
 impl Sim {
@@ -43,6 +46,7 @@ impl Sim {
             pow: FakePow::new(),
             work: 0,
             work_since_block: 0,
+            age: 0,
         }
     }
 
@@ -55,6 +59,7 @@ impl Sim {
             pow: FakePow::new(),
             work: u128::from(elapsed) * HASH_RATE,
             work_since_block: 0,
+            age: 0,
         }
     }
 
@@ -147,7 +152,7 @@ impl Sim {
     }
 
     pub fn add_share(&mut self, share: &Share) -> Result<Hash256, ShareError> {
-        let now = self.now();
+        let now = self.now() + self.age;
         match self.chain.add_share(share, now, &mut self.pow) {
             Ok(id) => Ok(id),
             Err(ChainError::Share(error)) => Err(error),
@@ -156,7 +161,7 @@ impl Sim {
     }
 
     pub fn add_block(&mut self, block: &Block) -> Result<Hash256, BlockError> {
-        let now = self.now();
+        let now = self.now() + self.age;
         match self.chain.add_block(block, now, &mut self.pow) {
             Ok(id) => Ok(id),
             Err(ChainError::Block(error)) => Err(error),

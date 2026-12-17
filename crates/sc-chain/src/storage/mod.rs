@@ -23,13 +23,15 @@
 
 pub(crate) mod tree;
 
+use std::cell::Cell;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use redb::backends::InMemoryBackend;
 use redb::{
-    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
-    WriteTransaction,
+    Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
+    TableDefinition, WriteTransaction,
 };
 use sc_primitives::{Block, Hash256};
 use sc_sharechain::ShareRecord;
@@ -113,9 +115,20 @@ pub struct Loaded {
     pub best_block: Hash256,
 }
 
+/// A commit of old data need not wait for the disk, but everything is written
+/// out at every so many commits.
+pub const WRITE_OUT_COMMITS: u32 = 60;
+
+/// No commit stays unwritten for longer than this.
+pub const WRITE_OUT_TIME: Duration = Duration::from_secs(5);
+
 /// The node's database.
 pub struct Storage {
     db: Database,
+    /// The commits since the last one that waited for the disk.
+    unwritten: Cell<u32>,
+    /// When the oldest of them was made.
+    oldest_unwritten: Cell<Option<Instant>>,
 }
 
 impl Storage {
@@ -125,14 +138,47 @@ impl Storage {
         std::fs::create_dir_all(data_dir).map_err(|error| {
             StorageError::Database(format!("cannot create the data directory: {error}"))
         })?;
-        let db = Database::create(data_dir.join(DATABASE_FILE))?;
-        Ok(Storage { db })
+        Ok(Storage::of(Database::create(data_dir.join(DATABASE_FILE))?))
     }
 
     /// A database held in memory, which ends with the process. Tests use it.
     pub fn in_memory() -> Result<Storage, StorageError> {
-        let db = Database::builder().create_with_backend(InMemoryBackend::new())?;
-        Ok(Storage { db })
+        Storage::with_backend(InMemoryBackend::new())
+    }
+
+    /// A database on the given disk. Tests use it to cut the power.
+    pub fn with_backend(disk: impl StorageBackend) -> Result<Storage, StorageError> {
+        Ok(Storage::of(Database::builder().create_with_backend(disk)?))
+    }
+
+    fn of(db: Database) -> Storage {
+        Storage {
+            db,
+            unwritten: Cell::new(0),
+            oldest_unwritten: Cell::new(None),
+        }
+    }
+
+    /// Writes everything out that [`Batch::commit_old`] left in memory, and
+    /// returns when it is on disk.
+    pub fn write_out(&self) -> Result<(), StorageError> {
+        if self.unwritten.get() > 0 {
+            self.begin()?.commit()?;
+        }
+        Ok(())
+    }
+
+    /// When [`Storage::write_out`] must be called at the latest, if anything
+    /// waits: [`WRITE_OUT_TIME`] after the oldest unwritten commit.
+    pub fn write_out_at(&self) -> Option<Instant> {
+        self.oldest_unwritten
+            .get()
+            .map(|oldest| oldest + WRITE_OUT_TIME)
+    }
+
+    /// How many commits a crash would lose now.
+    pub fn unwritten_commits(&self) -> u32 {
+        self.unwritten.get()
     }
 
     /// Makes a new database ready for the chain that starts at `genesis_id`,
@@ -318,14 +364,9 @@ impl Storage {
     }
 
     /// Starts a write. Nothing is written until [`Batch::commit`].
-    pub fn begin(&self) -> Result<Batch, StorageError> {
-        let mut txn = self.db.begin_write()?;
-        // A commit returns once the data is on disk.
-        txn.set_durability(Durability::Immediate)?;
-        // Two-phase commit: a crash in the middle of a commit cannot leave
-        // the database pointing at a half-written transaction.
-        txn.set_two_phase_commit(true);
-        Ok(Batch { txn })
+    pub fn begin(&self) -> Result<Batch<'_>, StorageError> {
+        let txn = self.db.begin_write()?;
+        Ok(Batch { storage: self, txn })
     }
 }
 
@@ -344,11 +385,12 @@ fn read_tree_oldest(
 
 /// One write transaction: everything that follows from one share or one
 /// block.
-pub struct Batch {
+pub struct Batch<'a> {
+    storage: &'a Storage,
     txn: WriteTransaction,
 }
 
-impl Batch {
+impl Batch<'_> {
     /// Stores a share.
     pub fn save_share(&self, record: &ShareRecord) -> Result<(), StorageError> {
         save_share(&mut self.txn.open_table(SHARES)?, record)
@@ -416,9 +458,34 @@ impl Batch {
         TreeTables::open(&self.txn)
     }
 
-    /// Writes everything in this batch to disk, at once.
-    pub fn commit(self) -> Result<(), StorageError> {
+    /// Writes everything in this batch to disk, at once, with all that waited.
+    pub fn commit(mut self) -> Result<(), StorageError> {
+        // The commit returns once the data is on disk.
+        self.txn.set_durability(Durability::Immediate)?;
+        // Two-phase commit: a crash in the middle of a commit cannot leave
+        // the database pointing at a half-written transaction.
+        self.txn.set_two_phase_commit(true);
         self.txn.commit()?;
+        self.storage.unwritten.set(0);
+        self.storage.oldest_unwritten.set(None);
+        Ok(())
+    }
+
+    /// Commits everything in this batch, at once, without waiting for the
+    /// disk, unless it is time to write out. For data that the network can
+    /// give back: a crash loses the commits since the last one written out,
+    /// each of them whole.
+    pub fn commit_old(mut self) -> Result<(), StorageError> {
+        let storage = self.storage;
+        let count = storage.unwritten.get() + 1;
+        let oldest = storage.oldest_unwritten.get().unwrap_or_else(Instant::now);
+        if count >= WRITE_OUT_COMMITS || oldest.elapsed() >= WRITE_OUT_TIME {
+            return self.commit();
+        }
+        self.txn.set_durability(Durability::None)?;
+        self.txn.commit()?;
+        storage.unwritten.set(count);
+        storage.oldest_unwritten.set(Some(oldest));
         Ok(())
     }
 }

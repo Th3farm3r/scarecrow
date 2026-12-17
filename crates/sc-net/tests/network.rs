@@ -1,11 +1,16 @@
 //! The network tests of the specification, on local nodes.
 
 mod common;
+#[path = "../../../testing/disk.rs"]
+mod disk;
 
 use std::time::{Duration, Instant};
 
 use common::{ALICE, BOB, CAROL, Net, local_config, wait_until};
+use disk::Disk;
 use sc_chain::state_root::state_root;
+use sc_chain::storage::{DATABASE_FILE, Storage};
+use sc_chain::{Chain, NativeRuntime};
 use sc_primitives::Hash256;
 
 /// The ID and state root of every block on a node's best chain, from the
@@ -475,6 +480,112 @@ fn a_node_far_behind_does_not_ask_for_the_newest_shares() {
         std::thread::sleep(Duration::from_millis(5));
     }
     net.wait_agree(&[0, newcomer], 60);
+    drop(net);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A scratch folder of this name, not there yet.
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("scarecrow-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+#[test]
+fn old_blocks_wait_for_the_disk_for_a_few_seconds_at_most() {
+    const BLOCKS: u64 = 1_510;
+    let dir = scratch("disk");
+    let newest = common::build_chain_in(&dir, *ALICE, BLOCKS);
+    // The whole chain is old: the newcomer hears nothing new that would write
+    // the rest out.
+    let now = newest + 2 * sc_chain::chain::OLD_AFTER_SECS;
+    let mut net = Net::start_at(0, common::TestClock::at(now));
+    let mut config = local_config(vec![]);
+    config.data_dir = Some(dir.clone());
+    net.add_node_with(config);
+    let newcomer = net.add_node();
+    let waiting = |net: &Net| net.call(newcomer, |node| node.chain().storage().unwritten_commits());
+
+    let mut most = 0;
+    wait_until(120, "the newcomer to sync", || {
+        most = most.max(waiting(&net));
+        net.best_height(newcomer) == BLOCKS
+    });
+    assert!(most > 1, "every commit waited for the disk");
+    let limit = sc_chain::storage::WRITE_OUT_TIME.as_secs() + 3;
+    wait_until(limit, "the rest to be on the disk", || waiting(&net) == 0);
+
+    // What is new is on the disk as soon as the node holds it.
+    for miner in [0, newcomer] {
+        for _ in 0..10 {
+            let mined = net.mine(miner, *BOB);
+            net.wait_for_share(&[0, newcomer], mined.id);
+            assert_eq!(waiting(&net), 0);
+        }
+    }
+    drop(net);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_node_that_lost_power_while_it_caught_up_syncs_on_to_the_same_tip() {
+    const BLOCKS: u64 = 400;
+    let dir = scratch("power-source");
+    let now = common::build_chain_in(&dir, *ALICE, BLOCKS);
+    let blocks: Vec<sc_primitives::Block> = {
+        let source = Chain::open(Box::new(NativeRuntime), &dir).unwrap();
+        (1..=BLOCKS)
+            .map(|height| {
+                let best = *source.best_block().id();
+                let block = source.blocks().ancestor_at_height(&best, height).unwrap();
+                block.block().clone()
+            })
+            .collect()
+    };
+    let mut net = Net::start_at(0, common::TestClock::at(now));
+    let mut config = local_config(vec![]);
+    config.data_dir = Some(dir.clone());
+    net.add_node_with(config);
+
+    // Where the power goes, and how many of 4 unflushed writes the disk kept.
+    for (round, (last, kept)) in [(37, 0), (151, 1), (222, 2), (303, 3), (389, 4)]
+        .into_iter()
+        .enumerate()
+    {
+        let disk = Disk::default();
+        let storage = Storage::with_backend(disk.clone()).unwrap();
+        let mut chain = Chain::with_storage(Box::new(NativeRuntime), storage).unwrap();
+        let mut pow = common::fake_pow::FakePow::new();
+        for block in &blocks[..last] {
+            let later = now + 2 * sc_chain::chain::OLD_AFTER_SECS;
+            chain.add_block(block, later, &mut pow).unwrap();
+        }
+        assert!(chain.storage().unwritten_commits() > 0);
+        let mut random: u64 = 0x5eed + round as u64;
+        let left = disk.after_a_power_cut(|| {
+            random = random
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            random >> 62 < kept
+        });
+
+        let folder = scratch(&format!("power-{round}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(DATABASE_FILE), left.contents()).unwrap();
+        let mut config = local_config(vec![net.address_of(0)]);
+        config.data_dir = Some(folder.clone());
+        let index = net.add_node_with(config);
+        net.wait_agree(&[0, index], 60);
+        assert_eq!(best_chain(&net, 0), best_chain(&net, index));
+        net.call(index, |node| {
+            let best = node.chain().best_block();
+            let from_nothing = state_root(node.chain().best_state());
+            let stored = node.chain().storage().root_at(best.height()).unwrap();
+            assert_eq!(stored, Some(from_nothing));
+            assert_eq!(from_nothing, best.block().candidate.state_root);
+        });
+        let _ = std::fs::remove_dir_all(&folder);
+    }
     drop(net);
     let _ = std::fs::remove_dir_all(&dir);
 }
