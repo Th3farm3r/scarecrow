@@ -28,7 +28,9 @@ grep -q '"randomx_jit":true' "$work/info"
 grep -q '"enough_memory_to_mine":true' "$work/info"
 
 # The address of a key in this repository's vectors, which anyone can spend from.
-address=$(sed -n 's/.*\(tscrw1q9[0-9a-z]*\).*/\1/p' crates/sc-crypto/tests/vectors/crypto_vectors.txt | head -n 1)
+# After `tscrw1q`, these four letters are those of scheme 0x03, ML-DSA-87.
+address=$(sed -n 's/.*\(tscrw1q[vdw0][0-9a-z]*\).*/\1/p' crates/sc-crypto/tests/vectors/crypto_vectors.txt | head -n 1)
+[ -n "$address" ] || { echo "no address of an ML-DSA-87 key in the vectors"; exit 1; }
 ask start_mining "[\"$address\",1]"
 for _ in $(seq 120); do
     ask get_mining_status '[]' >"$work/status"
