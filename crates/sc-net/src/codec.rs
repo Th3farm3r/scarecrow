@@ -104,7 +104,11 @@ mod tests {
     use crate::protocol::sync_protocol;
 
     fn protocol() -> StreamProtocol {
-        StreamProtocol::try_from_owned(sync_protocol(sc_primitives::Network::Testnet)).unwrap()
+        StreamProtocol::try_from_owned(sync_protocol(
+            sc_primitives::Network::Testnet,
+            &sc_primitives::Hash256::ZERO,
+        ))
+        .unwrap()
     }
 
     #[test]

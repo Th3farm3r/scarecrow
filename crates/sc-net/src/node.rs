@@ -487,6 +487,7 @@ impl Node {
         clock: Arc<dyn Clock>,
     ) -> Result<Node, NetError> {
         let network = config.network;
+        let genesis = *chain.blocks().genesis_id();
         let transport = |error: &dyn std::fmt::Display| NetError::Transport(error.to_string());
 
         // A new identity at each start. Bans and the peer list do not need
@@ -506,8 +507,8 @@ impl Node {
             .map_err(|error| transport(&error))?;
         let gossip = gossipsub::Behaviour::new(MessageAuthenticity::Anonymous, gossip_config)
             .map_err(|error| transport(&error))?;
-        let protocol =
-            StreamProtocol::try_from_owned(sync_protocol(network)).map_err(|e| transport(&e))?;
+        let protocol = StreamProtocol::try_from_owned(sync_protocol(network, &genesis))
+            .map_err(|e| transport(&e))?;
         let sync = request_response::Behaviour::with_codec(
             Codec,
             [(protocol, ProtocolSupport::Full)],
@@ -542,9 +543,9 @@ impl Node {
             .with_swarm_config(|swarm| swarm.with_idle_connection_timeout(Duration::from_secs(120)))
             .build();
 
-        let shares_topic = IdentTopic::new(shares_topic(network));
-        let blocks_topic = IdentTopic::new(blocks_topic(network));
-        let transactions_topic = IdentTopic::new(transactions_topic(network));
+        let shares_topic = IdentTopic::new(shares_topic(network, &genesis));
+        let blocks_topic = IdentTopic::new(blocks_topic(network, &genesis));
+        let transactions_topic = IdentTopic::new(transactions_topic(network, &genesis));
         for topic in [&shares_topic, &blocks_topic, &transactions_topic] {
             swarm
                 .behaviour_mut()

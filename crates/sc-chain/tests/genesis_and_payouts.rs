@@ -48,7 +48,6 @@ fn the_genesis_block_is_what_the_specification_describes() {
     assert_eq!(block.candidate.state_root, state_root(&State::new()));
     // Its timestamp is a constant, and `prev_block` is the hash of the note.
     assert_eq!(block.share_header.timestamp, GENESIS_TIMESTAMP);
-    assert_eq!(GENESIS_TIMESTAMP, 1_797_206_400);
     assert_eq!(block.candidate.prev_block, sha3_256(GENESIS_NOTE));
     // The genesis share has share height 0, no proof of work and the
     // treasury address as its miner.

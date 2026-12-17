@@ -129,24 +129,32 @@ pub enum Response {
     Refused,
 }
 
+/// What every protocol name starts with: the chain ID and the first 8 bytes of
+/// the genesis ID. Nodes of another chain, or of an earlier start of the same
+/// network, then share no protocol with this node and are let go at once.
+fn chain_name(network: Network, genesis: &Hash256) -> String {
+    let start: String = genesis.0[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("/scarecrow/{}/{start}", network.chain_id())
+}
+
 /// The gossip topic for shares that are not blocks.
-pub fn shares_topic(network: Network) -> String {
-    format!("/scarecrow/{}/shares", network.chain_id())
+pub fn shares_topic(network: Network, genesis: &Hash256) -> String {
+    format!("{}/shares", chain_name(network, genesis))
 }
 
 /// The gossip topic for blocks.
-pub fn blocks_topic(network: Network) -> String {
-    format!("/scarecrow/{}/blocks", network.chain_id())
+pub fn blocks_topic(network: Network, genesis: &Hash256) -> String {
+    format!("{}/blocks", chain_name(network, genesis))
 }
 
 /// The gossip topic for transactions.
-pub fn transactions_topic(network: Network) -> String {
-    format!("/scarecrow/{}/transactions", network.chain_id())
+pub fn transactions_topic(network: Network, genesis: &Hash256) -> String {
+    format!("{}/transactions", chain_name(network, genesis))
 }
 
 /// The name of the request-response protocol.
-pub fn sync_protocol(network: Network) -> String {
-    format!("/scarecrow/{}/sync/{PROTOCOL_VERSION}", network.chain_id())
+pub fn sync_protocol(network: Network, genesis: &Hash256) -> String {
+    format!("{}/sync/{PROTOCOL_VERSION}", chain_name(network, genesis))
 }
 
 #[cfg(test)]
@@ -191,15 +199,22 @@ mod tests {
     }
 
     #[test]
-    fn the_topics_name_the_chain() {
-        let id = Network::Testnet.chain_id();
+    fn every_protocol_name_holds_the_chain_and_its_genesis() {
+        let genesis = Hash256([0xab; 32]);
+        let names = [
+            shares_topic,
+            blocks_topic,
+            transactions_topic,
+            sync_protocol,
+        ];
         assert_eq!(
-            shares_topic(Network::Testnet),
-            format!("/scarecrow/{id}/shares")
+            shares_topic(Network::Testnet, &genesis),
+            "/scarecrow/2/abababababababab/shares"
         );
-        assert_ne!(
-            blocks_topic(Network::Testnet),
-            blocks_topic(Network::Mainnet)
-        );
+        for name in names {
+            let ours = name(Network::Testnet, &genesis);
+            assert_ne!(ours, name(Network::Mainnet, &genesis));
+            assert_ne!(ours, name(Network::Testnet, &Hash256::ZERO));
+        }
     }
 }

@@ -2509,3 +2509,15 @@ Tests: a simulated disk loses power after each of 180 shares, with none, all
 or a random part of the unflushed writes on it. The chain opens whole every time,
 with nothing new lost. A real node over what such a disk kept syncs on to the
 same tip. The test that kills a node 20 times also runs with old data only.
+
+### Q137. Nodes of another genesis (2026-12-17)
+
+The handshake compares the chain ID, and the test network keeps chain ID 2
+through every start. A node left over from a release candidate, or built from
+older code, was taken for a peer. Neither side took anything from the other, but
+the two disconnected and reconnected twice a second for as long as both ran.
+
+Default: the gossip topics and the sync protocol name the first 8 bytes of the
+genesis ID after the chain ID. A peer that does not speak the sync protocol is
+dropped at once, as before, and dialled again less and less often. No message,
+rule or stored data changes.
