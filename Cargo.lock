@@ -3231,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "sc-chain"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "anyhow",
  "borsh",
@@ -3247,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "sc-crypto"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "aws-lc-rs",
  "bech32",
@@ -3261,7 +3261,7 @@ dependencies = [
 
 [[package]]
 name = "sc-net"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "borsh",
  "futures",
@@ -3279,7 +3279,7 @@ dependencies = [
 
 [[package]]
 name = "sc-node"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "getrandom 0.4.4",
  "hex",
@@ -3310,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "sc-pow"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "cmake",
  "proptest",
@@ -3319,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "sc-primitives"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "borsh",
  "proptest",
@@ -3327,14 +3327,14 @@ dependencies = [
 
 [[package]]
 name = "sc-private-file"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "sc-release"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "getrandom 0.4.4",
  "hex",
@@ -3346,7 +3346,7 @@ dependencies = [
 
 [[package]]
 name = "sc-runtime"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "proptest",
  "sc-primitives",
@@ -3354,7 +3354,7 @@ dependencies = [
 
 [[package]]
 name = "sc-sharechain"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "borsh",
  "proptest",
@@ -3366,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "sc-wallet"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "argon2",
  "bip39",

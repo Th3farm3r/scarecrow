@@ -59,15 +59,18 @@ fn networks_have_distinct_chain_ids_and_prefixes() {
 }
 
 #[test]
-fn the_genesis_timestamp_is_midnight_utc_on_14_december_2026() {
-    // 20,801 days after 1 January 1970.
-    assert_eq!(GENESIS_TIMESTAMP, 20_801 * 86_400);
-    assert_eq!(GENESIS_TIMESTAMP, 1_797_206_400);
+fn the_genesis_timestamp_is_the_start_of_the_network() {
+    // 16:00 UTC, 20,805 days after 1 January 1970.
+    assert_eq!(GENESIS_TIMESTAMP, 20_805 * 86_400 + 16 * 3_600);
+    assert_eq!(GENESIS_TIMESTAMP, 1_797_609_600);
 }
 
 #[test]
 fn the_genesis_note_is_short_text() {
-    assert_eq!(GENESIS_NOTE, b"Scarecrow test network, phase 1.");
+    assert_eq!(
+        GENESIS_NOTE,
+        b"Scarecrow test network, phase 1. Bitcoin 980558 00000000000000000000b42a5caed9ba9a5755844c9ef88f133b387f09a49a88."
+    );
     assert!(GENESIS_NOTE.is_ascii());
 }
 
