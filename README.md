@@ -50,7 +50,9 @@ Releases are for x86-64 Linux: `scarecrow-<version>-linux-x86_64.tar.gz`,
 The node and the wallet also build and pass their tests on x86-64 Windows.
 `release/build-windows.sh` makes `scarecrow-<version>-windows-x86_64.zip` with
 `scarecrowd.exe` and `scarecrow-cli.exe`, and GitHub Actions runs it for each
-commit. Those files are not signed or published yet.
+commit. It builds in `C:\scarecrow-build`. No other folder on `C:` may begin with
+"scarec": Windows numbers such folders in their short names, which end up in the
+programs and change their bytes. Those files are not signed or published yet.
 
 ### Verifying it
 
