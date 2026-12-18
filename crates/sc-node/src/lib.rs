@@ -16,5 +16,6 @@ pub mod memory;
 pub mod miner;
 pub mod mining;
 pub mod mining_control;
+pub mod mining_gate;
 pub mod rpc;
 pub mod rpc_server;

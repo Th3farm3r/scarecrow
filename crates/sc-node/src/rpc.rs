@@ -117,7 +117,8 @@ pub struct Info {
     pub block_difficulty: String,
     /// The difficulty the next share must meet.
     pub share_difficulty: String,
-    /// Connected peers.
+    /// Connected peers on this network: those that have sent their
+    /// handshake. A node of another chain or protocol version is not one.
     pub peers: usize,
     /// Whether the node is catching up with its peers.
     pub syncing: bool,
@@ -330,6 +331,10 @@ pub struct MiningStatus {
     /// While the miner waits for the network to start: when it begins, as
     /// a Unix time. It computes nothing until then.
     pub begins_at: Option<u64>,
+    /// While the miner waits after the start, why: `peers`, for a peer on
+    /// this network, or `catching_up`, until the node has caught up. It
+    /// computes nothing meanwhile.
+    pub waits_for: Option<&'static str>,
 }
 
 /// The answer to `get_transaction`.
@@ -651,7 +656,7 @@ pub fn info(node: &Node, mines: bool, enough_memory: Option<bool>) -> Info {
             .map_or_else(|_| "unknown".to_string(), |d| d.to_string()),
         share_difficulty: share_difficulty_after(chain.shares(), best_share)
             .map_or_else(|_| "unknown".to_string(), |d| d.to_string()),
-        peers: node.connected_peers().len(),
+        peers: node.network_peers(),
         syncing: node.is_syncing(),
         clock_warning: node.clock_seems_slow(),
         randomx_mode: if mines { "fast" } else { "light" }.to_string(),
@@ -803,6 +808,7 @@ pub fn mining_status(node: &Node, state: MiningState) -> Result<MiningStatus, Er
             estimated_next_block_payout: Amount(0),
             error: state.error,
             begins_at: None,
+            waits_for: None,
         });
     };
     let chain = node.chain();
@@ -822,6 +828,10 @@ pub fn mining_status(node: &Node, state: MiningState) -> Result<MiningStatus, Er
         estimated_next_block_payout: Amount(estimate),
         error: None,
         begins_at: mining.stats.begins(),
+        waits_for: mining
+            .stats
+            .waits_for()
+            .map(crate::mining_gate::Waits::name),
     })
 }
 

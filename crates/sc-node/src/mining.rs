@@ -16,9 +16,12 @@
 //! Before the network starts, a miner that is switched on waits: no share
 //! could count yet ([`first_share_counts_at`]). It builds its dataset
 //! [`PREPARE_AHEAD_SECS`] before, and begins by itself.
+//!
+//! After the start it works only with the network: [`crate::mining_gate`].
+//! Every [`REPORT_EVERY`] it says in the log what it does, or why it waits.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +34,7 @@ use sc_primitives::constants::{
 use sc_primitives::{Address, Hash256, Share};
 
 use crate::miner::{Miner, MinerError};
+use crate::mining_gate::{Change, Gate, Look, Waits};
 
 /// How many hashes each thread computes between checks for a new best
 /// share, best block or pool. In fast mode a batch takes a fraction of a
@@ -46,6 +50,12 @@ pub const PREPARE_AHEAD_SECS: u64 = 180;
 
 /// How often a waiting miner looks at the clock and at its switch.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
+
+/// How often a miner says in the log what it does.
+pub const REPORT_EVERY: Duration = Duration::from_secs(60);
+
+/// How often a miner held back by its gate looks again.
+const GATE_LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// The first moment, by the node's clock, at which a share can count.
 ///
@@ -102,6 +112,9 @@ pub struct MiningStats {
     /// While the miner waits for the network to start: when it begins, as
     /// a Unix time. Zero while it does not wait.
     pub begins_at: AtomicU64,
+    /// Why the miner waits after the start: 0 while it works, 1 for a peer,
+    /// 2 while the node catches up.
+    waits: AtomicU8,
     /// The hash count at moments over the last [`HASH_RATE_SPAN`].
     samples: Mutex<VecDeque<(Instant, u64)>>,
 }
@@ -110,6 +123,24 @@ impl MiningStats {
     /// When a miner that waits for the network's start begins.
     pub fn begins(&self) -> Option<u64> {
         Some(self.begins_at.load(Ordering::Relaxed)).filter(|at| *at != 0)
+    }
+
+    /// Why the miner waits after the start, if it does.
+    pub fn waits_for(&self) -> Option<Waits> {
+        match self.waits.load(Ordering::Relaxed) {
+            1 => Some(Waits::Peers),
+            2 => Some(Waits::CatchingUp),
+            _ => None,
+        }
+    }
+
+    fn set_waits(&self, waits: Option<Waits>) {
+        let value = match waits {
+            None => 0,
+            Some(Waits::Peers) => 1,
+            Some(Waits::CatchingUp) => 2,
+        };
+        self.waits.store(value, Ordering::Relaxed);
     }
 
     fn add_hashes(&self, count: u64) {
@@ -154,6 +185,95 @@ struct Basis {
     pool: u64,
 }
 
+/// What the miner sees of the node between batches.
+struct Seen {
+    basis: Basis,
+    look: Look,
+    height: u64,
+}
+
+fn see(node: &NodeClient) -> Result<Seen, MiningError> {
+    node.call(|node| {
+        let chain = node.chain();
+        Seen {
+            basis: Basis {
+                best_share: *chain.best_share().id(),
+                best_block: *chain.best_block().id(),
+                pool: node.pool().generation(),
+            },
+            look: Look {
+                peers: node.network_peers(),
+                syncing: node.is_syncing(),
+                best_share: chain.best_share().height(),
+            },
+            height: chain.best_block().height(),
+        }
+    })
+    .ok_or(MiningError::NodeStopped)
+}
+
+/// `count` of `thing`, as "1 peer" or "2 peers".
+fn count(count: u64, thing: &str) -> String {
+    if count == 1 {
+        format!("1 {thing}")
+    } else {
+        format!("{count} {thing}s")
+    }
+}
+
+/// Asks the gate, and writes what changed and, every [`REPORT_EVERY`], what
+/// the miner does into the log.
+struct Watch {
+    gate: Gate,
+    reported: Option<Instant>,
+}
+
+impl Watch {
+    fn look(&mut self, clock: &dyn Clock, seen: &Seen, stats: &MiningStats) -> Result<(), Waits> {
+        let (answer, change) = self.gate.look(clock.now(), seen.look);
+        stats.set_waits(answer.err());
+        match change {
+            Change::None => {}
+            Change::Begins => tracing::info!(
+                "mining begins: {}, height {}",
+                count(seen.look.peers as u64, "peer"),
+                seen.height
+            ),
+            Change::BeginsStuck => tracing::warn!(
+                "mining begins although a peer claims a higher block: nothing new arrived for {} minutes",
+                crate::mining_gate::STUCK_AFTER_SECS / 60
+            ),
+            Change::Pauses => tracing::warn!(
+                "mining pauses: no peer on this network for {} minutes. It goes on by itself once one is back",
+                crate::mining_gate::PAUSE_AFTER_SECS / 60
+            ),
+        }
+        if self.reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY) {
+            self.reported = Some(Instant::now());
+            let ordering = Ordering::Relaxed;
+            match answer {
+                Ok(()) => tracing::info!(
+                    "mining: {}, height {}, {} found, {} H/s",
+                    count(seen.look.peers as u64, "peer"),
+                    seen.height,
+                    count(
+                        stats.shares.load(ordering) + stats.blocks.load(ordering),
+                        "share"
+                    ),
+                    stats.hash_rate()
+                ),
+                Err(waits) => tracing::info!(
+                    "mining waits: {}. Height {}, {}",
+                    waits.words(),
+                    seen.height,
+                    count(seen.look.peers as u64, "peer")
+                ),
+            }
+        }
+        answer
+    }
+}
+
 /// Why mining stopped.
 #[derive(Debug)]
 pub enum MiningError {
@@ -181,12 +301,14 @@ impl std::fmt::Display for MiningError {
 impl std::error::Error for MiningError {}
 
 /// Mines on `node` for `address` with `threads` threads until `stop` is set
-/// or the node stops.
+/// or the node stops. Only with the network, unless `alone`: see
+/// [`crate::mining_gate`].
 pub fn run(
     node: &NodeClient,
     address: Address,
     threads: usize,
     clock: Arc<dyn Clock>,
+    alone: bool,
     stop: &AtomicBool,
     stats: &MiningStats,
 ) -> Result<(), MiningError> {
@@ -211,7 +333,15 @@ pub fn run(
     })? {
         return Ok(());
     }
+    let mut watch = Watch {
+        gate: Gate::new(alone),
+        reported: None,
+    };
     while !stop.load(Ordering::Relaxed) {
+        if watch.look(clock.as_ref(), &see(node)?, stats).is_err() {
+            std::thread::sleep(GATE_LOOK_EVERY);
+            continue;
+        }
         let now = clock.now();
         let (template, basis) = node
             .call(move |node| {
@@ -294,14 +424,8 @@ pub fn run(
             }
             stats.add_hashes(batch);
             first_nonce = first_nonce.saturating_add(batch);
-            let current = node
-                .call(|node| Basis {
-                    best_share: *node.chain().best_share().id(),
-                    best_block: *node.chain().best_block().id(),
-                    pool: node.pool().generation(),
-                })
-                .ok_or(MiningError::NodeStopped)?;
-            if current != basis {
+            let seen = see(node)?;
+            if seen.basis != basis || watch.look(clock.as_ref(), &seen, stats).is_err() {
                 break;
             }
         }

@@ -93,7 +93,7 @@ fn serve(net: &Net, index: usize, cookie: Cookie) -> (tokio::runtime::Runtime, S
         .unwrap();
     let context = RpcContext {
         node: net.node(index).client(),
-        mining: MiningControl::new(net.node(0).client(), net.clock.clone()),
+        mining: MiningControl::new(net.node(0).client(), net.clock.clone(), true),
     };
     let (bound, handle) = runtime
         .block_on(rpc_server::serve(

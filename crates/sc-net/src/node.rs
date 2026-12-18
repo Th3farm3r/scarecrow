@@ -651,6 +651,16 @@ impl Node {
         self.peers.keys().copied().collect()
     }
 
+    /// How many peers are on this node's network: connected, with a
+    /// handshake. A node of another chain or protocol version connects, but
+    /// its handshake never arrives, and it is dropped.
+    pub fn network_peers(&self) -> usize {
+        self.peers
+            .values()
+            .filter(|peer| peer.handshake.is_some())
+            .count()
+    }
+
     /// How many connections this node dialed, and how many it accepted.
     pub fn connection_counts(&self) -> (usize, usize) {
         let outbound = self.peers.values().filter(|peer| peer.outbound).count();

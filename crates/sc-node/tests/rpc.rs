@@ -385,7 +385,7 @@ fn start_mining_refuses_what_could_not_work() {
 fn start_mining_runs_the_real_miner() {
     let net = Net::start(1);
     net.mine_blocks(0, *ALICE, 1, &[0]);
-    let mining = MiningControl::new(net.node(0).client(), net.clock.clone());
+    let mining = MiningControl::new(net.node(0).client(), net.clock.clone(), true);
     let served = Served::with_miner(&net, 0, cookie("real"), mining.clone());
     let alice = text(&net, &ALICE);
     let threads = std::thread::available_parallelism().unwrap().get();
@@ -410,7 +410,7 @@ fn the_miner_waits_for_the_network_to_start() {
     use sc_node::mining::first_share_counts_at;
     use sc_primitives::constants::GENESIS_TIMESTAMP;
     let net = Net::start_at(1, TestClock::at(GENESIS_TIMESTAMP - 3 * 3_600));
-    let mining = MiningControl::new(net.node(0).client(), net.clock.clone());
+    let mining = MiningControl::new(net.node(0).client(), net.clock.clone(), true);
     let served = Served::with_miner(&net, 0, cookie("waits"), mining.clone());
     let alice = text(&net, &ALICE);
     for _ in 0..2 {
@@ -440,7 +440,7 @@ fn the_waiting_miner_begins_at_the_start() {
     use sc_node::mining::first_share_counts_at;
     let begins = first_share_counts_at();
     let net = Net::start_at(1, TestClock::at(begins - 10));
-    let mining = MiningControl::new(net.node(0).client(), net.clock.clone());
+    let mining = MiningControl::new(net.node(0).client(), net.clock.clone(), true);
     mining.start(*ALICE, 2).unwrap();
     let stats = mining.state().running.unwrap().stats;
     wait_until(10, "it waits", || stats.begins() == Some(begins));
@@ -454,6 +454,59 @@ fn the_waiting_miner_begins_at_the_start() {
     assert_eq!(stats.begins(), None);
     // The node took it. The test network checks proof of work with a
     // stand-in, so a share of real RandomX goes no further.
+    mining.stop();
+    wait_until(30, "the miner's end", || !mining.holds_memory());
+}
+
+/// Without a peer on its network, a miner computes nothing and says why. It
+/// ends at once when switched off. With `--mine-alone`'s setting it would
+/// mine: see the tests above.
+#[test]
+fn a_miner_without_a_peer_waits_for_one() {
+    let net = Net::start(1);
+    net.mine_blocks(0, *ALICE, 1, &[0]);
+    let mining = MiningControl::new(net.node(0).client(), net.clock.clone(), false);
+    let served = Served::with_miner(&net, 0, cookie("alone"), mining.clone());
+    served.ok("start_mining", vec![text(&net, &ALICE).into(), 2.into()]);
+    wait_until(10, "it waits for a peer", || {
+        served.ok("get_mining_status", vec![])["waits_for"] == "peers"
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    let status = served.ok("get_mining_status", vec![]);
+    assert_eq!(status["mining"], true);
+    assert_eq!(status["hash_rate"], 0);
+    assert_eq!(status["error"], Value::Null);
+    let stats = mining.state().running.unwrap().stats;
+    assert_eq!(stats.hashes.load(Ordering::Relaxed), 0);
+    assert_eq!(served.ok("get_info", vec![])["peers"], 0);
+    let switched = std::time::Instant::now();
+    served.ok("stop_mining", vec![]);
+    wait_until(3, "it ends at once", || !mining.holds_memory());
+    assert!(switched.elapsed() < Duration::from_secs(2));
+}
+
+/// A waiting miner begins by itself once a peer on its network connects
+/// and the node has caught up.
+#[test]
+#[ignore = "builds the 2 GB dataset; ci/check.sh runs it"]
+fn the_miner_begins_once_a_peer_connects() {
+    let mut net = Net::start(1);
+    net.mine_blocks(0, *ALICE, 1, &[0]);
+    let mining = MiningControl::new(net.node(0).client(), net.clock.clone(), false);
+    mining.start(*ALICE, 2).unwrap();
+    let stats = mining.state().running.unwrap().stats;
+    wait_until(10, "it waits for a peer", || {
+        stats.waits_for() == Some(sc_node::mining_gate::Waits::Peers)
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(stats.hashes.load(Ordering::Relaxed), 0, "nothing before");
+    let other = net.add_node();
+    net.wait_fully_connected(&[0, other]);
+    wait_until(120, "the first hashes", || {
+        assert_eq!(mining.state().error, None);
+        stats.hashes.load(Ordering::Relaxed) > 0
+    });
+    assert_eq!(stats.waits_for(), None);
     mining.stop();
     wait_until(30, "the miner's end", || !mining.holds_memory());
 }

@@ -121,7 +121,7 @@ and logs to standard error.
 ### Mining
 
 ```
-scarecrowd --mine --address <address> [--threads <n>]
+scarecrowd --mine --address <address> [--threads <n>] [--mine-alone]
 ```
 
 The miner uses RandomX's fast mode, which needs about 2 GB of memory, and by
@@ -132,6 +132,24 @@ both heights. The RPC's `start_mining` and `stop_mining` switch the miner while
 the node runs. Before the network starts, a miner that is switched on
 waits: it computes nothing, builds its dataset three minutes ahead, and
 begins once a share can count, 59 seconds before the genesis time.
+
+After the start, the miner works only with the network, because shares
+mined without it are lost when the node meets the real chain:
+
+- It begins once the node has a peer on its network and has caught up once.
+  A node of another release or genesis connects, but is not such a peer.
+- With no peer for 2 minutes it pauses, and goes on by itself once a peer is
+  back and the node has caught up again.
+- No single peer can hold it back: if a peer claims a higher block and
+  nothing new arrives for 10 minutes, the miner begins anyway, and says so.
+- `--mine-alone` lets the miner, started by `--mine` or over the RPC, work
+  without peers, for private networks and tests.
+
+The node says what goes on. At the start it logs its version and the genesis
+it belongs to, with the genesis time and note. With no peer on its network
+after 30 seconds it warns: "Not connected to the network. Check that this is
+the newest release and that port 28280 may go out." While it mines, it logs
+one line a minute: peers, height and shares found, or why it waits.
 
 ### RPC
 
@@ -164,7 +182,7 @@ IP address.
 
 | Method | Parameters | Returns |
 | --- | --- | --- |
-| `get_info` | | Best block and share, their difficulties, peer count, whether the node is syncing. Also whether the clock seems slow, the RandomX mode in use, and whether the machine has the memory to mine |
+| `get_info` | | Best block and share, their difficulties, the number of peers on this network, whether the node is syncing. Also whether the clock seems slow, the RandomX mode in use, and whether the machine has the memory to mine |
 | `get_block` | height or block ID | The block, its transactions and what it paid |
 | `get_share` | share ID | The share |
 | `get_account` | address | Spendable balance, nonce, the next nonce counting the pool, locked amounts with unlock heights |
@@ -172,7 +190,7 @@ IP address.
 | `get_transaction` | transaction ID | Whether it is in the pool, in a block, or unknown |
 | `get_pool` | page, from 0 (default 0) | Up to 500 transactions of the pool, the highest fee per byte first: ID, sender, recipient, amount, fee and size. Also how many there are, and how many pages |
 | `submit_transaction` | Borsh encoding in hex | The transaction ID. Local address only |
-| `get_mining_status` | | Hash rate, shares and blocks found, estimated payout, why the miner ended if it failed, and `begins_at` while it waits for the network to start. Local address only |
+| `get_mining_status` | | Hash rate, shares and blocks found, estimated payout, why the miner ended if it failed, `begins_at` while it waits for the network to start, and `waits_for`, `peers` or `catching_up`, while it waits for the network after the start. Local address only |
 | `start_mining` | address, threads | Mines to the address, in place of any other miner of the node, and returns the mining status. Local address only |
 | `stop_mining` | | Stops mining, and returns the mining status. Local address only |
 | `subscribe` | | Over WebSocket: new shares, new blocks and best-chain changes |

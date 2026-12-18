@@ -67,10 +67,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl MiningControl {
-    /// A switch for mining on `node`. The miner is off.
-    pub fn new(node: NodeClient, clock: Arc<dyn Clock>) -> MiningControl {
+    /// A switch for mining on `node`. The miner is off. When on, it works
+    /// only with the network, unless `alone`: see [`crate::mining_gate`].
+    pub fn new(node: NodeClient, clock: Arc<dyn Clock>, alone: bool) -> MiningControl {
         MiningControl::with_miner(move |address, threads, stop, stats| {
-            mining::run(&node, address, threads, Arc::clone(&clock), stop, stats)
+            mining::run(
+                &node,
+                address,
+                threads,
+                Arc::clone(&clock),
+                alone,
+                stop,
+                stats,
+            )
         })
     }
 
@@ -127,7 +136,10 @@ impl MiningControl {
                     }
                 }
             })?;
-        tracing::info!("mining with {threads} threads");
+        tracing::info!(
+            "mining with {threads} thread{}",
+            if threads == 1 { "" } else { "s" }
+        );
         *last = Some(Session {
             info,
             stop,

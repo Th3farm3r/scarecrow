@@ -290,6 +290,8 @@ fn main() {
                     test_address(fill),
                     threads,
                     Arc::new(SystemClock),
+                    // The measurement's nodes may stand alone.
+                    true,
                     &stop,
                     &stats[index],
                 );

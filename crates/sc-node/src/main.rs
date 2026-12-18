@@ -13,6 +13,11 @@
 //!   28280 on every IPv4 interface.
 //! - `--mine`: starts the built-in miner with the node. It needs `--address`.
 //!   The RPC's `start_mining` and `stop_mining` switch it while the node runs.
+//!   The miner works only with the network: it waits for a peer and for the
+//!   node to catch up, and pauses without a peer. See
+//!   `sc_node::mining_gate`.
+//! - `--mine-alone`: the miner, started by `--mine` or over the RPC, works
+//!   without peers too. For private networks and tests.
 //! - `--address <address>`: the address that receives mining rewards. The
 //!   node refuses one the wallet cannot sign for.
 //! - `--threads <n>`: miner threads. The default is half the cores.
@@ -24,6 +29,9 @@
 //!   loopback needs the next two options.
 //! - `--rpc-public-cert <file>`, `--rpc-public-key <file>`: the TLS
 //!   certificate chain and key of `--rpc-public`, both PEM.
+//!
+//! At the start it says its version and the genesis it belongs to, and
+//! with no peer on its network after [`NO_PEER_WARNING_SECS`] it warns.
 
 #![forbid(unsafe_code)]
 
@@ -39,12 +47,12 @@ use sc_node::mining_control::MiningControl;
 use sc_node::rpc::RpcContext;
 use sc_node::rpc_server::{self, Cookie, Endpoint, Tls, check_local_address, check_public_address};
 use sc_pow::{ProofOfWork, SharedCaches, Verifier, self_test};
-use sc_primitives::constants::{DEFAULT_RPC_PORT, TESTNET_SEEDS};
+use sc_primitives::constants::{DEFAULT_RPC_PORT, GENESIS_NOTE, GENESIS_TIMESTAMP, TESTNET_SEEDS};
 use sc_primitives::{Address, Network};
 
 const USAGE: &str = "usage: scarecrowd [--network testnet] [--data-dir <path>] \
                      [--seed <address>]... [--listen <ip:port>]... \
-                     [--mine --address <address> [--threads <n>]] \
+                     [--mine --address <address> [--threads <n>]] [--mine-alone] \
                      [--rpc-bind <ip:port>] \
                      [--rpc-public <ip:port> \
                      [--rpc-public-cert <file> --rpc-public-key <file>]]";
@@ -56,6 +64,7 @@ struct Options {
     seeds: Vec<Multiaddr>,
     listen: Vec<Multiaddr>,
     mine: bool,
+    mine_alone: bool,
     address: Option<Address>,
     threads: Option<usize>,
     rpc_bind: SocketAddr,
@@ -90,6 +99,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, Stop> {
         seeds: Vec::new(),
         listen: Vec::new(),
         mine: false,
+        mine_alone: false,
         address: None,
         threads: None,
         rpc_bind: SocketAddr::from(([127, 0, 0, 1], DEFAULT_RPC_PORT)),
@@ -125,6 +135,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, Stop> {
                     .push(tcp_multiaddr(socket_address("--listen", &text)?));
             }
             "--mine" => options.mine = true,
+            "--mine-alone" => options.mine_alone = true,
             "--address" => {
                 let text = value("--address")?;
                 let address = decode_address(Network::Testnet, &text)
@@ -270,6 +281,78 @@ fn start_rpc(context: RpcContext, endpoints: Vec<(SocketAddr, Endpoint)>) -> Res
         .unwrap_or_else(|_| Err("the RPC thread stopped".to_string()))
 }
 
+/// How long a node may be without a peer on its network before it warns.
+const NO_PEER_WARNING_SECS: u64 = 30;
+
+/// What the warning says.
+const NO_PEER_WARNING: &str = "Not connected to the network. Check that this is the newest release \
+                               and that port 28280 may go out.";
+
+/// Decides when to warn that the node has no peer on its network: once it
+/// has had none for [`NO_PEER_WARNING_SECS`], and again after each time a
+/// peer came and went.
+#[derive(Default)]
+struct NoPeer {
+    since: Option<u64>,
+    warned: bool,
+}
+
+impl NoPeer {
+    /// Whether to warn now, at `now` seconds, with `peers` on the network.
+    fn warn(&mut self, now: u64, peers: usize) -> bool {
+        if peers > 0 {
+            *self = NoPeer::default();
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        if self.warned || now.saturating_sub(since) < NO_PEER_WARNING_SECS {
+            return false;
+        }
+        self.warned = true;
+        true
+    }
+}
+
+/// Warns in the log while the node has no peer on its network.
+fn watch_peers(node: sc_net::NodeClient) {
+    let started = std::time::Instant::now();
+    let spawned = std::thread::Builder::new()
+        .name("scarecrow-peers".to_string())
+        .spawn(move || {
+            let mut no_peer = NoPeer::default();
+            while let Some(peers) = node.call(|node| node.network_peers()) {
+                if no_peer.warn(started.elapsed().as_secs(), peers) {
+                    tracing::warn!("{NO_PEER_WARNING}");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!("the peer watch did not start: {error}");
+    }
+}
+
+/// A Unix time as `2026-12-17 22:00:00 UTC`.
+fn utc_time(unix: u64) -> String {
+    let (days, seconds) = (unix / 86_400, unix % 86_400);
+    // Howard Hinnant's days-to-civil, for days since 1970-01-01.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        seconds / 3_600,
+        seconds % 3_600 / 60,
+        seconds % 60
+    )
+}
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -328,8 +411,19 @@ fn main() -> ExitCode {
         handle.peer_id(),
         handle.listen_address()
     );
+    if let Some(genesis) = handle
+        .client()
+        .call(|node| *node.chain().blocks().genesis_id())
+    {
+        tracing::info!(
+            "its network began at {} with the genesis {genesis}: \"{}\"",
+            utc_time(GENESIS_TIMESTAMP),
+            String::from_utf8_lossy(GENESIS_NOTE)
+        );
+    }
+    watch_peers(handle.client());
 
-    let mining = MiningControl::new(handle.client(), Arc::new(SystemClock));
+    let mining = MiningControl::new(handle.client(), Arc::new(SystemClock), options.mine_alone);
     let context = RpcContext {
         node: handle.client(),
         mining: mining.clone(),
@@ -383,6 +477,35 @@ mod tests {
             Err(Stop::Mistake(message)) => message,
             _ => panic!("{list:?} should be refused"),
         }
+    }
+
+    #[test]
+    fn times_are_written_in_utc() {
+        assert_eq!(utc_time(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_time(1_797_544_800), "2026-12-17 22:00:00 UTC");
+        assert_eq!(utc_time(951_782_400), "2000-02-29 00:00:00 UTC");
+        assert_eq!(utc_time(4_107_542_399), "2100-02-28 23:59:59 UTC");
+    }
+
+    #[test]
+    fn without_a_peer_it_warns_once_after_30_seconds() {
+        let mut no_peer = NoPeer::default();
+        assert!(!no_peer.warn(0, 0));
+        assert!(!no_peer.warn(29, 0));
+        assert!(no_peer.warn(30, 0));
+        assert!(!no_peer.warn(60, 0));
+        assert!(!no_peer.warn(65, 2));
+        // A peer came and went: it warns again.
+        assert!(!no_peer.warn(70, 0));
+        assert!(no_peer.warn(100, 0));
+    }
+
+    #[test]
+    fn mine_alone_is_read() {
+        let address = test_address(sc_primitives::constants::SCHEME_ID_ML_DSA_87);
+        let options = parse(args(&["--mine", "--address", &address, "--mine-alone"])).unwrap();
+        assert!(options.mine && options.mine_alone);
+        assert!(!parse(args(&[])).unwrap().mine_alone);
     }
 
     #[test]

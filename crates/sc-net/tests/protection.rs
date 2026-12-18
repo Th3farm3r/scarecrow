@@ -195,9 +195,27 @@ fn a_node_on_another_chain_is_dropped_after_the_handshake() {
     config.network = Network::Mainnet;
     let other = net.add_node_with(config);
     let other_id = net.node(other).peer_id();
-    std::thread::sleep(Duration::from_secs(2));
+    // Neither counts the other as a peer on its network at any moment, even
+    // while they are connected: a miner waits for such a peer.
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        assert_eq!(net.call(0, |node| node.network_peers()), 0);
+        assert_eq!(net.call(other, |node| node.network_peers()), 0);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let peers = net.call(0, |node| node.connected_peers());
     assert!(!peers.contains(&other_id));
+}
+
+#[test]
+fn peers_on_the_same_network_count_once_they_have_shaken_hands() {
+    let mut net = Net::start(1);
+    let other = net.add_node();
+    net.wait_fully_connected(&[0, other]);
+    wait_until(10, "the handshakes", || {
+        net.call(0, |node| node.network_peers()) == 1
+            && net.call(other, |node| node.network_peers()) == 1
+    });
 }
 
 #[test]

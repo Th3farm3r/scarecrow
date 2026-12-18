@@ -85,11 +85,17 @@ jobs:
         run: |
           release/build-windows.sh "$RUNNER_TEMP/first"
           release/build-windows.sh "$RUNNER_TEMP/second"
+      - name: Name the files after their version and commit
+        id: name
+        if: always()
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          echo "files=scarecrow-${version}-windows-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
       - name: Keep the files
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: scarecrow-windows
+          name: ${{ steps.name.outputs.files }}
           path: ${{ runner.temp }}/first
       - name: Compare the two builds
         run: diff --recursive "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
