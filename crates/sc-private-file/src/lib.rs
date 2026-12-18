@@ -32,7 +32,8 @@ pub fn alone_in_console() -> bool {
 }
 
 /// What a terminal program says before it ends in a console of its own.
-pub const TERMINAL_ONLY: &str = "This program runs in a terminal. The wallet with a window is a \
+/// Two lines, so that a narrow window never breaks the address.
+pub const TERMINAL_ONLY: &str = "This program runs in a terminal.\nThe wallet with a window is a \
                                  separate download: donotbuystraw.com/docs/download.";
 
 /// Before a terminal program ends with help or an error: if it is alone in
