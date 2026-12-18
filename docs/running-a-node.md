@@ -12,6 +12,15 @@ needed to try a node: for that, start `scarecrowd` in a terminal.
 - TCP port 28280 open to the internet, if other nodes are to reach it. A node
   behind a home router works without, through the connections it opens itself.
 
+## Mining and the seeds
+
+A miner works only while its node has a peer on the network: shares mined
+without one are lost. A new node finds its first peers through the two seeds.
+If both seeds are down, a node that knows no other node waits, and a miner on
+it pauses until a seed or another peer is back. That is better than mining a
+chain of its own that is thrown away later. Every node with port 28280 open is
+one more node that others can find, so the network depends less on the seeds.
+
 ## The program and its user
 
 Verify the release first, as the README describes. Then:

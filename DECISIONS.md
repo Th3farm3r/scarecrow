@@ -2536,3 +2536,24 @@ a named address, such as the seeds, did so already. The handshake carries the
 listening port, so no peer needs to read it from the connection. Libp2p shares
 the port to get through home routers, which this node does not try. Only the port
 is left to the system, never the address: what Q117 says still holds.
+
+### Q139. A miner works only with the network (2026-12-18)
+
+A node that mined with `--mine` began at once, without a look at its peers. A
+node of an older candidate met the seeds, failed every handshake (Q137), and
+mined a chain of its own for hours while its owner believed it worked.
+
+Default: the miner begins once the node has a peer on its network, one whose
+handshake arrived, and has caught up once. With no such peer for 2 minutes it
+pauses, and it goes on by itself once a peer is back and the node has caught
+up again. If a peer claims a higher block and nothing new arrives for 10
+minutes, it begins anyway, so that no single peer can hold it back.
+`--mine-alone` mines without peers, for private networks and tests.
+`get_info`'s `peers` counts peers on the network only. The node logs its
+genesis at the start, warns after 30 seconds without a peer, and says once a
+minute what the miner does.
+
+The limit: if both seeds are down, a miner whose node knows no other node
+pauses until one is back. That is better than each mining a chain that is
+thrown away, and a reason to want nodes with port 28280 open.
+
