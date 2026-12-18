@@ -39,7 +39,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use libp2p::core::{ConnectedPoint, upgrade};
@@ -76,7 +76,8 @@ use crate::protocol::{
     MAX_PEERS_PER_RESPONSE, MAX_SHARES_PER_REQUEST, PROTOCOL_VERSION, Request, Response,
     blocks_topic, shares_topic, sync_protocol, transactions_topic,
 };
-use crate::transport::TcpFromListenAddress;
+use crate::traffic::{Kind, Meter, Traffic};
+use crate::transport::{TcpFromListenAddress, socket_address};
 use crate::verify::{PowDone, PowFactory, PowPool, default_workers};
 
 /// How far, in share heights, an unsolicited share may be from the best
@@ -98,6 +99,9 @@ const MAX_WAITING: usize = 4096;
 
 /// The most requests in flight to one peer.
 const MAX_REQUESTS_PER_PEER: u32 = 16;
+
+/// How many ticks each peer's bytes a second are measured over.
+const RATE_TICKS: u64 = 5;
 
 /// How many housekeeping ticks a new peer has to send its handshake.
 const HANDSHAKE_DEADLINE_TICKS: u64 = 30;
@@ -268,6 +272,15 @@ enum Item {
 }
 
 impl Item {
+    /// The size of its encoding: what gossip carries.
+    fn encoded_len(&self) -> usize {
+        match self {
+            Item::Share(share) => borsh::object_length(share),
+            Item::Block(block) => borsh::object_length(block),
+        }
+        .unwrap_or(0)
+    }
+
     fn id(&self) -> Hash256 {
         match self {
             Item::Share(share) => share_id(&share.header),
@@ -477,6 +490,12 @@ pub struct Node {
     events: tokio::sync::broadcast::Sender<NodeEvent>,
     ticks: u64,
     peers_dirty: bool,
+    traffic: Traffic,
+    /// When each request in flight was sent, for the peer's answer time.
+    asked_at: BTreeMap<OutboundRequestId, Instant>,
+    /// Answers to catch-up requests that the upload limit holds back, and
+    /// when each may go.
+    held: Vec<(Instant, ResponseChannel<Response>, Response)>,
 }
 
 impl Node {
@@ -523,11 +542,24 @@ impl Node {
                 .with_max_established_per_peer(Some(2)),
         );
 
+        // Every connection is counted below the encryption, so that the
+        // counts are what the network carries.
+        let meter = Meter::default();
+        let counting = meter.clone();
         let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
             .with_other_transport(|keypair| {
                 let tcp = tcp::Config::default().nodelay(true);
                 Ok(TcpFromListenAddress::new(tcp, &config.listen)
+                    .map(move |stream, endpoint: ConnectedPoint| {
+                        let (dialed, remote) = match &endpoint {
+                            ConnectedPoint::Dialer { address, .. } => (true, address),
+                            ConnectedPoint::Listener { send_back_addr, .. } => {
+                                (false, send_back_addr)
+                            }
+                        };
+                        counting.count(stream, dialed, socket_address(remote))
+                    })
                     .upgrade(upgrade::Version::V1Lazy)
                     .authenticate(noise::Config::new(keypair)?)
                     .multiplex(yamux::Config::default()))
@@ -576,7 +608,7 @@ impl Node {
             .into_iter()
             .filter_map(|(target, record)| {
                 let target = sc_primitives::decode::<BanTarget>(&target).ok()?;
-                let record = sc_primitives::decode::<BanRecord>(&record).ok()?;
+                let record = BanRecord::decode(&record)?;
                 Some((target, record))
             })
             .collect();
@@ -623,6 +655,9 @@ impl Node {
             events: tokio::sync::broadcast::channel(EVENT_BACKLOG).0,
             ticks: 0,
             peers_dirty: false,
+            traffic: Traffic::new(meter, Instant::now()),
+            asked_at: BTreeMap::new(),
+            held: Vec::new(),
         })
     }
 
@@ -723,6 +758,95 @@ impl Node {
             .collect()
     }
 
+    /// The connected peers, for the person who runs the node.
+    pub fn peer_views(&self) -> Vec<PeerView> {
+        let seeds: Vec<_> = self
+            .config
+            .seeds
+            .iter()
+            .filter_map(socket_address)
+            .collect();
+        self.peers
+            .iter()
+            .map(|(id, state)| {
+                let listens_on = state.announced.as_ref().unwrap_or(&state.address);
+                let handshake = state.handshake.as_ref();
+                PeerView {
+                    id: *id,
+                    address: state.address.clone(),
+                    outbound: state.outbound,
+                    seed: socket_address(listens_on)
+                        .is_some_and(|address| seeds.contains(&address)),
+                    agent: handshake.map(|h| h.agent.clone()),
+                    best_block_height: handshake.map(|h| h.best_block_height),
+                    best_share_height: handshake.map(|h| h.best_share_height),
+                    answer_time: state.answer_time,
+                    rate: state.rate,
+                    bytes: state
+                        .meter
+                        .as_ref()
+                        .map_or((0, 0), |meter| (meter.received(), meter.sent())),
+                    connected_at: state.connected_at,
+                    offences: state.offences,
+                }
+            })
+            .collect()
+    }
+
+    /// The bans in force, for the person who runs the node.
+    pub fn ban_views(&self) -> Vec<BanView> {
+        let now = self.clock.now();
+        self.bans
+            .records()
+            .filter(|(_, record)| record.until > now)
+            .map(|(target, record)| BanView {
+                target: target.clone(),
+                by_hand: record.by_hand,
+                until: record.until,
+            })
+            .collect()
+    }
+
+    /// Bans a connected peer and its address for a day, by hand. Returns
+    /// whether it was connected.
+    pub fn ban_by_hand(&mut self, peer: &PeerId) -> bool {
+        if !self.peers.contains_key(peer) {
+            return false;
+        }
+        self.ban_with(*peer, true);
+        tracing::info!(%peer, "banned for 24 hours by hand");
+        true
+    }
+
+    /// Lifts a ban. Returns whether there was one.
+    pub fn lift_ban(&mut self, target: &BanTarget) -> bool {
+        if self.bans.records().all(|(stored, _)| stored != target) {
+            return false;
+        }
+        if let Some(peer) = self.bans.lift(target) {
+            self.swarm.behaviour_mut().blocked.unblock_peer(peer);
+        }
+        self.peers_dirty = true;
+        true
+    }
+
+    /// Closes the connection to a peer, which may connect again. Returns
+    /// whether it was connected.
+    pub fn disconnect(&mut self, peer: &PeerId) -> bool {
+        self.peers.contains_key(peer) && self.swarm.disconnect_peer_id(*peer).is_ok()
+    }
+
+    /// What the node has sent and received.
+    pub fn traffic(&self) -> &Traffic {
+        &self.traffic
+    }
+
+    /// Sets the upload limit for answers to nodes that catch up, in bytes a
+    /// second. `None` or zero: no limit.
+    pub fn set_upload_limit(&mut self, limit: Option<u64>) {
+        self.traffic.set_limit(limit, Instant::now());
+    }
+
     /// Dials an address now.
     pub fn dial(&mut self, address: Multiaddr) {
         self.book.learn(&address);
@@ -805,10 +929,7 @@ impl Node {
             self.chain.runtime(),
             self.network,
         )?;
-        let _ = self.swarm.behaviour_mut().gossip.publish(
-            self.transactions_topic.clone(),
-            sc_primitives::encode(&transaction),
-        );
+        self.broadcast_transaction(&transaction);
         Ok(id)
     }
 
@@ -828,19 +949,66 @@ impl Node {
     /// Sends a transaction to peers without checking it. See
     /// [`Node::broadcast_share`].
     pub fn broadcast_transaction(&mut self, transaction: &Transaction) {
-        let _ = self.swarm.behaviour_mut().gossip.publish(
-            self.transactions_topic.clone(),
-            sc_primitives::encode(transaction),
-        );
+        let topic = self.transactions_topic.clone();
+        self.publish_bytes(Kind::Transfers, topic, sc_primitives::encode(transaction));
     }
 
     fn publish(&mut self, item: Item) {
-        let (topic, bytes) = match &item {
-            Item::Share(share) => (self.shares_topic.clone(), sc_primitives::encode(share)),
-            Item::Block(block) => (self.blocks_topic.clone(), sc_primitives::encode(block)),
+        let (kind, topic, bytes) = match &item {
+            Item::Share(share) => (
+                Kind::Shares,
+                self.shares_topic.clone(),
+                sc_primitives::encode(share),
+            ),
+            Item::Block(block) => (
+                Kind::Blocks,
+                self.blocks_topic.clone(),
+                sc_primitives::encode(block),
+            ),
         };
+        self.publish_bytes(kind, topic, bytes);
+    }
+
+    fn publish_bytes(&mut self, kind: Kind, topic: IdentTopic, bytes: Vec<u8>) {
+        let size = bytes.len();
+        // Gossip sends a node's own messages to every peer on the topic.
+        let hash = topic.hash();
+        let peers = self
+            .swarm
+            .behaviour()
+            .gossip
+            .all_peers()
+            .filter(|(_, topics)| topics.contains(&&hash))
+            .count();
         // With no peer subscribed yet, there is no one to send to.
-        let _ = self.swarm.behaviour_mut().gossip.publish(topic, bytes);
+        if self
+            .swarm
+            .behaviour_mut()
+            .gossip
+            .publish(topic, bytes)
+            .is_ok()
+        {
+            self.traffic.sent(kind, size * peers);
+        }
+    }
+
+    /// Counts what gossip passes on of a message it accepted from `source`:
+    /// it goes to the other peers of the topic's mesh.
+    fn count_passed_on(
+        &mut self,
+        kind: Kind,
+        topic: &gossipsub::TopicHash,
+        source: &PeerId,
+        size: usize,
+    ) {
+        let peers = self
+            .swarm
+            .behaviour()
+            .gossip
+            .mesh_peers(topic)
+            .filter(|peer| *peer != source)
+            .count();
+        self.traffic.sent(kind, size * peers);
     }
 
     /// Runs after anything that can change the best block: checks the pool
@@ -924,17 +1092,23 @@ impl Node {
         state.requests_in_flight += 1;
         let id = self.swarm.behaviour_mut().sync.send_request(&peer, request);
         self.requests.insert(id, (peer, pending));
+        self.asked_at.insert(id, Instant::now());
         true
     }
 
     // ---- Judging peers ----
 
     fn ban(&mut self, peer: PeerId) {
-        let now = self.clock.now();
         // Its other checks may fail after the first one: it is banned once.
-        if self.bans.is_banned(&peer, now) {
+        if self.bans.is_banned(&peer, self.clock.now()) {
             return;
         }
+        self.ban_with(peer, false);
+        tracing::warn!(%peer, "banned for 24 hours: proof of work failed");
+    }
+
+    fn ban_with(&mut self, peer: PeerId, by_hand: bool) {
+        let now = self.clock.now();
         let address = self
             .peers
             .get(&peer)
@@ -946,7 +1120,7 @@ impl Node {
                     .map(|(_, address)| address)
             })
             .and_then(ip_of);
-        self.bans.ban(&peer, address, now);
+        self.bans.ban_for(&peer, address, now, by_hand);
         // Its checks still queued are not worth computing.
         let queued: Vec<u64> = self
             .checks
@@ -980,7 +1154,6 @@ impl Node {
                 let _ = self.swarm.disconnect_peer_id(other);
             }
         }
-        tracing::warn!(%peer, "banned for 24 hours: proof of work failed");
     }
 
     fn offence(&mut self, peer: PeerId) {
@@ -1185,10 +1358,19 @@ impl Node {
                 }
             };
             if let Some(verdict) = verdict {
+                let accepted = matches!(verdict, MessageAcceptance::Accept);
                 self.swarm
                     .behaviour_mut()
                     .gossip
                     .report_message_validation_result(message, peer, verdict);
+                if accepted {
+                    let (kind, topic) = match &item {
+                        Item::Share(_) => (Kind::Shares, self.shares_topic.hash()),
+                        Item::Block(_) => (Kind::Blocks, self.blocks_topic.hash()),
+                    };
+                    let size = item.encoded_len();
+                    self.count_passed_on(kind, &topic, peer, size);
+                }
             }
             if matches!(outcome, Outcome::Missing(_) | Outcome::Wait) {
                 source = Source::GossipWaited { peer: *peer };
@@ -1343,6 +1525,14 @@ impl Node {
             .is_some_and(|peer| peer.handshake.is_some())
             && !self.bans.is_banned(&source, self.clock.now());
         let topic = message.topic;
+        let kind = if topic == self.transactions_topic.hash() {
+            Kind::Transfers
+        } else if topic == self.blocks_topic.hash() {
+            Kind::Blocks
+        } else {
+            Kind::Shares
+        };
+        self.traffic.received(kind, message.data.len());
         let acceptance = if !handshaken {
             Some(MessageAcceptance::Ignore)
         } else if topic == self.transactions_topic.hash() {
@@ -1370,10 +1560,14 @@ impl Node {
             }
         };
         if let Some(acceptance) = acceptance {
+            let accepted = matches!(acceptance, MessageAcceptance::Accept);
             self.swarm
                 .behaviour_mut()
                 .gossip
                 .report_message_validation_result(&message_id, &source, acceptance);
+            if accepted {
+                self.count_passed_on(kind, &topic, &source, message.data.len());
+            }
         }
         Ok(())
     }
@@ -1463,6 +1657,7 @@ impl Node {
             .peers
             .get(&peer)
             .is_some_and(|state| state.handshake.is_some());
+        let kind = kind_of_request(&request);
         let response = match request {
             Request::Handshake(handshake) => {
                 self.on_handshake(peer, handshake);
@@ -1505,11 +1700,58 @@ impl Node {
             }
             Request::Peers => Response::Peers(self.book.to_share(MAX_PEERS_PER_RESPONSE)),
         };
-        let _ = self
-            .swarm
-            .behaviour_mut()
-            .sync
-            .send_response(channel, response);
+        let Some(kind) = kind.filter(|_| !matches!(response, Response::Refused)) else {
+            let _ = self
+                .swarm
+                .behaviour_mut()
+                .sync
+                .send_response(channel, response);
+            return;
+        };
+        let size = response.encoded_len();
+        // Only answers to a node that catches up wait for the upload limit.
+        // A single share or block asked for is part of something new.
+        let now = Instant::now();
+        let at = if kind == Kind::CatchUp {
+            self.traffic.when_to_answer(size, now)
+        } else {
+            Some(now)
+        };
+        match at {
+            None => {
+                let _ = self
+                    .swarm
+                    .behaviour_mut()
+                    .sync
+                    .send_response(channel, Response::Refused);
+            }
+            Some(at) if at > now => self.held.push((at, channel, response)),
+            Some(_) => {
+                self.traffic.sent(kind, size);
+                let _ = self
+                    .swarm
+                    .behaviour_mut()
+                    .sync
+                    .send_response(channel, response);
+            }
+        }
+    }
+
+    /// Sends the held-back answers whose time has come.
+    fn send_held(&mut self) {
+        let now = Instant::now();
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(at, _, _)| *at <= now);
+        self.held = later;
+        for (_, channel, response) in due {
+            self.traffic.sent(Kind::CatchUp, response.encoded_len());
+            let _ = self
+                .swarm
+                .behaviour_mut()
+                .sync
+                .send_response(channel, response);
+        }
     }
 
     fn on_handshake(&mut self, peer: PeerId, handshake: Handshake) {
@@ -1538,11 +1780,19 @@ impl Node {
         request_id: OutboundRequestId,
         response: Response,
     ) -> Result<(), NetError> {
+        let asked_at = self.asked_at.remove(&request_id);
         let Some((_, pending)) = self.requests.remove(&request_id) else {
             return Ok(());
         };
         if let Some(state) = self.peers.get_mut(&peer) {
             state.requests_in_flight = state.requests_in_flight.saturating_sub(1);
+            // Handshakes measure the time best: they ask the peer for no work.
+            if let (Pending::Handshake, Some(asked_at)) = (&pending, asked_at) {
+                state.answer_time = Some(asked_at.elapsed());
+            }
+        }
+        if let Some(kind) = kind_of_response(&response) {
+            self.traffic.received(kind, response.encoded_len());
         }
         self.clear_pending(&pending, peer);
         match (pending, response) {
@@ -1611,6 +1861,7 @@ impl Node {
         request_id: OutboundRequestId,
         error: &OutboundFailure,
     ) {
+        self.asked_at.remove(&request_id);
         if let Some((_, pending)) = self.requests.remove(&request_id) {
             if matches!(pending, Pending::Handshake)
                 && matches!(error, OutboundFailure::UnsupportedProtocols)
@@ -1849,8 +2100,14 @@ impl Node {
                 return;
             }
         }
+        let meter = self
+            .traffic
+            .meter()
+            .find(outbound, socket_address(&address));
         let mut state = Peer::new(connection, outbound, address);
         state.connected_tick = self.ticks;
+        state.connected_at = now;
+        state.meter = meter;
         self.peers.insert(peer, state);
         let handshake = self.our_handshake();
         self.send_request(peer, Request::Handshake(handshake), Pending::Handshake);
@@ -1886,6 +2143,7 @@ impl Node {
             .map(|(id, _)| *id)
             .collect();
         for id in stale {
+            self.asked_at.remove(&id);
             if let Some((_, pending)) = self.requests.remove(&id) {
                 self.clear_pending(&pending, peer);
             }
@@ -1907,6 +2165,13 @@ impl Node {
     fn tick(&mut self) -> Result<(), NetError> {
         self.ticks += 1;
         let now = self.clock.now();
+        let instant = Instant::now();
+        self.traffic.sample(instant, now);
+        if self.ticks.is_multiple_of(RATE_TICKS) {
+            for state in self.peers.values_mut() {
+                state.sample_rate(instant);
+            }
+        }
         for peer in self.bans.expire(now) {
             self.swarm.behaviour_mut().blocked.unblock_peer(peer);
             self.peers_dirty = true;
@@ -2107,6 +2372,7 @@ impl Node {
         let mut tick = tokio::time::interval(self.config.tick);
         let result = loop {
             let write_out_at = self.chain.storage().write_out_at();
+            let held_until = self.held.iter().map(|(at, _, _)| *at).min();
             tokio::select! {
                 event = self.swarm.select_next_some() => {
                     if let Err(error) = self.on_swarm_event(event) {
@@ -2129,6 +2395,7 @@ impl Node {
                 }
                 // Old data need not wait for the disk, but not for long. The
                 // timer does not depend on more of it coming.
+                () = until(held_until) => self.send_held(),
                 () = until(write_out_at) => {
                     if let Err(error) = self.chain.storage().write_out() {
                         break Err(error.into());
@@ -2178,6 +2445,69 @@ fn tcp_port(address: &Multiaddr) -> Option<u16> {
 }
 
 /// Whether an address is an IP address and a TCP port, and nothing else.
+/// A connected peer, as [`Node::peer_views`] describes it.
+#[derive(Clone, Debug)]
+pub struct PeerView {
+    /// Its peer ID, new at each of its starts.
+    pub id: PeerId,
+    /// The address of the connection.
+    pub address: Multiaddr,
+    /// Whether this node dialed it.
+    pub outbound: bool,
+    /// Whether it is one of the seeds this node was given.
+    pub seed: bool,
+    /// The program it says it is, once it has sent its handshake.
+    pub agent: Option<String>,
+    /// The height of its best block, as it last said.
+    pub best_block_height: Option<u64>,
+    /// The height of its best share, as it last said.
+    pub best_share_height: Option<u64>,
+    /// How long it took to answer the last handshake.
+    pub answer_time: Option<Duration>,
+    /// Bytes a second on the wire: (received, sent).
+    pub rate: (u64, u64),
+    /// Bytes on the wire since it connected: (received, sent).
+    pub bytes: (u64, u64),
+    /// When it connected, by the node's clock.
+    pub connected_at: u64,
+    /// Its offences on this connection.
+    pub offences: u32,
+}
+
+/// A ban in force, as [`Node::ban_views`] describes it.
+#[derive(Clone, Debug)]
+pub struct BanView {
+    /// What it covers.
+    pub target: BanTarget,
+    /// Whether the person running the node decided it.
+    pub by_hand: bool,
+    /// When it ends, by the node's clock.
+    pub until: u64,
+}
+
+/// What a request asks for, for the traffic counts: `None` for the
+/// handshake and peer lists.
+fn kind_of_request(request: &Request) -> Option<Kind> {
+    match request {
+        Request::Handshake(_) | Request::Peers => None,
+        Request::Headers { .. } | Request::ShareChain { .. } => Some(Kind::CatchUp),
+        Request::Blocks(ids) if ids.len() == 1 => Some(Kind::Blocks),
+        Request::Shares(ids) if ids.len() == 1 => Some(Kind::Shares),
+        Request::Blocks(_) | Request::Shares(_) => Some(Kind::CatchUp),
+    }
+}
+
+/// What an answer holds, likewise.
+fn kind_of_response(response: &Response) -> Option<Kind> {
+    match response {
+        Response::Handshake(_) | Response::Peers(_) | Response::Refused => None,
+        Response::Headers(_) | Response::ShareChain(_) => Some(Kind::CatchUp),
+        Response::Blocks(blocks) if blocks.len() == 1 => Some(Kind::Blocks),
+        Response::Shares(shares) if shares.len() == 1 => Some(Kind::Shares),
+        Response::Blocks(_) | Response::Shares(_) => Some(Kind::CatchUp),
+    }
+}
+
 fn is_tcp_address(address: &Multiaddr) -> bool {
     let parts: Vec<Protocol<'_>> = address.iter().collect();
     matches!(

@@ -1,8 +1,9 @@
 //! The JSON-RPC methods and what they return.
 //!
 //! The local address serves every method. The public address, if there is
-//! one, serves the read methods only: submitting transactions and every
-//! mining method stay local. [`crate::rpc_server`] serves them.
+//! one, serves the read methods only: submitting transactions, every mining
+//! method and those of [`crate::rpc_local`] stay local.
+//! [`crate::rpc_server`] serves them.
 //!
 //! Conventions:
 //!
@@ -43,6 +44,7 @@ use serde_json::Value;
 use crate::memory;
 use crate::mining::wallet_can_sign_for;
 use crate::mining_control::{MiningControl, MiningState};
+use crate::rpc_local;
 
 /// The error code for a block, share, transaction or address the node does
 /// not know.
@@ -446,11 +448,11 @@ impl EventView {
 
 // ---- Errors and parameters ----
 
-fn not_found(what: impl std::fmt::Display) -> ErrorObjectOwned {
+pub(crate) fn not_found(what: impl std::fmt::Display) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(NOT_FOUND, format!("{what} is not known"), None::<()>)
 }
 
-fn invalid(message: impl Into<String>) -> ErrorObjectOwned {
+pub(crate) fn invalid(message: impl Into<String>) -> ErrorObjectOwned {
     ErrorObjectOwned::owned(INVALID_PARAMS, message.into(), None::<()>)
 }
 
@@ -1097,6 +1099,78 @@ pub fn module(context: RpcContext, access: Access) -> RpcModule<RpcContext> {
                 report_mining(&context).await
             })
             .expect(register);
+        register_local(&mut module);
     }
     module
+}
+
+/// The methods of [`crate::rpc_local`].
+fn register_local(module: &mut RpcModule<RpcContext>) {
+    let register = "each method is registered once";
+    module
+        .register_async_method("get_peers", |_, context, _| async move {
+            on_node(&context, |node| rpc_local::peers(node)).await
+        })
+        .expect(register);
+    module
+        .register_async_method("get_bans", |_, context, _| async move {
+            on_node(&context, |node| rpc_local::bans(node)).await
+        })
+        .expect(register);
+    module
+        .register_async_method("ban_peer", |params, context, _| async move {
+            let peer = rpc_local::parse_peer(&string_param(&params)?)?;
+            on_node(&context, move |node| node.ban_by_hand(&peer)).await
+        })
+        .expect(register);
+    module
+        .register_async_method("lift_ban", |params, context, _| async move {
+            let target = rpc_local::parse_target(&string_param(&params)?)?;
+            on_node(&context, move |node| node.lift_ban(&target)).await
+        })
+        .expect(register);
+    module
+        .register_async_method("disconnect_peer", |params, context, _| async move {
+            let peer = rpc_local::parse_peer(&string_param(&params)?)?;
+            on_node(&context, move |node| node.disconnect(&peer)).await
+        })
+        .expect(register);
+    module
+        .register_async_method("get_traffic", |_, context, _| async move {
+            on_node(&context, |node| rpc_local::traffic(node)).await
+        })
+        .expect(register);
+    module
+        .register_async_method("set_upload_limit", |params, context, _| async move {
+            let limit = one_param(&params)?.as_u64().ok_or_else(|| {
+                invalid("a limit is a whole number of bytes a second, 0 for none")
+            })?;
+            on_node(&context, move |node| {
+                node.set_upload_limit(Some(limit));
+                node.traffic().limit()
+            })
+            .await
+        })
+        .expect(register);
+    module
+        .register_async_method("get_window_at", |params, context, _| async move {
+            let height = one_param(&params)?
+                .as_u64()
+                .ok_or_else(|| invalid("a share height is a whole number"))?;
+            on_node(&context, move |node| rpc_local::window_at(node, height)).await?
+        })
+        .expect(register);
+    module
+        .register_async_method("get_block_list", |params, context, _| async move {
+            let heights: Vec<u64> = param_list(&params)?
+                .iter()
+                .map(Value::as_u64)
+                .collect::<Option<_>>()
+                .ok_or_else(|| invalid("give two heights, from and to"))?;
+            let [from, to] = heights[..] else {
+                return Err(invalid("give two heights, from and to"));
+            };
+            on_node(&context, move |node| rpc_local::block_list(node, from, to)).await?
+        })
+        .expect(register);
 }

@@ -2582,3 +2582,39 @@ Found on the way: `ci/check-release-starts.sh` ended with `! grep`, which
 `set -e` never stops on, so it never proved that the release's node hashes.
 It does now, with `--mine-alone` (Q139).
 
+### Q141. What the node tells the wallet about its peers and traffic (2026-12-18)
+
+The designer's ruling (the wallet's Node screen and its field): the local
+RPC answers more. None of it is on `--rpc-public`, and nothing touches
+consensus or what nodes say to each other. Defaults:
+
+- **Bytes on the wire** are counted on each TCP connection below the
+  encryption, so that a peer's bytes a second and the totals are what the
+  network carries. **Bytes by kind** (shares, blocks, transfers, catching
+  up) are counted where the node handles a message. What gossip passes on is
+  the message's size times the peers it goes to: close, not exact. The rest
+  of the wire is the handshake, peer lists, encryption and gossip's own
+  messages.
+- Totals are kept by quarter hour for two days, in memory. The wallet sums
+  them from its own midnight, in whatever time zone it runs; a zone that
+  differs from UTC by a quarter hour's fraction is not a case.
+- A peer's **answer time** is that of its last handshake, which asks it for
+  no work and comes every 5 seconds.
+- **The upload limit** holds back only answers to catch-up requests: headers,
+  share chains, and batches of more than one block or share. A single block
+  or share asked for is part of something new and goes at once, and so do
+  the node's own shares and blocks and what gossip passes on. An answer that
+  would wait more than 15 seconds is refused instead; a refusal is no offence,
+  and the peer asks another node within its 30 seconds. The limit is not kept
+  across a restart: the wallet sets it at each start.
+- **A ban by hand** lasts a day, like the node's own, and covers the peer ID
+  and its address. It is stored with the others, with one more byte that says
+  who decided it; bans stored before have no such byte and read as the
+  node's own. Lifting one lifts that target only, so a peer banned by address
+  and ID needs both lifted.
+- **The window at a past height** walks back from the lowest height above it
+  that holds a single share, which is on every chain that reaches higher. The
+  best chain's shares are never pruned, so every height can be asked. The
+  work is one window of 2,160 shares and the walk back.
+- **The block list** is at most 1,000 blocks a call.
+

@@ -77,7 +77,7 @@ async fn connect_from(source: IpAddr, target: SocketAddr) -> io::Result<TcpStrea
 }
 
 /// The IP address and TCP port of a multiaddress that holds only those.
-fn socket_address(address: &Multiaddr) -> Option<SocketAddr> {
+pub(crate) fn socket_address(address: &Multiaddr) -> Option<SocketAddr> {
     let mut parts = address.iter();
     let ip = match parts.next()? {
         Protocol::Ip4(ip) => IpAddr::V4(ip),

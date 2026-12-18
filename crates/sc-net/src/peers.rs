@@ -4,12 +4,15 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use libp2p::swarm::ConnectionId;
 use libp2p::{Multiaddr, PeerId};
 
 use crate::protocol::Handshake;
+use crate::traffic::Counters;
 
 /// How long a peer that sent a failed proof of work stays banned.
 pub const BAN_SECONDS: u64 = 24 * 60 * 60;
@@ -138,6 +141,24 @@ impl AddressBook {
 pub struct BanRecord {
     /// When the ban ends, by the node's clock.
     pub until: u64,
+    /// Whether the person running the node banned it, and not the node.
+    /// Bans stored before this was kept have only `until`: see
+    /// [`BanRecord::decode`].
+    pub by_hand: bool,
+}
+
+impl BanRecord {
+    /// A stored ban, in either form.
+    pub fn decode(bytes: &[u8]) -> Option<BanRecord> {
+        sc_primitives::decode::<BanRecord>(bytes).ok().or_else(|| {
+            sc_primitives::decode::<u64>(bytes)
+                .ok()
+                .map(|until| BanRecord {
+                    until,
+                    by_hand: false,
+                })
+        })
+    }
 }
 
 /// What a ban covers: a peer ID, or the address it came from.
@@ -185,26 +206,41 @@ impl BanTarget {
 /// are never banned by address.
 #[derive(Clone, Debug, Default)]
 pub struct Bans {
-    bans: BTreeMap<BanTarget, u64>,
+    bans: BTreeMap<BanTarget, BanRecord>,
 }
 
 impl Bans {
     /// The stored bans.
     pub fn new(stored: Vec<(BanTarget, BanRecord)>) -> Bans {
         Bans {
-            bans: stored
-                .into_iter()
-                .map(|(target, record)| (target, record.until))
-                .collect(),
+            bans: stored.into_iter().collect(),
         }
     }
 
     /// Bans a peer, and the address it came from, for [`BAN_SECONDS`].
     pub fn ban(&mut self, peer: &PeerId, address: Option<IpAddr>, now: u64) {
-        let until = now.saturating_add(BAN_SECONDS);
-        self.bans.insert(BanTarget::peer(peer), until);
+        self.ban_for(peer, address, now, false);
+    }
+
+    /// Bans a peer and its address for [`BAN_SECONDS`], as [`Bans::ban`]
+    /// does, and notes who decided it.
+    pub fn ban_for(&mut self, peer: &PeerId, address: Option<IpAddr>, now: u64, by_hand: bool) {
+        let record = BanRecord {
+            until: now.saturating_add(BAN_SECONDS),
+            by_hand,
+        };
+        self.bans.insert(BanTarget::peer(peer), record);
         if let Some(target) = address.and_then(BanTarget::address) {
-            self.bans.insert(target, until);
+            self.bans.insert(target, record);
+        }
+    }
+
+    /// Lifts a ban, and returns the peer ID it held, if it held one.
+    pub fn lift(&mut self, target: &BanTarget) -> Option<PeerId> {
+        self.bans.remove(target)?;
+        match target {
+            BanTarget::Peer(bytes) => PeerId::from_bytes(bytes).ok(),
+            _ => None,
         }
     }
 
@@ -219,7 +255,9 @@ impl Bans {
     }
 
     fn is_target_banned(&self, target: &BanTarget, now: u64) -> bool {
-        self.bans.get(target).is_some_and(|until| *until > now)
+        self.bans
+            .get(target)
+            .is_some_and(|record| record.until > now)
     }
 
     /// Forgets bans that have ended, and returns the peer IDs they held.
@@ -227,7 +265,7 @@ impl Bans {
         let ended: Vec<BanTarget> = self
             .bans
             .iter()
-            .filter(|(_, until)| **until <= now)
+            .filter(|(_, record)| record.until <= now)
             .map(|(target, _)| target.clone())
             .collect();
         let mut peers = Vec::new();
@@ -246,7 +284,7 @@ impl Bans {
     pub fn banned_peers(&self, now: u64) -> Vec<PeerId> {
         self.bans
             .iter()
-            .filter(|(_, until)| **until > now)
+            .filter(|(_, record)| record.until > now)
             .filter_map(|(target, _)| match target {
                 BanTarget::Peer(bytes) => PeerId::from_bytes(bytes).ok(),
                 _ => None,
@@ -256,9 +294,7 @@ impl Bans {
 
     /// Every ban, for storage.
     pub fn records(&self) -> impl Iterator<Item = (&BanTarget, BanRecord)> {
-        self.bans
-            .iter()
-            .map(|(target, until)| (target, BanRecord { until: *until }))
+        self.bans.iter().map(|(target, record)| (target, *record))
     }
 }
 
@@ -320,6 +356,16 @@ pub struct Peer {
     pub requests_in_flight: u32,
     /// The housekeeping tick at which it connected.
     pub connected_tick: u64,
+    /// When it connected, by the node's clock.
+    pub connected_at: u64,
+    /// The counts of its connection's bytes.
+    pub meter: Option<Arc<Counters>>,
+    /// How long it took to answer the last handshake.
+    pub answer_time: Option<Duration>,
+    /// Bytes a second on the wire, (received, sent), and the counts and
+    /// time they were last measured at.
+    pub rate: (u64, u64),
+    sampled: Option<(u64, u64, Instant)>,
 }
 
 impl Peer {
@@ -335,7 +381,33 @@ impl Peer {
             budget: PowBudget::default(),
             requests_in_flight: 0,
             connected_tick: 0,
+            connected_at: 0,
+            meter: None,
+            answer_time: None,
+            rate: (0, 0),
+            sampled: None,
         }
+    }
+
+    /// Measures its bytes a second since the last time.
+    pub fn sample_rate(&mut self, now: Instant) {
+        let Some(meter) = &self.meter else {
+            return;
+        };
+        let (received, sent) = (meter.received(), meter.sent());
+        if let Some((was_received, was_sent, then)) = self.sampled {
+            let millis = now.saturating_duration_since(then).as_millis();
+            if millis > 0 {
+                let per_second = |bytes: u64| {
+                    u64::try_from(u128::from(bytes) * 1000 / millis).unwrap_or(u64::MAX)
+                };
+                self.rate = (
+                    per_second(received.saturating_sub(was_received)),
+                    per_second(sent.saturating_sub(was_sent)),
+                );
+            }
+        }
+        self.sampled = Some((received, sent, now));
     }
 }
 
@@ -345,6 +417,46 @@ mod tests {
 
     fn address(port: u16) -> Multiaddr {
         format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()
+    }
+
+    #[test]
+    fn a_ban_stored_before_by_hand_was_kept_still_reads() {
+        let old = sc_primitives::encode(&1_234_u64);
+        assert_eq!(
+            BanRecord::decode(&old),
+            Some(BanRecord {
+                until: 1_234,
+                by_hand: false
+            })
+        );
+        let new = sc_primitives::encode(&BanRecord {
+            until: 9,
+            by_hand: true,
+        });
+        assert_eq!(
+            BanRecord::decode(&new),
+            Some(BanRecord {
+                until: 9,
+                by_hand: true
+            })
+        );
+        assert_eq!(BanRecord::decode(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn a_ban_by_hand_says_so_and_can_be_lifted() {
+        let peer = PeerId::random();
+        let ip: IpAddr = "192.0.2.7".parse().unwrap();
+        let mut bans = Bans::new(Vec::new());
+        bans.ban_for(&peer, Some(ip), 1_000, true);
+        assert!(bans.records().all(|(_, record)| record.by_hand));
+        assert_eq!(bans.records().count(), 2);
+        assert_eq!(bans.lift(&BanTarget::peer(&peer)), Some(peer));
+        assert!(!bans.is_banned(&peer, 1_001));
+        assert!(bans.is_address_banned(ip, 1_001));
+        assert_eq!(bans.lift(&BanTarget::address(ip).unwrap()), None);
+        assert!(!bans.is_address_banned(ip, 1_001));
+        assert_eq!(bans.lift(&BanTarget::peer(&peer)), None);
     }
 
     #[test]

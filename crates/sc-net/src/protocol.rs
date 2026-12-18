@@ -129,6 +129,13 @@ pub enum Response {
     Refused,
 }
 
+impl Response {
+    /// The size of its encoding, without the codec's length prefix.
+    pub fn encoded_len(&self) -> usize {
+        borsh::object_length(self).unwrap_or(0)
+    }
+}
+
 /// What every protocol name starts with: the chain ID and the first 8 bytes of
 /// the genesis ID. Nodes of another chain, or of an earlier start of the same
 /// network, then share no protocol with this node and are let go at once.

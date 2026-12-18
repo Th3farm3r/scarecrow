@@ -193,11 +193,20 @@ IP address.
 | `get_mining_status` | | Hash rate, shares and blocks found, estimated payout, why the miner ended if it failed, `begins_at` while it waits for the network to start, and `waits_for`, `peers` or `catching_up`, while it waits for the network after the start. Local address only |
 | `start_mining` | address, threads | Mines to the address, in place of any other miner of the node, and returns the mining status. Local address only |
 | `stop_mining` | | Stops mining, and returns the mining status. Local address only |
+| `get_peers` | | The connected peers: peer ID, address, which side called, seed or not, program, block height, answer time, bytes a second each way, connected since, offences. Local address only |
+| `get_bans` | | The bans in force: what each covers, whether it was by hand, when it ends. Local address only |
+| `ban_peer` | peer ID | Bans a connected peer and its address for a day, by hand. Local address only |
+| `lift_ban` | a ban as `get_bans` names it | Lifts it. Local address only |
+| `disconnect_peer` | peer ID | Closes the connection; the peer may come back. Local address only |
+| `get_traffic` | | Bytes each way: a second now, since the start, and by quarter hour for two days, on the wire and by kind (shares, blocks, transfers, catching up). Also the upload limit. Local address only |
+| `set_upload_limit` | bytes a second, 0 for none | Limits only the answers to nodes that catch up. Local address only |
+| `get_window_at` | share height | The payout window, summed by miner, as it was at that height of the best share chain. Local address only |
+| `get_block_list` | from, to | At most 1,000 blocks of the best chain: height, ID, time, share height, finder, number of transfers. Local address only |
 | `subscribe` | | Over WebSocket: new shares, new blocks and best-chain changes |
 
 IDs are hex and addresses Bech32m. Amounts, in wisps, and the nonces of
 shares are decimal strings. The node keeps no index by address: an app builds its own from
-blocks. DECISIONS.md has the details: R31, R32, R35 to R37, Q96 to Q99, Q106 to Q112 and Q113 to Q115.
+blocks. DECISIONS.md has the details: R31, R32, R35 to R37, Q96 to Q99, Q106 to Q112, Q113 to Q115 and Q141.
 
 ## The wallet
 

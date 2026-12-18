@@ -291,9 +291,91 @@ fn the_public_address_serves_the_read_methods_only() {
         error_code(served.call("submit_transaction", vec!["00".into()])),
         method_not_found
     );
-    for method in ["get_mining_status", "start_mining", "stop_mining"] {
-        assert_eq!(error_code(served.call(method, vec![])), method_not_found);
+    for method in [
+        "get_mining_status",
+        "start_mining",
+        "stop_mining",
+        "get_peers",
+        "get_bans",
+        "ban_peer",
+        "lift_ban",
+        "disconnect_peer",
+        "get_traffic",
+        "set_upload_limit",
+        "get_window_at",
+        "get_block_list",
+    ] {
+        assert_eq!(
+            error_code(served.call(method, vec![])),
+            method_not_found,
+            "{method}"
+        );
     }
+}
+
+#[test]
+fn the_local_address_tells_of_peers_traffic_and_the_past() {
+    let net = Net::start(2);
+    net.wait_fully_connected(&[0, 1]);
+    net.mine_blocks(0, *ALICE, 4, &[0, 1]);
+    let served = Served::local(&net, 0, cookie("peers"));
+
+    let peers = served.ok("get_peers", vec![]);
+    assert_eq!(peers.as_array().unwrap().len(), 1);
+    let peer = &peers[0];
+    assert!(peer["address"].as_str().unwrap().starts_with("127.0.0.1:"));
+    assert!(peer["agent"].as_str().unwrap().starts_with("scarecrowd/"));
+    let id = peer["id"].as_str().unwrap().to_string();
+
+    let traffic = served.ok("get_traffic", vec![]);
+    assert!(traffic["since_start"]["wire"]["sent"].as_u64().unwrap() > 0);
+    assert!(traffic["since_start"]["blocks"]["sent"].as_u64().unwrap() > 0);
+    assert_eq!(traffic["slice_seconds"], 900);
+    assert!(!traffic["slices"].as_array().unwrap().is_empty());
+    assert_eq!(traffic["upload_limit"], Value::Null);
+    assert_eq!(served.ok("set_upload_limit", vec![50_000.into()]), 50_000);
+    assert_eq!(served.ok("get_traffic", vec![])["upload_limit"], 50_000);
+    assert_eq!(served.ok("set_upload_limit", vec![0.into()]), Value::Null);
+
+    assert_eq!(served.ok("ban_peer", vec![id.clone().into()]), true);
+    let bans = served.ok("get_bans", vec![]);
+    assert_eq!(bans[0]["target"], id.as_str());
+    assert_eq!(bans[0]["kind"], "peer");
+    assert_eq!(bans[0]["by_hand"], true);
+    assert_eq!(served.ok("lift_ban", vec![id.clone().into()]), true);
+    assert_eq!(served.ok("get_bans", vec![]), Value::Array(Vec::new()));
+    assert_eq!(served.ok("disconnect_peer", vec![id.into()]), false);
+    let invalid_params = -32602;
+    assert_eq!(
+        error_code(served.call("ban_peer", vec!["not a peer".into()])),
+        invalid_params
+    );
+
+    // The window as it was at share height 2: all of it Alice's.
+    let window = served.ok("get_window_at", vec![2.into()]);
+    assert_eq!(window["ends_at"]["height"], 2);
+    assert_eq!(window["miners"].as_array().unwrap().len(), 1);
+    assert_eq!(window["miners"][0]["address"], text(&net, &ALICE));
+    let not_found = sc_node::rpc::NOT_FOUND;
+    assert_eq!(
+        error_code(served.call("get_window_at", vec![10_000.into()])),
+        not_found
+    );
+
+    let blocks = served.ok("get_block_list", vec![1.into(), 3.into()]);
+    let heights: Vec<u64> = blocks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block["height"].as_u64().unwrap())
+        .collect();
+    assert_eq!(heights, vec![1, 2, 3]);
+    assert_eq!(blocks[0]["finder"], text(&net, &ALICE));
+    assert_eq!(blocks[0]["transfers"], 0);
+    assert_eq!(
+        error_code(served.call("get_block_list", vec![0.into(), 5_000.into()])),
+        invalid_params
+    );
 }
 
 #[test]
