@@ -134,7 +134,9 @@ impl MiningStats {
         }
     }
 
-    fn set_waits(&self, waits: Option<Waits>) {
+    /// Says why the miner waits after the start. The miner sets it; a
+    /// stand-in miner in tests may too.
+    pub fn set_waits(&self, waits: Option<Waits>) {
         let value = match waits {
             None => 0,
             Some(Waits::Peers) => 1,
