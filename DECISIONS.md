@@ -2557,3 +2557,28 @@ The limit: if both seeds are down, a miner whose node knows no other node
 pauses until one is back. That is better than each mining a chain that is
 thrown away, and a reason to want nodes with port 28280 open.
 
+### Q140. The words must be seen, and a double click must not vanish (2026-12-18)
+
+A tester said that `scarecrow-cli new-wallet` showed no words. However it
+came about, somebody who never saw them believes he has a wallet, and loses
+it with the file. Defaults (ruling):
+
+- `new-wallet` stops after the 24 words and asks for Enter: "Write these 24
+  words down now. They are shown only once. Press Enter when you have them."
+  Only then does the address appear. With no terminal at its input, as in a
+  script, it does not wait.
+- `new-wallet` and `restore` end with the addresses, the wallet file's place
+  and "Without the 24 words, nobody can restore this wallet."
+- On Windows, a program started with a double click gets a console of its
+  own, which closes the moment it ends. When `scarecrowd` or `scarecrow-cli`
+  is alone in its console and ends with help or an error, it says that it
+  runs in a terminal, names the download of the wallet with a window, and
+  waits for Enter. A node that runs stays open as before. The question goes
+  to Windows (`GetConsoleProcessList`), from the module of `sc-private-file`
+  that holds the workspace's calls to Windows (Q127).
+- GitHub's Windows machine starts both programs that way and keeps a picture.
+
+Found on the way: `ci/check-release-starts.sh` ended with `! grep`, which
+`set -e` never stops on, so it never proved that the release's node hashes.
+It does now, with `--mine-alone` (Q139).
+

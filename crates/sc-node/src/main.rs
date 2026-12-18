@@ -353,7 +353,26 @@ fn utc_time(unix: u64) -> String {
     )
 }
 
+/// How the node's run ended.
+enum Ending {
+    /// It ran, and stopped.
+    Ran(ExitCode),
+    /// It answered, with its help or version, or failed: whoever started it
+    /// must be able to read why.
+    Said(ExitCode),
+}
+
 fn main() -> ExitCode {
+    match node() {
+        Ending::Ran(code) => code,
+        Ending::Said(code) => {
+            sc_private_file::hold_a_lone_console();
+            code
+        }
+    }
+}
+
+fn node() -> Ending {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_target(false)
@@ -363,30 +382,30 @@ fn main() -> ExitCode {
         Ok(options) => options,
         Err(Stop::Answer(answer)) => {
             println!("{answer}");
-            return ExitCode::SUCCESS;
+            return Ending::Said(ExitCode::SUCCESS);
         }
         Err(Stop::Mistake(message)) => {
             eprintln!("{message}");
-            return ExitCode::FAILURE;
+            return Ending::Said(ExitCode::FAILURE);
         }
     };
     let Some(data_dir) = options.data_dir.clone().or_else(default_data_dir) else {
         eprintln!("no data directory: give --data-dir");
-        return ExitCode::FAILURE;
+        return Ending::Said(ExitCode::FAILURE);
     };
     let tls = match (&options.rpc_public_cert, &options.rpc_public_key) {
         (Some(certificate), Some(key)) => match Tls::load(certificate, key) {
             Ok(tls) => Some(tls),
             Err(error) => {
                 eprintln!("{error}");
-                return ExitCode::FAILURE;
+                return Ending::Said(ExitCode::FAILURE);
             }
         },
         _ => None,
     };
     if let Err(error) = self_test() {
         eprintln!("RandomX self-test failed: {error}");
-        return ExitCode::FAILURE;
+        return Ending::Said(ExitCode::FAILURE);
     }
 
     let mut config = Config::testnet(Some(data_dir.clone()), options.seeds.clone());
@@ -402,7 +421,7 @@ fn main() -> ExitCode {
         Ok(handle) => handle,
         Err(error) => {
             eprintln!("the node did not start: {error}");
-            return ExitCode::FAILURE;
+            return Ending::Said(ExitCode::FAILURE);
         }
     };
     tracing::info!(
@@ -434,7 +453,7 @@ fn main() -> ExitCode {
         Ok(cookie) => cookie,
         Err(error) => {
             eprintln!("the RPC token could not be written to the data directory: {error}");
-            return ExitCode::FAILURE;
+            return Ending::Said(ExitCode::FAILURE);
         }
     };
     let mut endpoints = vec![(options.rpc_bind, Endpoint::Local(cookie))];
@@ -445,7 +464,7 @@ fn main() -> ExitCode {
     );
     if let Err(error) = start_rpc(context, endpoints) {
         eprintln!("{error}");
-        return ExitCode::FAILURE;
+        return Ending::Said(ExitCode::FAILURE);
     }
     if let Some(address) = options.address.filter(|_| options.mine) {
         let threads = options.threads.unwrap_or_else(default_miner_threads);
@@ -455,10 +474,10 @@ fn main() -> ExitCode {
     }
 
     match handle.wait() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => Ending::Ran(ExitCode::SUCCESS),
         Err(error) => {
             tracing::error!("the node stopped: {error}");
-            ExitCode::FAILURE
+            Ending::Said(ExitCode::FAILURE)
         }
     }
 }

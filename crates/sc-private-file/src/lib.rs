@@ -8,6 +8,9 @@
 //!
 //! The file is private from the moment it exists, or before anything can be
 //! written to it.
+//!
+//! The crate holds the workspace's calls to Windows, and so also
+//! [`alone_in_console`], which the programs ask before they end.
 
 #![deny(unsafe_code)]
 
@@ -18,7 +21,32 @@
 mod windows;
 
 #[cfg(windows)]
-pub use windows::create;
+pub use windows::{alone_in_console, create};
+
+/// Whether this program is alone in a console that Windows opened for it, as
+/// when it is started with a double click. Such a console closes as soon as
+/// the program ends, with whatever it said. Never on Unix.
+#[cfg(unix)]
+pub fn alone_in_console() -> bool {
+    false
+}
+
+/// What a terminal program says before it ends in a console of its own.
+pub const TERMINAL_ONLY: &str = "This program runs in a terminal. The wallet with a window is a \
+                                 separate download: donotbuystraw.com/docs/download.";
+
+/// Before a terminal program ends with help or an error: if it is alone in
+/// its console, says [`TERMINAL_ONLY`] and waits for Enter, so that the
+/// window does not vanish before it is read.
+pub fn hold_a_lone_console() {
+    if alone_in_console() {
+        eprintln!();
+        eprintln!("{TERMINAL_ONLY}");
+        eprintln!("Press Enter to close this window.");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+}
 
 #[cfg(unix)]
 use std::fs::{File, OpenOptions};

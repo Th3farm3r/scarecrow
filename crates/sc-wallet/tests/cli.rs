@@ -127,6 +127,24 @@ fn a_new_wallet_shows_its_phrase_once_and_the_phrase_restores_it() {
         .lines()
         .find(|line| line.starts_with("Address 0: "))
         .unwrap();
+    // The words come first, then what to do with them, then the reminder.
+    let order: Vec<usize> = [
+        " 1. ",
+        "Write these 24 words down now. They are shown only once.",
+        "Address 0: ",
+        "The wallet file: ",
+        "Without the 24 words, nobody can restore this wallet.",
+    ]
+    .iter()
+    .map(|part| {
+        shown
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {shown}"))
+    })
+    .collect();
+    assert!(order.is_sorted(), "{shown}");
+    // Its input is no terminal, so it did not wait for Enter.
+    assert!(!shown.contains("Press Enter"));
 
     // The phrase is not in the file.
     let file = std::fs::read(&first.wallet).unwrap();
@@ -148,6 +166,11 @@ fn a_new_wallet_shows_its_phrase_once_and_the_phrase_restores_it() {
     };
     let output = restored.ok(&["restore"], &format!("{}\n", words.join(" ")));
     assert!(output.contains(address_line), "{output}");
+    assert!(output.contains("The wallet file: "), "{output}");
+    assert!(
+        output.contains("Without the 24 words, nobody can restore this wallet."),
+        "{output}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

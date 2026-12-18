@@ -75,7 +75,7 @@ tracing-subscriber = { version = "0.3.24", default-features = false, features = 
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std"] }
 
 # Windows only: the access control lists of private files.
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
 
 # Test-only.
 ml-dsa = "=0.1.3"

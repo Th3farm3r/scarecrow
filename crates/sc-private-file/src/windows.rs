@@ -1,4 +1,5 @@
-//! The access control list of a private file on Windows.
+//! The access control list of a private file on Windows, and whether a
+//! program is alone in its console.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -15,6 +16,7 @@ use windows_sys::Win32::Security::{
     SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, WRITE_DAC};
+use windows_sys::Win32::System::Console::GetConsoleProcessList;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// Memory for a structure and the user's identifier after it. Its items are
@@ -127,4 +129,16 @@ fn read_the_user(buffer: &mut Buffer) -> io::Result<()> {
             &raw mut written,
         )
     })
+}
+
+/// Whether this process is the only one in its console: Windows opened the
+/// console for it, as it does for a program started with a double click.
+/// Started from a terminal, the terminal's own process shares the console.
+pub fn alone_in_console() -> bool {
+    let mut processes = [0u32; 2];
+    // SAFETY: the list has room for two process IDs, and its length says so.
+    // The call writes no more, and returns how many processes share the
+    // console, or 0 if the process has no console.
+    let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 2) };
+    count == 1
 }

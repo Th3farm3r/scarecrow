@@ -6,9 +6,10 @@ archive=$1
 work=$(mktemp -d)
 python -I -m zipfile -e "$(cygpath --windows "$archive")" "$(cygpath --windows "$work")"
 # No real seed: a peer address where nothing listens. Git's shell on Windows
-# would otherwise turn it into the path of a file.
+# would otherwise turn it into the path of a file. Alone, the miner needs
+# --mine-alone.
 MSYS2_ARG_CONV_EXCL='/ip4/' "$work"/*/scarecrowd.exe --data-dir "$(cygpath --windows "$work/data")" \
-    --listen 127.0.0.1:28290 --seed /ip4/127.0.0.1/tcp/28291 2>"$work/log" &
+    --listen 127.0.0.1:28290 --seed /ip4/127.0.0.1/tcp/28291 --mine-alone 2>"$work/log" &
 node=$!
 trap 'kill "$node" 2>/dev/null || true; cat "$work/log"' EXIT
 
@@ -39,6 +40,10 @@ for _ in $(seq 120); do
 done
 cat "$work/status"
 grep -q '"mining":true' "$work/status"
-! grep -q '"hash_rate":0' "$work/status"
+# Not "! grep": set -e lets a negated command fail without stopping.
+if grep -q '"hash_rate":0' "$work/status"; then
+    echo "The release's node computes no hashes."
+    exit 1
+fi
 ask stop_mining '[]' | grep -q '"mining":false'
 echo "The release's node starts, mines and stops."

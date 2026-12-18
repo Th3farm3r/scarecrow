@@ -101,3 +101,12 @@ jobs:
         run: diff --recursive "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
       - name: Start the node that was built
         run: ci/check-release-starts.sh "$RUNNER_TEMP"/first/*.zip
+      - name: Double-click the terminal programs
+        shell: pwsh
+        run: ci/try-double-click.ps1 (Get-Item "$env:RUNNER_TEMP\first\*.zip").FullName "$env:RUNNER_TEMP\pictures"
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: double-click-${{ github.sha }}
+          path: ${{ runner.temp }}/pictures

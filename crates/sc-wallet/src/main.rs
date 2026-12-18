@@ -23,7 +23,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -161,16 +161,71 @@ fn new_wallet(options: &Options) -> Result<(), String> {
         addresses: 1,
     };
     store(options, &contents, &passphrase, false)?;
-    let phrase = to_phrase(&contents.entropy);
-    println!("Your recovery phrase. Write it down and keep it safe: it is shown only");
-    println!("this once, and anyone who has it can spend from this wallet.");
-    println!();
+    let phrase = Zeroizing::new(to_phrase(&contents.entropy));
+    let stdin = std::io::stdin();
+    // Only a person at a terminal can press Enter.
+    let mut person = stdin.is_terminal().then(|| stdin.lock());
+    show_phrase(
+        &mut std::io::stdout(),
+        &phrase,
+        person.as_mut().map(|lock| lock as &mut dyn BufRead),
+    )
+    .map_err(|error| format!("the phrase could not be shown: {error}"))?;
+    remind(&mut std::io::stdout(), options, &contents).map_err(|error| error.to_string())
+}
+
+/// Shows the 24 words. With `person`, a terminal's input, it waits until
+/// Enter is pressed, so that the words are written down before anything else
+/// appears.
+fn show_phrase(
+    out: &mut dyn Write,
+    phrase: &str,
+    person: Option<&mut dyn BufRead>,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "Your recovery phrase. Anyone who has it can spend from this wallet."
+    )?;
+    writeln!(out)?;
     for (number, word) in phrase.split(' ').enumerate() {
-        println!("  {:>2}. {word}", number + 1);
+        writeln!(out, "  {:>2}. {word}", number + 1)?;
     }
-    println!();
-    println!("Address 0: {}", address_text(&contents.entropy, 0));
-    Ok(())
+    writeln!(out)?;
+    match person {
+        Some(person) => {
+            write!(
+                out,
+                "Write these 24 words down now. They are shown only once. \
+                 Press Enter when you have them."
+            )?;
+            out.flush()?;
+            let mut line = String::new();
+            person.read_line(&mut line)?;
+        }
+        None => writeln!(
+            out,
+            "Write these 24 words down now. They are shown only once."
+        )?,
+    }
+    writeln!(out)
+}
+
+/// What the person must know about a wallet just made or restored: its
+/// addresses, where its file is, and what the words are for.
+fn remind(
+    out: &mut dyn Write,
+    options: &Options,
+    contents: &WalletContents,
+) -> std::io::Result<()> {
+    for index in 0..contents.addresses {
+        writeln!(
+            out,
+            "Address {index}: {}",
+            address_text(&contents.entropy, index)
+        )?;
+    }
+    writeln!(out, "The wallet file: {}", options.wallet.display())?;
+    writeln!(out, "Without the 24 words, nobody can restore this wallet.")
 }
 
 fn restore(options: &Options, args: &[String]) -> Result<(), String> {
@@ -200,13 +255,7 @@ fn restore(options: &Options, args: &[String]) -> Result<(), String> {
     let passphrase = new_passphrase()?;
     let contents = WalletContents { entropy, addresses };
     store(options, &contents, &passphrase, false)?;
-    for index in 0..addresses {
-        println!(
-            "Address {index}: {}",
-            address_text(&contents.entropy, index)
-        );
-    }
-    Ok(())
+    remind(&mut std::io::stdout(), options, &contents).map_err(|error| error.to_string())
 }
 
 fn new_address(options: &Options) -> Result<(), String> {
@@ -415,10 +464,12 @@ fn main() -> ExitCode {
         Ok(options) => options,
         Err(Stop::Answer(answer)) => {
             println!("{answer}");
+            sc_private_file::hold_a_lone_console();
             return ExitCode::SUCCESS;
         }
         Err(Stop::Mistake(message)) => {
             eprintln!("{message}");
+            sc_private_file::hold_a_lone_console();
             return ExitCode::FAILURE;
         }
     };
@@ -426,7 +477,43 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
+            sc_private_file::hold_a_lone_console();
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const PHRASE: &str = "one two three four five six seven eight nine ten eleven twelve \
+                          thirteen fourteen fifteen sixteen seventeen eighteen nineteen \
+                          twenty twentyone twentytwo twentythree twentyfour";
+
+    #[test]
+    fn at_a_terminal_the_words_wait_for_enter() {
+        let mut out = Vec::new();
+        let mut person = Cursor::new(b"\nanything after\n".to_vec());
+        show_phrase(&mut out, PHRASE, Some(&mut person)).unwrap();
+        let shown = String::from_utf8(out).unwrap();
+        let words = shown.find("24. twentyfour").unwrap();
+        let ask = shown
+            .find("Write these 24 words down now. They are shown only once. Press Enter when you have them.")
+            .unwrap();
+        assert!(words < ask);
+        // It read the one line Enter gave, and returned only then.
+        assert_eq!(person.position(), 1);
+    }
+
+    #[test]
+    fn without_a_terminal_the_words_do_not_wait() {
+        let mut out = Vec::new();
+        show_phrase(&mut out, PHRASE, None).unwrap();
+        let shown = String::from_utf8(out).unwrap();
+        assert!(shown.contains(" 1. one"));
+        assert!(shown.contains("Write these 24 words down now. They are shown only once."));
+        assert!(!shown.contains("Press Enter"));
     }
 }
