@@ -145,7 +145,10 @@ impl MiningStats {
         self.waits.store(value, Ordering::Relaxed);
     }
 
-    fn add_hashes(&self, count: u64) {
+    /// Counts hashes computed, and keeps the moment for the hashrate. A
+    /// miner of a test counts through this too, since adding to `hashes`
+    /// alone leaves the hashrate at zero.
+    pub fn add_hashes(&self, count: u64) {
         let total = self.hashes.fetch_add(count, Ordering::Relaxed) + count;
         let now = Instant::now();
         let mut samples = self
