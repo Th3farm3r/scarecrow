@@ -16,6 +16,7 @@ sc-crypto.workspace = true
 sc-pow.workspace = true
 sc-sharechain.workspace = true
 sc-chain.workspace = true
+sc-private-file.workspace = true
 borsh.workspace = true
 futures.workspace = true
 libp2p.workspace = true

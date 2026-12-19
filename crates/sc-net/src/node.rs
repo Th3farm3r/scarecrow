@@ -78,7 +78,7 @@ use crate::protocol::{
 };
 use crate::traffic::{Kind, Meter, Traffic};
 use crate::transport::{TcpFromListenAddress, socket_address};
-use crate::verify::{PowDone, PowFactory, PowPool, default_workers};
+use crate::verify::{PowDone, PowFactory, PowPool, catch_up_workers, default_workers};
 
 /// How far, in share heights, an unsolicited share may be from the best
 /// share.
@@ -159,6 +159,9 @@ pub struct Config {
     pub tick: Duration,
     /// How many worker threads check proof of work.
     pub pow_workers: usize,
+    /// How many check, in all, while the node catches up and its miner is
+    /// off: the ones beyond `pow_workers` run at a lower priority.
+    pub catch_up_workers: usize,
 }
 
 impl Config {
@@ -178,6 +181,7 @@ impl Config {
             max_inbound: 64,
             tick: Duration::from_secs(1),
             pow_workers: default_workers(),
+            catch_up_workers: catch_up_workers(),
         }
     }
 }
@@ -453,6 +457,10 @@ struct Waiting {
     source: Source,
 }
 
+/// A node whose newest block is older than this catches up, and checks
+/// proof of work on more cores while its miner is off.
+pub const CATCHING_UP_AFTER_SECS: u64 = 3_600;
+
 /// A node on the network.
 pub struct Node {
     config: Config,
@@ -486,6 +494,8 @@ pub struct Node {
     last_best_block: Hash256,
     listen_port: u16,
     paused: bool,
+    /// Whether this node's miner runs, as the miner says.
+    miner_running: bool,
     stats: NodeStats,
     events: tokio::sync::broadcast::Sender<NodeEvent>,
     ticks: u64,
@@ -651,6 +661,7 @@ impl Node {
             last_best_block,
             listen_port: 0,
             paused: false,
+            miner_running: false,
             stats: NodeStats::default(),
             events: tokio::sync::broadcast::channel(EVENT_BACKLOG).0,
             ticks: 0,
@@ -745,9 +756,32 @@ impl Node {
         self.checks.len()
     }
 
-    /// How many worker threads check proof of work.
+    /// How many worker threads check proof of work now.
     pub fn pow_workers(&self) -> usize {
-        self.workers.workers()
+        self.workers.working()
+    }
+
+    /// Tells the node whether its miner runs. A miner that starts takes back
+    /// at once the cores that catching up was given.
+    pub fn set_miner_running(&mut self, running: bool) {
+        self.miner_running = running;
+        self.open_extra_workers();
+    }
+
+    /// Whether the node catches up, by its own data alone: its newest block
+    /// is more than an hour old. What peers claim plays no part, so that
+    /// nobody can keep a computer's every core busy.
+    pub fn catches_up(&self) -> bool {
+        self.clock
+            .now()
+            .saturating_sub(self.chain.best_block().timestamp())
+            > CATCHING_UP_AFTER_SECS
+    }
+
+    /// The extra workers check while the node catches up and does not mine.
+    fn open_extra_workers(&self) {
+        self.workers
+            .open_extra(self.catches_up() && !self.miner_running);
     }
 
     /// The addresses in the peer list.
@@ -2172,6 +2206,7 @@ impl Node {
                 state.sample_rate(instant);
             }
         }
+        self.open_extra_workers();
         for peer in self.bans.expire(now) {
             self.swarm.behaviour_mut().blocked.unblock_peer(peer);
             self.peers_dirty = true;
@@ -2572,7 +2607,10 @@ pub fn start(
                         Some(dir) => Chain::open(Box::new(NativeRuntime), dir)?,
                         None => Chain::new(Box::new(NativeRuntime)),
                     };
-                    let workers = PowPool::start(config.pow_workers, pow, done)
+                    let extra = config
+                        .catch_up_workers
+                        .saturating_sub(config.pow_workers.max(1));
+                    let workers = PowPool::start_with_extra(config.pow_workers, extra, pow, done)
                         .map_err(|error| NetError::Transport(error.to_string()))?;
                     Node::new(config, chain, workers, clock)
                 })();

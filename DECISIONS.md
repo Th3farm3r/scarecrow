@@ -2618,3 +2618,28 @@ consensus or what nodes say to each other. Defaults:
   work is one window of 2,160 shares and the walk back.
 - **The block list** is at most 1,000 blocks a call.
 
+### Q142. Checking proof of work on more cores while catching up (2026-12-19)
+
+The designer's ruling (to-agent/0060), for rc.3. A node that catches up
+checks every share with a RandomX hash in light mode, about 12 ms each, on
+half its cores at most 4: the final rehearsal's fresh node caught up on 1.56
+of its 4 cores. Defaults:
+
+- **Catching up is judged by the node's own data only:** its newest block is
+  more than an hour old by its clock (`CATCHING_UP_AFTER_SECS`). What peers
+  claim plays no part, so that nobody can keep a computer's every core busy
+  by saying they are ahead. Once the newest block is younger, the extra
+  workers stop.
+- **The extra workers** make every core but one, at least one and at most
+  16 in all (`catch_up_workers`), beside the usual half the cores at most 4.
+  They start with the node and wait at a gate; they run at a lower priority
+  than normal: nice 10 on Linux, below normal on Windows, and unchanged on
+  macOS, which has no such thing for one thread. The call is in
+  `sc-private-file`, which holds the workspace's other calls to the system,
+  so `sc-net` keeps forbidding `unsafe`.
+- **A miner takes its cores back at once.** The miner tells the node when it
+  starts and when it ends. An extra worker finishes the hash it has begun
+  and takes no other; it never waits on the queue, where it would still take
+  the next task after the gate shut, but takes a task only if one waits, and
+  otherwise rests 10 ms.
+- `Node::pow_workers` says how many check now.

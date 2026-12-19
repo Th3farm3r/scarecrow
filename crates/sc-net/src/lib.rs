@@ -30,10 +30,11 @@ pub mod verify;
 
 pub use clock::{Clock, SystemClock};
 pub use node::{
-    BanView, Config, NetError, Node, NodeClient, NodeEvent, NodeHandle, NodeStats, PeerView, start,
+    BanView, CATCHING_UP_AFTER_SECS, Config, NetError, Node, NodeClient, NodeEvent, NodeHandle,
+    NodeStats, PeerView, start,
 };
 pub use pool::{PoolError, TxPool};
-pub use verify::{PowFactory, default_workers};
+pub use verify::{PowFactory, catch_up_workers, default_workers};
 
 /// The address type the node uses, from libp2p.
 pub use libp2p::{Multiaddr, PeerId};

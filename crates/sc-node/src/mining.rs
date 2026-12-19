@@ -317,6 +317,9 @@ pub fn run(
     if !wallet_can_sign_for(&address) {
         return Err(MiningError::AddressCannotSign);
     }
+    // The cores the node checks with while it catches up come back to the
+    // miner as soon as it starts, and go back when it ends.
+    let _running = Running::on(node);
     let mut miner = Miner::new(threads).map_err(MiningError::Miner)?;
     let batch = HASHES_PER_THREAD_PER_BATCH * threads as u64;
     if !wait_for_start(clock.as_ref(), first_share_counts_at(), stop, stats, |_| {
@@ -433,6 +436,22 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// Tells the node that its miner runs, until dropped.
+struct Running(NodeClient);
+
+impl Running {
+    fn on(node: &NodeClient) -> Running {
+        let _ = node.call(|node| node.set_miner_running(true));
+        Running(node.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.call(|node| node.set_miner_running(false));
+    }
 }
 
 /// Waits until shares count from `begins` on, while `stop` is not set. Calls

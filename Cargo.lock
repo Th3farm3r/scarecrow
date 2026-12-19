@@ -3271,6 +3271,7 @@ dependencies = [
  "sc-crypto",
  "sc-pow",
  "sc-primitives",
+ "sc-private-file",
  "sc-runtime",
  "sc-sharechain",
  "tokio",
@@ -3329,6 +3330,7 @@ dependencies = [
 name = "sc-private-file"
 version = "0.1.0-rc.2"
 dependencies = [
+ "libc",
  "windows-sys 0.61.2",
 ]
 

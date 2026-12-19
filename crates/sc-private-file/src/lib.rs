@@ -10,7 +10,8 @@
 //! written to it.
 //!
 //! The crate holds the workspace's calls to Windows, and so also
-//! [`alone_in_console`], which the programs ask before they end.
+//! [`alone_in_console`], which the programs ask before they end, and
+//! [`lower_thread_priority`], which the node's extra checkers use.
 
 #![deny(unsafe_code)]
 
@@ -21,7 +22,21 @@
 mod windows;
 
 #[cfg(windows)]
-pub use windows::{alone_in_console, create};
+pub use windows::{alone_in_console, create, lower_thread_priority};
+
+// Linux's call to lower one thread's priority is `unsafe` too, and stays here.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod linux;
+
+#[cfg(target_os = "linux")]
+pub use linux::lower_thread_priority;
+
+/// Makes the calling thread give way to the other programs of the computer.
+/// macOS and the other Unixes have no such thing for a single thread, so it
+/// changes nothing there.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn lower_thread_priority() {}
 
 /// Whether this program is alone in a console that Windows opened for it, as
 /// when it is started with a double click. Such a console closes as soon as

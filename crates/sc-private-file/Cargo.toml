@@ -1,6 +1,6 @@
 [package]
 name = "sc-private-file"
-description = "Creates files that only their owner can read, on Unix and Windows"
+description = "Creates files that only their owner can read, on Unix and Windows, and holds the other calls to the system"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,9 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
 
 [lints]
 workspace = true

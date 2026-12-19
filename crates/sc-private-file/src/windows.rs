@@ -142,3 +142,16 @@ pub fn alone_in_console() -> bool {
     let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 2) };
     count == 1
 }
+
+/// Makes the calling thread give way to the other programs of the computer:
+/// its priority becomes below normal. A failure leaves it as it was.
+pub fn lower_thread_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: the pseudo handle of the calling thread needs no closing, and
+    // the call changes only that thread's priority.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
