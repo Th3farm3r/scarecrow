@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use sc_pow::difficulty::{BLOCK_PARAMS, DifficultyError, WindowEntry, next_block_difficulty};
 use sc_pow::randomx_key_height;
-use sc_primitives::{Block, Hash256};
+use sc_primitives::{Block, Hash256, Hashes};
 use sc_sharechain::{KnownBlocks, PrevBlock};
 
 use crate::storage::BlockRecord;
@@ -86,7 +86,7 @@ impl StoredBlock {
 pub struct BlockIndex {
     blocks: BTreeMap<Hash256, StoredBlock>,
     /// The IDs of the blocks at each height, in order of arrival.
-    by_height: BTreeMap<u64, Vec<Hash256>>,
+    by_height: BTreeMap<u64, Hashes>,
     genesis_id: Hash256,
 }
 
@@ -147,7 +147,7 @@ impl BlockIndex {
 
     /// The IDs of the blocks at a height, in order of arrival.
     pub fn ids_at_height(&self, height: u64) -> &[Hash256] {
-        self.by_height.get(&height).map_or(&[], Vec::as_slice)
+        self.by_height.get(&height).map_or(&[], Hashes::as_slice)
     }
 
     /// The block both chains share that is highest: the last common

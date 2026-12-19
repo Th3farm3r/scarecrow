@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use sc_crypto::share_id;
-use sc_primitives::{Hash256, Share, ShareHeader};
+use sc_primitives::{Hash256, Hashes, Share, ShareHeader};
 
 use crate::check::CheckedShare;
 
@@ -98,9 +98,9 @@ pub struct ShareRecord {
 pub struct ShareStore {
     shares: BTreeMap<Hash256, StoredShare>,
     /// The IDs of the shares that name each share as their parent.
-    children: BTreeMap<Hash256, Vec<Hash256>>,
+    children: BTreeMap<Hash256, Hashes>,
     /// The IDs of the shares at each height, in order of arrival.
-    by_height: BTreeMap<u64, Vec<Hash256>>,
+    by_height: BTreeMap<u64, Hashes>,
     genesis_id: Hash256,
     /// The arrival number the next share gets. It only grows, so pruning
     /// never makes two shares share a number.
@@ -192,7 +192,7 @@ impl ShareStore {
 
     /// The IDs of the children of a share, in order of arrival.
     pub fn children_of(&self, id: &Hash256) -> &[Hash256] {
-        self.children.get(id).map_or(&[], Vec::as_slice)
+        self.children.get(id).map_or(&[], Hashes::as_slice)
     }
 
     /// Every share in the store but the genesis share, in no fixed order of
@@ -280,7 +280,7 @@ impl ShareStore {
 
     /// The IDs of the shares at a height, in order of arrival.
     pub fn ids_at_height(&self, height: u64) -> &[Hash256] {
-        self.by_height.get(&height).map_or(&[], Vec::as_slice)
+        self.by_height.get(&height).map_or(&[], Hashes::as_slice)
     }
 
     /// The end of the heaviest share chain that contains the share `id`: the
@@ -298,7 +298,7 @@ impl ShareStore {
                 best = share;
             }
             if let Some(children) = self.children.get(&current) {
-                to_visit.extend(children);
+                to_visit.extend(children.as_slice());
             }
         }
         Some(best)
