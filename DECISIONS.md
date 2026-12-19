@@ -1130,6 +1130,12 @@ with its answer in phase 2:
 - Each block computes its state root twice. This costs little at phase 1
   sizes.
 
+A note for phase 2 (to-agent/0059): until a checkpoint exists, a new node
+checks every share from the genesis, about 12 ms each, and catching up grows
+with the chain's age. Whether a new node must check every old share at all
+is a question of trust, and belongs to phase 2. Nothing about it changes in
+phase 1; Q142 only gives the checks more cores.
+
 ### R24. Checking proof of work is not cheap
 
 The networking section used to say that a flood of bad shares costs the
