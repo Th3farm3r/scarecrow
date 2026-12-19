@@ -2697,3 +2697,37 @@ blocks, a transfer every eighth block.
   `VmRSS` and `VmHWM`. Measured again on the 45-day chain: 447.3 MB for the
   chain alone and 450.1 MB for a running node, as before, with a peak of
   about 555 MB while the chain opens.
+
+### Q145. Mining begins a minute before the start (2026-12-19)
+
+In rc.3's rehearsal seed 1 took block 1 at 19:59:38 and block 2 at 19:59:59
+by its clock, before the start at 20:00. No clock was fast. The miner begins
+at `first_share_counts_at()`, which is `GENESIS_TIMESTAMP + 1 -
+TIMESTAMP_FUTURE_LIMIT_SECS`, T minus 59 seconds. A share's time must
+follow its chain's, so the first share is stamped T plus 1 second, and nodes
+accept a share stamped up to 60 seconds ahead of their own clocks. That
+follows from to-agent/0038, "waits until its first share can count", but it
+was written nowhere that blocks then come before T by a watch.
+
+Two ways were weighed:
+
+- **(a)** Keep it, and say it openly.
+- **(b)** Begin at T by the node's clock.
+
+**Ruled (to-agent/0067): (a).** Nodes accept those shares whatever our miner
+does. If our wallets began at T, anyone who changed that one line and built
+the program again would have the first 59 seconds to himself, at the lowest
+difficulty the chain will ever have; in rc.3 two miners found two blocks in
+that time. With (a) every wallet uses the minute the rules give, and changing
+the line gains nothing. The programs also stay as they are, so rc.3's 24
+hours count for the release.
+
+- The docs' "Mine" page says so, and the wallet's help with its next version.
+- On the start day the Barn and the bot may see blocks from T minus 59
+  seconds. Neither may say anything wrong in that minute, and the bot's
+  `started: true` stays at T.
+- **For phase 2:** nodes could refuse every share until their own clock reads
+  T, which closes the minute for everyone, changed program or not. That does
+  not stop private mining before T, which to-agent/0023 accepts for a test
+  network and which the main network needs its own answer to. Both are on the
+  phase 2 list.
