@@ -79,6 +79,7 @@ use crate::protocol::{
 use crate::traffic::{Kind, Meter, Traffic};
 use crate::transport::{TcpFromListenAddress, socket_address};
 use crate::verify::{PowDone, PowFactory, PowPool, catch_up_workers, default_workers};
+use crate::waiting::WaitingList;
 
 /// How far, in share heights, an unsolicited share may be from the best
 /// share.
@@ -257,6 +258,8 @@ pub struct NodeStats {
     pub waiting_max: u64,
     /// Waiting items dropped because the list was full.
     pub waiting_dropped: u64,
+    /// Items tried again because what they waited for was added.
+    pub retry_keyed: u64,
     /// Hashes that came back, by kind: an item's own, ahead of its turn, a header's.
     pub checks_item: u64,
     /// Hashes computed ahead of their share's turn.
@@ -473,13 +476,6 @@ enum Pending {
     Peers,
 }
 
-/// An item that waits for something the node lacks.
-#[derive(Clone, Debug)]
-struct Waiting {
-    item: Item,
-    source: Source,
-}
-
 /// A node whose newest block is older than this catches up, and checks
 /// proof of work on more cores while its miner is off.
 pub const CATCHING_UP_AFTER_SECS: u64 = 3_600;
@@ -502,7 +498,7 @@ pub struct Node {
     dialing: BTreeMap<ConnectionId, Multiaddr>,
     requests: BTreeMap<OutboundRequestId, (PeerId, Pending)>,
     requested: BTreeSet<Hash256>,
-    waiting: Vec<Waiting>,
+    waiting: WaitingList<Item, Source>,
     checks: BTreeMap<u64, Check>,
     next_ticket: u64,
     in_check: BTreeSet<Hash256>,
@@ -669,7 +665,7 @@ impl Node {
             dialing: BTreeMap::new(),
             requests: BTreeMap::new(),
             requested: BTreeSet::new(),
-            waiting: Vec::new(),
+            waiting: WaitingList::new(MAX_WAITING),
             checks: BTreeMap::new(),
             next_ticket: 0,
             in_check: BTreeSet::new(),
@@ -771,7 +767,7 @@ impl Node {
 
     /// Whether a share or block waits for something this node lacks.
     pub fn is_waiting(&self, id: &Hash256) -> bool {
-        self.waiting.iter().any(|entry| entry.item.id() == *id)
+        self.waiting.contains(id)
     }
 
     /// How many proof-of-work checks are in progress.
@@ -975,8 +971,9 @@ impl Node {
                 // needed.
                 let outcome = self.finish_item(&item, None)?;
                 self.chain.storage().write_out()?;
+                let added = item.id();
                 if self.judge(item, Source::Local, outcome) {
-                    let _ = self.retry_waiting();
+                    let _ = self.retry_for(added);
                 }
             }
         }
@@ -1388,8 +1385,9 @@ impl Node {
                 if matches!(source, Source::Local) {
                     self.chain.storage().write_out()?;
                 }
+                let added = item.id();
                 if self.judge(*item, source, outcome) {
-                    self.retry_waiting()?;
+                    self.retry_for(added)?;
                 }
             }
             Check::Header { batch, index } => self.on_header_hash(batch, index, done.result),
@@ -1459,11 +1457,13 @@ impl Node {
                 if let Some(peer) = source.peer() {
                     self.fetch(missing, peer);
                 }
-                self.keep_waiting(item, source);
+                self.keep_waiting(item, source, missing.id());
                 false
             }
             Outcome::Wait => {
-                self.keep_waiting(item, source);
+                // It waits for its own hash, computed ahead.
+                let id = item.id();
+                self.keep_waiting(item, source, id);
                 false
             }
             Outcome::Invalid { pow } => {
@@ -1477,13 +1477,11 @@ impl Node {
         }
     }
 
-    /// Keeps an item until what it lacks arrives.
-    fn keep_waiting(&mut self, item: Item, source: Source) {
-        if self.waiting.len() >= MAX_WAITING {
+    /// Keeps an item until `lacks` is added. The oldest item makes room.
+    fn keep_waiting(&mut self, item: Item, source: Source, lacks: Hash256) {
+        if self.waiting.push(item.id(), lacks, item, source) {
             self.stats.waiting_dropped += 1;
-            self.waiting.remove(0);
         }
-        self.waiting.push(Waiting { item, source });
         self.stats.waiting_max = self.stats.waiting_max.max(self.waiting.len() as u64);
     }
 
@@ -1521,34 +1519,53 @@ impl Node {
         result
     }
 
+    /// One pass over every waiting item, for what the keyed retries cannot
+    /// see, such as an item added some other way. What it adds frees what
+    /// waited for it.
     fn retry_waiting_measured(&mut self) -> Result<(), NetError> {
-        loop {
-            let waiting = std::mem::take(&mut self.waiting);
-            self.stats.retry_passes += 1;
-            self.stats.retry_items += waiting.len() as u64;
-            let mut progress = false;
-            for entry in waiting {
-                let outcome = self.process(&entry.item, &entry.source)?;
-                if self.judge(entry.item, entry.source, outcome) {
-                    progress = true;
-                }
-            }
-            if !progress {
-                return Ok(());
+        let waiting = self.waiting.take_all();
+        self.stats.retry_passes += 1;
+        self.stats.retry_items += waiting.len() as u64;
+        let mut added = Vec::new();
+        for entry in waiting {
+            let id = entry.item.id();
+            let outcome = self.process(&entry.item, &entry.source)?;
+            if self.judge(entry.item, entry.source, outcome) {
+                added.push(id);
             }
         }
+        for id in added {
+            self.retry_for(id)?;
+        }
+        Ok(())
     }
 
-    /// Tries the waiting item with this ID again, and every waiting item if
-    /// it is added: they may build on it.
+    /// Tries again only the items that waited for `added`, and in turn those
+    /// that waited for each of them that is added.
+    fn retry_for(&mut self, added: Hash256) -> Result<(), NetError> {
+        let mut queue = vec![added];
+        while let Some(id) = queue.pop() {
+            for entry in self.waiting.take_lacking(&id) {
+                self.stats.retry_keyed += 1;
+                let item_id = entry.item.id();
+                let outcome = self.process(&entry.item, &entry.source)?;
+                if self.judge(entry.item, entry.source, outcome) {
+                    queue.push(item_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Tries the waiting item with this ID again, now that its hash is here,
+    /// and what waited for it if it is added.
     fn retry_one(&mut self, id: &Hash256) -> Result<(), NetError> {
-        let Some(index) = self.waiting.iter().position(|entry| entry.item.id() == *id) else {
+        let Some(entry) = self.waiting.take(id) else {
             return Ok(());
         };
-        let entry = self.waiting.remove(index);
         let outcome = self.process(&entry.item, &entry.source)?;
         if self.judge(entry.item, entry.source, outcome) {
-            self.retry_waiting()?;
+            self.retry_for(*id)?;
         }
         Ok(())
     }
@@ -1557,12 +1574,16 @@ impl Node {
     fn take_solicited(&mut self, items: Vec<Item>, from: PeerId) -> Result<(), NetError> {
         let source = Source::Sync { peer: from };
         let mut shares = Vec::new();
+        let mut added = Vec::new();
         for item in items {
             if let Item::Share(share) = &item {
                 shares.push(share.clone());
             }
             let outcome = self.process(&item, &source)?;
-            self.judge(item, source.clone(), outcome);
+            let id = item.id();
+            if self.judge(item, source.clone(), outcome) {
+                added.push(id);
+            }
         }
         // Shares that wait for their parents can still have their hashes
         // computed now, on all the workers at once, when the block their
@@ -1570,7 +1591,10 @@ impl Node {
         for share in &shares {
             self.hash_ahead(share);
         }
-        self.retry_waiting()
+        for id in added {
+            self.retry_for(id)?;
+        }
+        Ok(())
     }
 
     /// Computes a share's hash ahead of its turn, if the key is known.
@@ -1676,8 +1700,9 @@ impl Node {
             message,
         };
         let outcome = self.process(&item, &from)?;
+        let added = item.id();
         if self.judge(item, from, outcome) {
-            self.retry_waiting()?;
+            self.retry_for(added)?;
         }
         Ok(())
     }
@@ -2250,12 +2275,23 @@ impl Node {
         {
             let s = &self.stats;
             tracing::info!(
-                "measure shares={} blocks={} waiting={} pow_checks={} item={} ahead={} header={} ahead_used={} ahead_cleared={} process={} retry_passes={} retry_items={} retry_ms={} waiting_max={} waiting_dropped={}",
+                "measure shares={} blocks={} waiting={} pow_checks={} item={} ahead={} header={} ahead_used={} ahead_cleared={} process={} retry_passes={} retry_items={} retry_ms={} waiting_max={} waiting_dropped={} retry_keyed={}",
                 self.chain.best_share().height(),
                 self.chain.best_block().height(),
                 self.waiting.len(),
-                s.pow_checks, s.checks_item, s.checks_ahead, s.checks_header, s.ahead_used, s.ahead_cleared,
-                s.process_calls, s.retry_passes, s.retry_items, s.retry_micros / 1000, s.waiting_max, s.waiting_dropped
+                s.pow_checks,
+                s.checks_item,
+                s.checks_ahead,
+                s.checks_header,
+                s.ahead_used,
+                s.ahead_cleared,
+                s.process_calls,
+                s.retry_passes,
+                s.retry_items,
+                s.retry_micros / 1000,
+                s.waiting_max,
+                s.waiting_dropped,
+                s.retry_keyed
             );
         }
         let now = self.clock.now();
