@@ -14,12 +14,16 @@ fn a_node_describes_its_peers_and_counts_its_traffic() {
     net.wait_fully_connected(&[0, 1]);
     net.mine_blocks(0, *ALICE, 3, &[0, 1]);
     let other = net.node(1).peer_id();
-    // The handshake that measures the answer time comes every 5 ticks.
+    // The handshake that measures the answer time, and tells the height,
+    // comes every 5 ticks: the first came before the blocks.
     wait_until(20, "an answer time and a rate", || {
         net.call(0, move |node| {
-            node.peer_views()
-                .iter()
-                .any(|peer| peer.id == other && peer.answer_time.is_some() && peer.rate.1 > 0)
+            node.peer_views().iter().any(|peer| {
+                peer.id == other
+                    && peer.answer_time.is_some()
+                    && peer.rate.1 > 0
+                    && peer.best_block_height >= Some(3)
+            })
         })
     });
     let peers = net.call(0, |node| node.peer_views());
