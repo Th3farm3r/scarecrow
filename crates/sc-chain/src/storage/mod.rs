@@ -122,6 +122,11 @@ pub const WRITE_OUT_COMMITS: u32 = 60;
 /// No commit stays unwritten for longer than this.
 pub const WRITE_OUT_TIME: Duration = Duration::from_secs(5);
 
+/// The room redb may take for its cache of the file. Its own default is
+/// 1 GiB, which a node slowly fills with old data it seldom reads again. Older
+/// pages come from the disk, through the system's file cache. See Q143.
+pub const CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 /// The node's database.
 pub struct Storage {
     db: Database,
@@ -138,7 +143,11 @@ impl Storage {
         std::fs::create_dir_all(data_dir).map_err(|error| {
             StorageError::Database(format!("cannot create the data directory: {error}"))
         })?;
-        Ok(Storage::of(Database::create(data_dir.join(DATABASE_FILE))?))
+        Ok(Storage::of(
+            Database::builder()
+                .set_cache_size(CACHE_BYTES)
+                .create(data_dir.join(DATABASE_FILE))?,
+        ))
     }
 
     /// A database held in memory, which ends with the process. Tests use it.

@@ -385,3 +385,37 @@ fn load_node() {
     );
     drop(node);
 }
+
+#[test]
+#[ignore = "by hand: a new node catches up from one that loaded a chain that `make` made"]
+fn sync() {
+    let dir = folder();
+    let work = std::env::temp_dir().join(format!("memory-sync-{}", std::process::id()));
+    let (served, fresh) = (work.join("served"), work.join("fresh"));
+    copy_dir(&dir, &served);
+    let clock = common::TestClock::at(GENESIS_TIMESTAMP + (days() + 1) * DAY);
+    let mut config = local_config(Vec::new());
+    config.data_dir = Some(served);
+    let seed = start_node(config, &clock);
+    let height = |node: &sc_net::NodeHandle| {
+        node.call(|node| node.chain().best_block().height())
+            .expect("the node runs")
+    };
+    let target = height(&seed);
+    let mut config = local_config(vec![seed.listen_address().clone()]);
+    config.data_dir = Some(fresh.clone());
+    let began = Instant::now();
+    let node = start_node(config, &clock);
+    wait_until(24 * 3600, "the new node catches up", || height(&node) >= target);
+    let took = began.elapsed();
+    drop(node);
+    let (_, highest) = memory();
+    println!(
+        "a new node caught up with {target} blocks in {:.1} s; {} on disk, {} at the highest for both nodes",
+        took.as_secs_f64(),
+        megabytes(on_disk(&fresh) / 1024),
+        megabytes(highest)
+    );
+    drop(seed);
+    let _ = std::fs::remove_dir_all(&work);
+}

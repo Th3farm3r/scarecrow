@@ -2649,3 +2649,28 @@ of its 4 cores. Defaults:
   the next task after the gate shut, but takes a task only if one waits, and
   otherwise rests 10 ms.
 - `Node::pow_workers` says how many check now.
+
+### Q143. What a node holds in memory over weeks (2026-12-19)
+
+From to-agent/0060 and 0061. Measured with `crates/sc-net/tests/memory.rs` on
+a chain of 45 days made with the stand-in for RandomX: 392,728 shares, 32,723
+blocks, a transfer every eighth block.
+
+- **Before:** a node that loaded it held 731 MB, about 16 MB a day. Of that,
+  redb's cache of the file took about 240 MB: the node never set its size, so
+  redb's default of 1 GiB filled slowly with old pages. The lists of each
+  share's children and of each height were nearly always one long, but a
+  `Vec` takes room for four at its first push: about 75 MB of empty room.
+- **redb's cache is 64 MiB** (`storage::CACHE_BYTES`). Older pages come from
+  the disk, through the system's file cache. A new node caught up with the
+  15-day chain from a node on this machine in 288.9 s and 289.0 s with it,
+  and in 298.2 s and 382.6 s with 1 GiB, so the small cache costs nothing
+  while the store writes as it reads.
+- **A list of one ID is held in place** (`sc_primitives::Hashes`): none, one,
+  or a `Vec` for two or more. The share store's children and heights and the
+  block index's heights use it. No rule changes: the order is the order of
+  arrival, as before.
+- **After:** 450 MB for the node at 45 days, about 10 MB a day, and it starts
+  in 2.0 s. What a running node adds on top of a loaded one is measured on a
+  seed during rc.3: its memory and its redb file each hour.
+- `memory.rs sync` times a new node catching up from one that loaded a chain.
