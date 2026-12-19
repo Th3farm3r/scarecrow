@@ -270,6 +270,10 @@ pub struct NodeStats {
     pub ahead_used: u64,
     /// Times `verified_ahead` was thrown away whole.
     pub ahead_cleared: u64,
+    /// Requests sent to peers.
+    pub requests_sent: u64,
+    /// Shares and blocks received in answers to requests.
+    pub items_received: u64,
 }
 
 mod behaviour {
@@ -1150,6 +1154,7 @@ impl Node {
             return false;
         }
         state.requests_in_flight += 1;
+        self.stats.requests_sent += 1;
         let id = self.swarm.behaviour_mut().sync.send_request(&peer, request);
         self.requests.insert(id, (peer, pending));
         self.asked_at.insert(id, Instant::now());
@@ -1573,6 +1578,7 @@ impl Node {
     /// Takes solicited items, oldest first, then tries waiting items again.
     fn take_solicited(&mut self, items: Vec<Item>, from: PeerId) -> Result<(), NetError> {
         let source = Source::Sync { peer: from };
+        self.stats.items_received += items.len() as u64;
         let mut shares = Vec::new();
         let mut added = Vec::new();
         for item in items {
@@ -2275,7 +2281,7 @@ impl Node {
         {
             let s = &self.stats;
             tracing::info!(
-                "measure shares={} blocks={} waiting={} pow_checks={} item={} ahead={} header={} ahead_used={} ahead_cleared={} process={} retry_passes={} retry_items={} retry_ms={} waiting_max={} waiting_dropped={} retry_keyed={}",
+                "measure shares={} blocks={} waiting={} pow_checks={} item={} ahead={} header={} ahead_used={} ahead_cleared={} process={} retry_passes={} retry_items={} retry_ms={} waiting_max={} waiting_dropped={} retry_keyed={} requests={} received={} bytes_in={} catch_up_in={}",
                 self.chain.best_share().height(),
                 self.chain.best_block().height(),
                 self.waiting.len(),
@@ -2291,7 +2297,11 @@ impl Node {
                 s.retry_micros / 1000,
                 s.waiting_max,
                 s.waiting_dropped,
-                s.retry_keyed
+                s.retry_keyed,
+                s.requests_sent,
+                s.items_received,
+                self.traffic.totals().wire.0,
+                self.traffic.totals().kinds[3].0
             );
         }
         let now = self.clock.now();
