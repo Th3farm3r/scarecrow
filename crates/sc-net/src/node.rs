@@ -2444,7 +2444,6 @@ fn tcp_port(address: &Multiaddr) -> Option<u16> {
     })
 }
 
-/// Whether an address is an IP address and a TCP port, and nothing else.
 /// A connected peer, as [`Node::peer_views`] describes it.
 #[derive(Clone, Debug)]
 pub struct PeerView {
@@ -2508,6 +2507,7 @@ fn kind_of_response(response: &Response) -> Option<Kind> {
     }
 }
 
+/// Whether an address is an IP address and a TCP port, and nothing else.
 fn is_tcp_address(address: &Multiaddr) -> bool {
     let parts: Vec<Protocol<'_>> = address.iter().collect();
     matches!(
