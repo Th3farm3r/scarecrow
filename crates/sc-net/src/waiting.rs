@@ -5,6 +5,10 @@
 //! the items that waited for it are tried again. Trying every waiting item
 //! after every addition cost the node's thread about W² checks for W items
 //! while catching up (to-agent/0070).
+//!
+//! A block and the bare share inside it have the same ID. The block ranks
+//! above its share: a share never takes the place of a waiting block, so the
+//! block's transactions are not asked for again (to-agent/0071).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -16,6 +20,18 @@ pub(crate) struct Entry<I, S> {
     pub(crate) source: S,
     id: Hash256,
     lacks: Hash256,
+    rank: u8,
+}
+
+/// What came of [`WaitingList::push`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// It waits now.
+    Yes,
+    /// It waits now, and the oldest item was dropped to make room.
+    DroppingTheOldest,
+    /// An item of a higher rank waits under the same ID, and stays.
+    No,
 }
 
 /// The waiting items, oldest first, with at most `capacity` of them.
@@ -46,11 +62,30 @@ impl<I, S> WaitingList<I, S> {
         self.by_id.contains_key(id)
     }
 
-    /// Keeps `item`, whose ID is `id`, until `lacks` is added. An item that
-    /// waits already is kept once, for what it lacks now. Returns whether the
-    /// oldest item was dropped to make room.
-    pub(crate) fn push(&mut self, id: Hash256, lacks: Hash256, item: I, source: S) -> bool {
-        self.take(&id);
+    /// The rank of the item waiting under `id`, if one does.
+    pub(crate) fn rank_of(&self, id: &Hash256) -> Option<u8> {
+        let age = self.by_id.get(id)?;
+        self.by_age.get(age).map(|entry| entry.rank)
+    }
+
+    /// Keeps `item`, whose ID is `id`, until `lacks` is added. An item
+    /// waiting under the same ID with the same or a lower rank is replaced,
+    /// so each ID waits once, for what it lacks now. One of a higher rank
+    /// stays, and `item` is not kept.
+    pub(crate) fn push(
+        &mut self,
+        id: Hash256,
+        lacks: Hash256,
+        rank: u8,
+        item: I,
+        source: S,
+    ) -> Kept {
+        if let Some(&age) = self.by_id.get(&id) {
+            if self.by_age.get(&age).is_some_and(|other| other.rank > rank) {
+                return Kept::No;
+            }
+            self.remove(age);
+        }
         let mut dropped = false;
         if self.by_age.len() >= self.capacity
             && let Some((&age, _)) = self.by_age.first_key_value()
@@ -69,9 +104,14 @@ impl<I, S> WaitingList<I, S> {
                 source,
                 id,
                 lacks,
+                rank,
             },
         );
-        dropped
+        if dropped {
+            Kept::DroppingTheOldest
+        } else {
+            Kept::Yes
+        }
     }
 
     /// Takes out the items that wait for `lacks`, oldest first.
@@ -131,9 +171,9 @@ mod tests {
     #[test]
     fn an_addition_frees_only_what_waited_for_it() {
         let mut list = WaitingList::new(10);
-        list.push(h(2), h(1), "two", ());
-        list.push(h(3), h(2), "three", ());
-        list.push(h(9), h(8), "nine", ());
+        list.push(h(2), h(1), 0, "two", ());
+        list.push(h(3), h(2), 0, "three", ());
+        list.push(h(9), h(8), 0, "nine", ());
         assert_eq!(list.take_lacking(&h(5)).len(), 0);
         let freed: Vec<_> = list
             .take_lacking(&h(1))
@@ -148,15 +188,38 @@ mod tests {
     #[test]
     fn the_oldest_is_dropped_when_full_and_an_item_is_kept_once() {
         let mut list = WaitingList::new(2);
-        assert!(!list.push(h(2), h(1), "a", ()));
-        assert!(!list.push(h(2), h(7), "a again", ()));
+        assert_eq!(list.push(h(2), h(1), 0, "a", ()), Kept::Yes);
+        assert_eq!(list.push(h(2), h(7), 0, "a again", ()), Kept::Yes);
         assert_eq!(list.len(), 1);
         assert!(list.take_lacking(&h(1)).is_empty());
-        assert!(!list.push(h(3), h(1), "b", ()));
-        assert!(list.push(h(4), h(1), "c", ()));
+        assert_eq!(list.push(h(3), h(1), 0, "b", ()), Kept::Yes);
+        assert_eq!(list.push(h(4), h(1), 0, "c", ()), Kept::DroppingTheOldest);
         let left: Vec<_> = list.take_all().into_iter().map(|e| e.item).collect();
         assert_eq!(left, ["b", "c"]);
         assert_eq!(list.len(), 0);
         assert!(list.take_lacking(&h(1)).is_empty());
+    }
+
+    #[test]
+    fn a_block_keeps_its_place_and_takes_the_place_of_its_share() {
+        let mut list = WaitingList::new(10);
+        assert_eq!(list.push(h(5), h(4), 1, "block", ()), Kept::Yes);
+        assert_eq!(list.push(h(5), h(4), 0, "its share", ()), Kept::No);
+        assert_eq!(list.rank_of(&h(5)), Some(1));
+        let freed: Vec<_> = list
+            .take_lacking(&h(4))
+            .into_iter()
+            .map(|e| e.item)
+            .collect();
+        assert_eq!(freed, ["block"]);
+        assert_eq!(list.push(h(6), h(5), 0, "a share", ()), Kept::Yes);
+        assert_eq!(list.push(h(6), h(5), 1, "its block", ()), Kept::Yes);
+        let freed: Vec<_> = list
+            .take_lacking(&h(5))
+            .into_iter()
+            .map(|e| e.item)
+            .collect();
+        assert_eq!(freed, ["its block"]);
+        assert_eq!(list.len(), 0);
     }
 }

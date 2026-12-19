@@ -79,7 +79,7 @@ use crate::protocol::{
 use crate::traffic::{Kind, Meter, Traffic};
 use crate::transport::{TcpFromListenAddress, socket_address};
 use crate::verify::{PowDone, PowFactory, PowPool, catch_up_workers, default_workers};
-use crate::waiting::WaitingList;
+use crate::waiting::{Kept, WaitingList};
 
 /// How far, in share heights, an unsolicited share may be from the best
 /// share.
@@ -274,6 +274,8 @@ pub struct NodeStats {
     pub requests_sent: u64,
     /// Shares and blocks received in answers to requests.
     pub items_received: u64,
+    /// Requests not sent because what they would ask for waits already.
+    pub fetch_skipped: u64,
 }
 
 mod behaviour {
@@ -949,6 +951,20 @@ impl Node {
         self.submit(Item::Block(block))
     }
 
+    /// Takes a share as if `peer` had sent it in answer to a request. For
+    /// tests that need items in a chosen order.
+    #[doc(hidden)]
+    pub fn take_share_from(&mut self, share: Share, peer: PeerId) -> Result<(), NetError> {
+        self.take_solicited(vec![Item::Share(share)], peer)
+    }
+
+    /// Takes a block as if `peer` had sent it in answer to a request. See
+    /// [`Node::take_share_from`].
+    #[doc(hidden)]
+    pub fn take_block_from(&mut self, block: Block, peer: PeerId) -> Result<(), NetError> {
+        self.take_solicited(vec![Item::Block(block)], peer)
+    }
+
     fn submit(&mut self, item: Item) -> Result<Hash256, ChainError> {
         let id = item.id();
         let now = self.clock.now();
@@ -1482,22 +1498,38 @@ impl Node {
         }
     }
 
-    /// Keeps an item until `lacks` is added. The oldest item makes room.
+    /// Keeps an item until `lacks` is added. The oldest item makes room. A
+    /// bare share does not take the place of its waiting block.
     fn keep_waiting(&mut self, item: Item, source: Source, lacks: Hash256) {
-        if self.waiting.push(item.id(), lacks, item, source) {
+        let rank = match item {
+            Item::Share(_) => 0,
+            Item::Block(_) => 1,
+        };
+        if self.waiting.push(item.id(), lacks, rank, item, source) == Kept::DroppingTheOldest {
             self.stats.waiting_dropped += 1;
         }
         self.stats.waiting_max = self.stats.waiting_max.max(self.waiting.len() as u64);
     }
 
     /// Asks a peer for something an item needs, unless it was asked for
-    /// already or is being checked.
+    /// already, is being checked, or waits itself. What waits is asked for
+    /// by the end of its own chain of waiting items, and the tick asks again
+    /// for it once it is dropped (to-agent/0071).
     fn fetch(&mut self, missing: Missing, from: PeerId) {
         let id = missing.id();
         if self.requested.contains(&id)
             || self.in_check.contains(&id)
             || self.hashing_ahead.contains(&id)
         {
+            return;
+        }
+        let waits = match missing {
+            Missing::ShareChain(_) | Missing::Share(_) => self.waiting.contains(&id),
+            // A waiting bare share does not bring the block's transactions.
+            Missing::Block(_) => self.waiting.rank_of(&id) == Some(1),
+        };
+        if waits {
+            self.stats.fetch_skipped += 1;
             return;
         }
         let (request, pending) = match missing {
@@ -2281,7 +2313,7 @@ impl Node {
         {
             let s = &self.stats;
             tracing::info!(
-                "measure shares={} blocks={} waiting={} pow_checks={} item={} ahead={} header={} ahead_used={} ahead_cleared={} process={} retry_passes={} retry_items={} retry_ms={} waiting_max={} waiting_dropped={} retry_keyed={} requests={} received={} bytes_in={} catch_up_in={}",
+                "measure shares={} blocks={} waiting={} pow_checks={} item={} ahead={} header={} ahead_used={} ahead_cleared={} process={} retry_passes={} retry_items={} retry_ms={} waiting_max={} waiting_dropped={} retry_keyed={} requests={} received={} bytes_in={} catch_up_in={} fetch_skipped={}",
                 self.chain.best_share().height(),
                 self.chain.best_block().height(),
                 self.waiting.len(),
@@ -2301,7 +2333,8 @@ impl Node {
                 s.requests_sent,
                 s.items_received,
                 self.traffic.totals().wire.0,
-                self.traffic.totals().kinds[3].0
+                self.traffic.totals().kinds[3].0,
+                s.fetch_skipped
             );
         }
         let now = self.clock.now();
