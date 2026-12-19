@@ -1,8 +1,10 @@
 #!/bin/sh
-# Fails if `unsafe` is used as code outside its two places, or if a crate does
+# Fails if `unsafe` is used as code outside its three places, or if a crate does
 # not forbid it. The places are the RandomX binding, crates/sc-pow/src/randomx,
-# and the calls that make a file private on Windows,
-# crates/sc-private-file/src/windows.rs.
+# and the system calls of sc-private-file: those that make a file private and
+# lower a thread's priority on Windows, crates/sc-private-file/src/windows.rs,
+# and the one that lowers a thread's priority on Linux,
+# crates/sc-private-file/src/linux.rs.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -12,9 +14,10 @@ status=0
 hits=$(grep -rnw --include='*.rs' 'unsafe' crates \
     | grep -v '^crates/sc-pow/' \
     | grep -v '^crates/sc-private-file/src/windows.rs:' \
+    | grep -v '^crates/sc-private-file/src/linux.rs:' \
     | grep -v -E '^[^:]+:[0-9]+:[[:space:]]*//' || true)
 if [ -n "$hits" ]; then
-    echo "unsafe found outside its two places:"
+    echo "unsafe found outside its three places:"
     echo "$hits"
     status=1
 fi
@@ -29,13 +32,16 @@ if [ -n "$hits" ]; then
     echo "$hits"
     status=1
 fi
-for root in crates/sc-pow/src/lib.rs crates/sc-private-file/src/lib.rs; do
+# Each allows it only on its modules: sc-pow on one, sc-private-file on its
+# Windows and its Linux module.
+for allowed in crates/sc-pow/src/lib.rs:1 crates/sc-private-file/src/lib.rs:2; do
+    root=${allowed%:*}
     if ! grep -q '^#!\[deny(unsafe_code)\]' "$root"; then
         echo "$root does not deny unsafe_code"
         status=1
     fi
-    if [ "$(grep -c 'allow(unsafe_code)' "$root")" -ne 1 ]; then
-        echo "$root must allow unsafe_code once, on the module that needs it"
+    if [ "$(grep -c 'allow(unsafe_code)' "$root")" -ne "${allowed#*:}" ]; then
+        echo "$root must allow unsafe_code ${allowed#*:} time(s), on the modules that need it"
         status=1
     fi
 done

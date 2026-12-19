@@ -31,39 +31,6 @@ use sc_primitives::constants::{
 };
 use sc_primitives::{Address, Block, BlockCandidate, Hash256, Share, Transaction, TransactionBody};
 
-/// Counts the bytes the program holds from the allocator, exactly, apart from
-/// what the allocator keeps for itself.
-struct Counting;
-
-static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[allow(unsafe_code)]
-// SAFETY: every call goes on to the system allocator unchanged; only a count
-// is kept beside it.
-unsafe impl std::alloc::GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        LIVE.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
-        unsafe { std::alloc::System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        LIVE.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
-        unsafe { std::alloc::System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-        LIVE.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
-        LIVE.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
-        unsafe { std::alloc::System.realloc(ptr, layout, size) }
-    }
-}
-
-#[global_allocator]
-static COUNTING: Counting = Counting;
-
-/// Bytes held from the allocator now, in kB.
-fn live() -> u64 {
-    u64::try_from(LIVE.load(std::sync::atomic::Ordering::Relaxed) / 1024).unwrap()
-}
-
 const DAY: u64 = 86_400;
 /// A copy of the chain is kept after this many days.
 const MARK: u64 = 15;
@@ -89,22 +56,6 @@ fn memory() -> (u64, u64) {
             .unwrap_or(0)
     };
     (field("VmRSS:"), field("VmHWM:"))
-}
-
-/// Gives the allocator's free memory back to the system, so that what is left
-/// is what the program holds.
-#[allow(unsafe_code)]
-fn trim() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
-        }
-        // SAFETY: glibc's malloc_trim only gives free pages back.
-        unsafe {
-            malloc_trim(0);
-        }
-    }
 }
 
 fn megabytes(kb: u64) -> String {
@@ -303,54 +254,28 @@ fn make() {
 #[ignore = "by hand: loads a chain that `make` made"]
 fn load_chain() {
     let dir = folder();
-    trim();
     let (before, _) = memory();
     let began = Instant::now();
     let chain = Chain::open(Box::new(NativeRuntime), &dir).expect("the chain opens");
     let took = began.elapsed();
     let (loaded, highest) = memory();
-    trim();
-    let (trimmed, _) = memory();
     let shares = u64::try_from(chain.shares().len()).unwrap();
     let blocks = chain.best_block().height();
-    let held = trimmed.saturating_sub(before);
-    // What each part holds: a copy of it costs what it does.
-    let base = live();
-    let shares_copy = chain.shares().clone();
-    let in_shares = live() - base;
-    drop(shares_copy);
-    let base = live();
-    let blocks_copy = chain.blocks().clone();
-    let in_blocks = live() - base;
-    drop(blocks_copy);
-    let base = live();
-    let state_copy = chain.best_state().clone();
-    let in_state = live() - base;
-    drop(state_copy);
+    let held = loaded.saturating_sub(before);
     println!(
         "the chain alone: {shares} shares, {blocks} blocks, opened in {} ms",
         took.as_millis()
     );
     println!(
-        "  memory: {} before, {} loaded, {} at the highest, {} with the free given back",
+        "  memory: {} before, {} loaded, {} at the highest",
         megabytes(before),
         megabytes(loaded),
-        megabytes(highest),
-        megabytes(trimmed)
+        megabytes(highest)
     );
     println!(
         "  held for the chain: {}, {} bytes a share counting blocks among them",
         megabytes(held),
         held * 1024 / shares.max(1)
-    );
-    println!(
-        "  from the allocator: {} in all; the shares {} ({} bytes each), the blocks {} ({} bytes each), the state {}",
-        megabytes(live()),
-        megabytes(in_shares),
-        in_shares * 1024 / shares.max(1),
-        megabytes(in_blocks),
-        in_blocks * 1024 / blocks.max(1),
-        megabytes(in_state)
     );
     drop(chain);
 }
@@ -359,7 +284,6 @@ fn load_chain() {
 #[ignore = "by hand: starts a node on a chain that `make` made"]
 fn load_node() {
     let dir = folder();
-    trim();
     let (before, _) = memory();
     let clock = common::TestClock::at(GENESIS_TIMESTAMP + (days() + 1) * DAY);
     let mut config = local_config(Vec::new());
@@ -373,15 +297,12 @@ fn load_node() {
         ticks.elapsed() >= std::time::Duration::from_secs(5)
     });
     let (loaded, highest) = memory();
-    trim();
-    let (trimmed, _) = memory();
     println!("the node: started in {} ms", took.as_millis());
     println!(
-        "  memory: {} before, {} running, {} at the highest, {} with the free given back",
+        "  memory: {} before, {} running, {} at the highest",
         megabytes(before),
         megabytes(loaded),
-        megabytes(highest),
-        megabytes(trimmed)
+        megabytes(highest)
     );
     drop(node);
 }

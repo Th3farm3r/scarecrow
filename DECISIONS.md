@@ -228,7 +228,10 @@ it at the crate root and will allow it on the one FFI module. `ci/check.sh`
 fails if the word appears as code anywhere else.
 
 Since 2026-12-17 there is a second place, the Windows module of
-`sc-private-file` (Q127).
+`sc-private-file` (Q127). Since 2026-12-19 there is a third, its Linux module,
+with the one call that lowers a thread's priority for the extra workers that
+check proof of work while a node catches up (Q142, Q144); the Windows module
+does the same with its own call.
 
 ### D3. No floating point
 
@@ -2685,3 +2688,12 @@ blocks, a transfer every eighth block.
   it: off while a miner waits for a peer, on once it hashes, off after it.
   The wallet switches its miner on only once the node has caught up, so it
   was not affected.
+- **Two breaks of D2 found by `ci/check.sh`, both from 2026-12-19.** The
+  Linux priority call of the checking pool (Q142) was put in
+  `sc-private-file` without D2 and `ci/check-unsafe.sh` naming it: both name
+  it now, a third place, which the designer is asked to confirm. And the
+  memory measure (Q143) counted the allocator's bytes and gave its free
+  memory back with `unsafe` code. It now reads only what the kernel counts,
+  `VmRSS` and `VmHWM`. Measured again on the 45-day chain: 447.3 MB for the
+  chain alone and 450.1 MB for a running node, as before, with a peak of
+  about 555 MB while the chain opens.
