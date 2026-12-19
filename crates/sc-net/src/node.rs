@@ -244,6 +244,29 @@ pub struct NodeStats {
     pub offences: u64,
     /// Warnings that the clock seems slow.
     pub clock_warnings: u64,
+    // ---- For measuring only (to-agent/0070), not for main ----
+    /// Calls of `process`.
+    pub process_calls: u64,
+    /// Passes of `retry_waiting`, and the items they tried.
+    pub retry_passes: u64,
+    /// Items tried again by `retry_waiting`.
+    pub retry_items: u64,
+    /// Microseconds spent in `retry_waiting`.
+    pub retry_micros: u64,
+    /// The longest the waiting list has been.
+    pub waiting_max: u64,
+    /// Waiting items dropped because the list was full.
+    pub waiting_dropped: u64,
+    /// Hashes that came back, by kind: an item's own, ahead of its turn, a header's.
+    pub checks_item: u64,
+    /// Hashes computed ahead of their share's turn.
+    pub checks_ahead: u64,
+    /// Hashes of headers.
+    pub checks_header: u64,
+    /// Hashes computed ahead and then used.
+    pub ahead_used: u64,
+    /// Times `verified_ahead` was thrown away whole.
+    pub ahead_cleared: u64,
 }
 
 mod behaviour {
@@ -1213,6 +1236,7 @@ impl Node {
     /// Runs the checks on an item that need no hash, and sends it for its
     /// proof-of-work check if they pass.
     fn process(&mut self, item: &Item, source: &Source) -> Result<Outcome, NetError> {
+        self.stats.process_calls += 1;
         let now = self.clock.now();
         let id = item.id();
         let known = match item {
@@ -1251,6 +1275,7 @@ impl Node {
         // asked for. The share rules check that it is for this share and
         // under the right key.
         if let Some(computed) = self.verified_ahead.remove(&id) {
+            self.stats.ahead_used += 1;
             return Ok(self.finish_item(item, Some(&computed))?);
         }
         if self.hashing_ahead.contains(&id) {
@@ -1339,6 +1364,11 @@ impl Node {
         };
         if done.result.is_some() {
             self.stats.pow_checks += 1;
+            match &check {
+                Check::Item { .. } => self.stats.checks_item += 1,
+                Check::Ahead { .. } => self.stats.checks_ahead += 1,
+                Check::Header { .. } => self.stats.checks_header += 1,
+            }
         }
         match check {
             Check::Item { item, source } => {
@@ -1367,6 +1397,7 @@ impl Node {
                 self.hashing_ahead.remove(&id);
                 if let Some(Ok(computed)) = done.result {
                     if self.verified_ahead.len() >= MAX_VERIFIED_AHEAD {
+                        self.stats.ahead_cleared += 1;
                         self.verified_ahead.clear();
                     }
                     self.verified_ahead.insert(id, computed);
@@ -1449,9 +1480,11 @@ impl Node {
     /// Keeps an item until what it lacks arrives.
     fn keep_waiting(&mut self, item: Item, source: Source) {
         if self.waiting.len() >= MAX_WAITING {
+            self.stats.waiting_dropped += 1;
             self.waiting.remove(0);
         }
         self.waiting.push(Waiting { item, source });
+        self.stats.waiting_max = self.stats.waiting_max.max(self.waiting.len() as u64);
     }
 
     /// Asks a peer for something an item needs, unless it was asked for
@@ -1482,8 +1515,17 @@ impl Node {
 
     /// Tries every waiting item again, until a pass adds nothing.
     fn retry_waiting(&mut self) -> Result<(), NetError> {
+        let began = Instant::now();
+        let result = self.retry_waiting_measured();
+        self.stats.retry_micros += began.elapsed().as_micros() as u64;
+        result
+    }
+
+    fn retry_waiting_measured(&mut self) -> Result<(), NetError> {
         loop {
             let waiting = std::mem::take(&mut self.waiting);
+            self.stats.retry_passes += 1;
+            self.stats.retry_items += waiting.len() as u64;
             let mut progress = false;
             for entry in waiting {
                 let outcome = self.process(&entry.item, &entry.source)?;
@@ -1993,6 +2035,7 @@ impl Node {
             // The block's own check uses this hash, so sync computes each
             // block's hash once.
             if self.verified_ahead.len() >= MAX_VERIFIED_AHEAD {
+                self.stats.ahead_cleared += 1;
                 self.verified_ahead.clear();
             }
             self.verified_ahead.insert(job.id, *computed);
@@ -2204,6 +2247,17 @@ impl Node {
 
     fn tick(&mut self) -> Result<(), NetError> {
         self.ticks += 1;
+        {
+            let s = &self.stats;
+            tracing::info!(
+                "measure shares={} blocks={} waiting={} pow_checks={} item={} ahead={} header={} ahead_used={} ahead_cleared={} process={} retry_passes={} retry_items={} retry_ms={} waiting_max={} waiting_dropped={}",
+                self.chain.best_share().height(),
+                self.chain.best_block().height(),
+                self.waiting.len(),
+                s.pow_checks, s.checks_item, s.checks_ahead, s.checks_header, s.ahead_used, s.ahead_cleared,
+                s.process_calls, s.retry_passes, s.retry_items, s.retry_micros / 1000, s.waiting_max, s.waiting_dropped
+            );
+        }
         let now = self.clock.now();
         let instant = Instant::now();
         self.traffic.sample(instant, now);
