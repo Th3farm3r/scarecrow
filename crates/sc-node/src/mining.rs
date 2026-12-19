@@ -321,8 +321,9 @@ pub fn run(
         return Err(MiningError::AddressCannotSign);
     }
     // The cores the node checks with while it catches up come back to the
-    // miner as soon as it starts, and go back when it ends.
-    let _running = Running::on(node);
+    // miner while it builds its dataset or hashes, and go back while the gate
+    // holds it and when it ends.
+    let running = Running::new(node);
     let mut miner = Miner::new(threads).map_err(MiningError::Miner)?;
     let batch = HASHES_PER_THREAD_PER_BATCH * threads as u64;
     if !wait_for_start(clock.as_ref(), first_share_counts_at(), stop, stats, |_| {
@@ -335,9 +336,12 @@ pub fn run(
         let key = template
             .map_err(|error| MiningError::Miner(MinerError::Template(error)))?
             .randomx_key;
-        miner
+        running.set(true);
+        let built = miner
             .prepare(&key)
-            .map_err(|error| MiningError::Miner(MinerError::Randomx(error)))
+            .map_err(|error| MiningError::Miner(MinerError::Randomx(error)));
+        running.set(false);
+        built
     })? {
         return Ok(());
     }
@@ -346,7 +350,9 @@ pub fn run(
         reported: None,
     };
     while !stop.load(Ordering::Relaxed) {
-        if watch.look(clock.as_ref(), &see(node)?, stats).is_err() {
+        let held = watch.look(clock.as_ref(), &see(node)?, stats).is_err();
+        running.set(!held);
+        if held {
             std::thread::sleep(GATE_LOOK_EVERY);
             continue;
         }
@@ -441,19 +447,30 @@ pub fn run(
     Ok(())
 }
 
-/// Tells the node that its miner runs, until dropped.
-struct Running(NodeClient);
+/// Tells the node whether its miner works, and that it doesn't once dropped.
+struct Running {
+    node: NodeClient,
+    on: std::cell::Cell<bool>,
+}
 
 impl Running {
-    fn on(node: &NodeClient) -> Running {
-        let _ = node.call(|node| node.set_miner_running(true));
-        Running(node.clone())
+    fn new(node: &NodeClient) -> Running {
+        Running {
+            node: node.clone(),
+            on: std::cell::Cell::new(false),
+        }
+    }
+
+    fn set(&self, on: bool) {
+        if self.on.replace(on) != on {
+            let _ = self.node.call(move |node| node.set_miner_running(on));
+        }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.call(|node| node.set_miner_running(false));
+        self.set(false);
     }
 }
 

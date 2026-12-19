@@ -406,7 +406,9 @@ fn sync() {
     config.data_dir = Some(fresh.clone());
     let began = Instant::now();
     let node = start_node(config, &clock);
-    wait_until(24 * 3600, "the new node catches up", || height(&node) >= target);
+    wait_until(24 * 3600, "the new node catches up", || {
+        height(&node) >= target
+    });
     let took = began.elapsed();
     drop(node);
     let (_, highest) = memory();

@@ -768,6 +768,12 @@ impl Node {
         self.open_extra_workers();
     }
 
+    /// Whether the node is told that its miner works: builds its dataset or
+    /// hashes.
+    pub fn miner_running(&self) -> bool {
+        self.miner_running
+    }
+
     /// Whether the node catches up, by its own data alone: its newest block
     /// is more than an hour old. What peers claim plays no part, so that
     /// nobody can keep a computer's every core busy.

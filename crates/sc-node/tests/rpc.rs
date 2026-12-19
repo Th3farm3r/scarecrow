@@ -561,6 +561,9 @@ fn a_miner_without_a_peer_waits_for_one() {
     let stats = mining.state().running.unwrap().stats;
     assert_eq!(stats.hashes.load(Ordering::Relaxed), 0);
     assert_eq!(served.ok("get_info", vec![])["peers"], 0);
+    // Held by its gate, the miner leaves the node's cores to catching up.
+    let node = net.node(0).client();
+    assert_eq!(node.call(|node| node.miner_running()), Some(false));
     let switched = std::time::Instant::now();
     served.ok("stop_mining", vec![]);
     wait_until(3, "it ends at once", || !mining.holds_memory());
@@ -582,6 +585,8 @@ fn the_miner_begins_once_a_peer_connects() {
     });
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(stats.hashes.load(Ordering::Relaxed), 0, "nothing before");
+    let node = net.node(0).client();
+    assert_eq!(node.call(|node| node.miner_running()), Some(false));
     let other = net.add_node();
     net.wait_fully_connected(&[0, other]);
     wait_until(120, "the first hashes", || {
@@ -589,8 +594,10 @@ fn the_miner_begins_once_a_peer_connects() {
         stats.hashes.load(Ordering::Relaxed) > 0
     });
     assert_eq!(stats.waits_for(), None);
+    assert_eq!(node.call(|node| node.miner_running()), Some(true));
     mining.stop();
     wait_until(30, "the miner's end", || !mining.holds_memory());
+    assert_eq!(node.call(|node| node.miner_running()), Some(false));
 }
 
 /// A node whose data directory holds a chain of 5,762 blocks mined by

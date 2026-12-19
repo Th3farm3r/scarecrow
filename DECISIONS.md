@@ -2674,3 +2674,14 @@ blocks, a transfer every eighth block.
   in 2.0 s. What a running node adds on top of a loaded one is measured on a
   seed during rc.3: its memory and its redb file each hour.
 - `memory.rs sync` times a new node catching up from one that loaded a chain.
+
+### Q144. A miner held by its gate leaves the cores to catching up (2026-12-19)
+
+- `mining::run` told the node that its miner ran from its start to its end,
+  so a node started with `--mine` caught up with the small pool while its
+  miner waited for the gate and did nothing. Now it says so only while the
+  miner builds its dataset or hashes, and takes it back while the gate holds
+  it and when it ends. `Node::miner_running` shows it, and the RPC tests check
+  it: off while a miner waits for a peer, on once it hashes, off after it.
+  The wallet switches its miner on only once the node has caught up, so it
+  was not affected.
