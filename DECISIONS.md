@@ -2731,3 +2731,37 @@ hours count for the release.
   not stop private mining before T, which to-agent/0023 accepts for a test
   network and which the main network needs its own answer to. Both are on the
   phase 2 list.
+
+### Q146. What the strawpaper says about attacks, and three points for phase 2 (2026-12-19)
+
+The Farmer asked whether the network is open to 51% attacks and selfish
+mining. It is, as every young proof-of-work chain is. The strawpaper said so
+only in part, and one sentence about the main network was too strong
+(to-agent/0069). It now says:
+
+- A miner with less than half of the hashrate can't keep a private share
+  chain going for long. Above half, it can leave everyone else's shares out
+  and, after about 6 hours, be paid for every block.
+- Finality needs two thirds of a week's recorded work. As designed today, a
+  miner with just over half of the hashrate could get there in a few days by
+  leaving out everyone else's shares. This must be solved before the main
+  network starts.
+- Until checkpoints exist, anyone with more than half of the hashrate can
+  rewrite history, keep transactions out and take every reward. While the
+  network is small, a few rented servers are enough.
+- Selfish mining pays from between a quarter and a third of the hashrate in
+  published research. Uncles soften it here, but nothing prevents it yet.
+
+**For phase 2**, beside the two points of Q145:
+
+- **Voting weight must not depend only on the best share chain.** Shares that
+  were left out have to count for the committee's weight too, or leaving them
+  out has to show and cost something. Otherwise finality falls to a simple
+  majority. With 51% and everyone else left out, two thirds of a 7-day window
+  take about 2.2 days; starting from no shares at all, about 4.7 days.
+- **Fork choice against withheld blocks:** weigh a fork by the share work that
+  was public when it was mined, or rank blocks that arrive late behind ones
+  that came on time. To be modelled before it is chosen.
+- **A simulation of selfish mining on this share chain,** with uncles and the
+  payout window, at 20 to 50% of the hashrate. There are numbers for
+  Bitcoin's rules only.
