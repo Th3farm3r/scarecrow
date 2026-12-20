@@ -2765,3 +2765,97 @@ only in part, and one sentence about the main network was too strong
 - **A simulation of selfish mining on this share chain,** with uncles and the
   payout window, at 20 to 50% of the hashrate. There are numbers for
   Bitcoin's rules only.
+
+### Q147. Waiting items are kept by what they lack (2026-12-20)
+
+**What was wrong.** On a busy computer, catching up took 5 to 6 times the
+processor time it took on an idle one. On GitHub's Windows runner, with every
+core kept busy, rc.3's node needed about 640 seconds and 1.1 GB for a chain of
+about 1,600 shares, which take 1.7 MB on disk. Measured with counters on a
+branch, not on `main`:
+
+- After every share or block added, the node tried every waiting item again,
+  until a pass added nothing. With W items waiting that is about W² calls of
+  `process`: 5 to 11 million for about 1,000 to 1,400 shares, nearly all of
+  the event loop's time. The workers did the same work either way, about one
+  hash per share and block.
+- The list filled up (4,096 items), and the oldest were dropped and asked for
+  again, up to 29,000 times in one catch-up.
+- Every waiting item asked a peer for its parent's share chain, up to 128
+  shares, though the parent was often waiting in the list itself. While a
+  pass over the list ran, the list was empty, so each item whose parent
+  waited further on asked for it too. A node received each share 100 to 500
+  times.
+
+**What it is now** (`crates/sc-net/src/waiting.rs`):
+
+- Each waiting item is kept under the ID of what it lacks: its parent share,
+  an uncle, a block, or its own hash being computed ahead. When that ID is
+  added, only the items that waited for it are tried again, and in turn what
+  waited for each of them. The limit stays 4,096; the oldest makes room.
+- A block and the bare share inside it have the same ID. A block ranks above
+  its share: a share never takes the place of a waiting block, so the
+  block's transactions are not asked for again. A block replaces its waiting
+  share.
+- A request is not sent for an ID that waits already. For a missing block,
+  only a waiting block counts, since a bare share does not bring the
+  transactions. What waits is asked for by the end of its own chain of
+  waiting items, and the tick asks again for it once it is dropped.
+- The tick still passes over the whole list once a second, as a net for
+  anything added some other way. It takes the items out one at a time, so
+  the others stay in the list and still count as waiting.
+- `NodeStats` counts `requests_sent`, `items_received` and `fetch_skipped`.
+
+**Measured.** A fresh node catches up from rc.3's seeds. On Linux it is pinned
+to 4 threads, and "busy" means one shell loop per thread at normal priority.
+The three builds carry the same counters, so they compare like with like.
+They are rc.3 as it was; rc.3 with the list kept by what each item lacks; and
+that plus the block's rank and no requests for what waits. Below, "+ rank" is
+the third.
+
+| Linux, about 1,350 shares | rc.3 | Kept by lack | + rank, no requests for what waits |
+| --- | --- | --- | --- |
+| Catch-up, idle / busy | 23–25 s / 43 s | 24 s / 32 s | 20 s / 26 s |
+| Event loop's processor time, idle / busy | 20–22 s / 23 s | 1.7 s / 2.3 s | 0.5 s / 0.6 s |
+| `process` calls, idle | 10–11 million | 0.28 million | 0.04 million |
+| Received, idle / busy | 130–138 MB / 180 MB | 72 MB / 116 MB | 10 MB / 12 MB |
+| Requests, idle | about 4,100 | 2,600 | 390 |
+
+Taking items out of the list one at a time, at about 2,050 shares, idle /
+busy: received 15–19 MB before and 3–4 MB after, requests about 600 before and
+about 230 after. Catch-up time didn't change (30–40 s), because the workers
+set it.
+
+| GitHub's Windows runner, 2 cores, 4 threads | rc.3 | + rank, no requests for what waits |
+| --- | --- | --- |
+| Catch-up, idle | 44–49 s | 41 s |
+| Catch-up, busy | 640–650 s | 254–259 s |
+| Node's processor time, busy | 424–443 s | 53–56 s |
+| Received, idle / busy | 114–128 MB / 1,126–1,149 MB | 16 MB / 103–112 MB |
+
+Taking items out one at a time, on the same Windows runner at about 2,250
+shares, before and after:
+
+| Windows, about 2,250 shares | Before | After |
+| --- | --- | --- |
+| Catch-up, idle | 57–58 s | 64–66 s |
+| Catch-up, busy | 384–410 s | 125 s |
+| Received, idle / busy | 23–24 MB / 164–166 MB | 2.9 MB / 2.6–3.3 MB |
+| Requests, idle / busy | about 870 / 5,300–5,400 | about 240 / 270–290 |
+
+When idle it is a little slower, because fewer shares now come early enough
+to be hashed ahead (about 60–90 instead of 500–580). The second open point
+below is the way back.
+
+From one seed with its upload limit at 200 kB/s, idle: 43.6 s and 8.7 MB with
+rc.3, 22.5 s and 4.5 MB with the repair, before the one-at-a-time pass.
+
+**Open, for later on `main`:**
+
+- **A block asks for 128 shares behind its parent,** though only about 12 lie
+  between it and the block before. The two share heights give the right
+  number, and that is most of what is still received twice.
+- **Shares that wait for a block could be hashed ahead as soon as that block
+  is added.** Today only answers to requests start that, so the rest are
+  hashed one after the other, and on a busy computer each one waits its turn
+  for a core.
