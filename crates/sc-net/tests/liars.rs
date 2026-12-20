@@ -48,3 +48,32 @@ fn a_peer_that_claims_more_and_never_answers_does_not_hold_a_fresh_node() {
     let (net, late) = honest_seed_and_a_liar(true);
     reaches_the_honest_tip(&net, late);
 }
+
+#[test]
+fn a_peer_that_claims_more_shares_does_not_flood_a_synced_node() {
+    let mut net = Net::start(2);
+    net.mine_blocks(0, *ALICE, 6, &[1]);
+    net.wait_agree(&[0, 1], 30);
+    let height = net.best_height(0);
+    let liar = net.add_node_with(local_config(Vec::new()));
+    net.call(liar, move |node| node.claim_heights(height, 1_000_000_000));
+    let address = net.address_of(liar);
+    net.call(1, move |node| node.dial(address));
+    std::thread::sleep(Duration::from_secs(1));
+    let before = net.call(1, |node| node.stats().catch_up_requests);
+    std::thread::sleep(Duration::from_secs(5));
+    let sent = net.call(1, |node| node.stats().catch_up_requests) - before;
+    assert!(sent < 20, "{sent} requests to catch up in 5 s");
+}
+
+#[test]
+fn two_nodes_on_one_chain_at_the_same_height_do_not_rest_each_other() {
+    let net = Net::start(2);
+    net.wait_fully_connected(&[0, 1]);
+    net.mine_blocks(0, *ALICE, 4, &[1]);
+    net.wait_agree(&[0, 1], 30);
+    // 30 ticks: the check for a peer's newest shares runs every 5.
+    std::thread::sleep(Duration::from_secs(3));
+    let no_help = [0, 1].map(|index| net.call(index, |node| node.stats().no_help));
+    assert_eq!(no_help, [0, 0]);
+}

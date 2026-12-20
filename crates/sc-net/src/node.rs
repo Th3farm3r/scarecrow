@@ -247,6 +247,8 @@ pub struct NodeStats {
     pub clock_warnings: u64,
     /// Requests sent to peers.
     pub requests_sent: u64,
+    /// Of those, requests to help with catching up.
+    pub catch_up_requests: u64,
     /// Shares and blocks received in answers to requests.
     pub items_received: u64,
     /// Requests not sent because what they would ask for waits already in
@@ -1187,6 +1189,9 @@ impl Node {
         }
         state.requests_in_flight += 1;
         self.stats.requests_sent += 1;
+        if is_catch_up(&pending) {
+            self.stats.catch_up_requests += 1;
+        }
         let id = self.swarm.behaviour_mut().sync.send_request(&peer, request);
         self.requests.insert(id, (peer, pending));
         self.asked_at.insert(id, Instant::now());
@@ -1973,7 +1978,12 @@ impl Node {
                 _ => false,
             };
             let no_help = matches!(response, Response::Refused)
-                || (matches!(pending, Pending::Headers) && !brings_new && self.claims_more(&peer));
+                || (matches!(pending, Pending::Headers)
+                    && !brings_new
+                    && self.claims_more_blocks(&peer))
+                || (matches!(pending, Pending::ShareChain(None))
+                    && !brings_new
+                    && self.claims_more_shares(&peer));
             if no_help {
                 self.no_help(peer);
             } else if brings_new && let Some(state) = self.peers.get_mut(&peer) {
@@ -2066,7 +2076,7 @@ impl Node {
             // catching up run out rests (Q148).
             if matches!(error, OutboundFailure::Timeout)
                 && is_catch_up(&pending)
-                && self.claims_more(&peer)
+                && (self.claims_more_blocks(&peer) || self.claims_more_shares(&peer))
             {
                 self.no_help(peer);
             }
@@ -2547,12 +2557,22 @@ impl Node {
     }
 
     /// Whether a peer's handshake claims more blocks than this node has.
-    fn claims_more(&self, peer: &PeerId) -> bool {
+    fn claims_more_blocks(&self, peer: &PeerId) -> bool {
         let ours = self.chain.best_block().height();
         self.peers
             .get(peer)
             .and_then(|state| state.handshake.as_ref())
             .is_some_and(|handshake| handshake.best_block_height > ours)
+    }
+
+    /// Whether a peer's handshake claims a higher best share than this
+    /// node's.
+    fn claims_more_shares(&self, peer: &PeerId) -> bool {
+        let ours = self.chain.best_share().height();
+        self.peers
+            .get(peer)
+            .and_then(|state| state.handshake.as_ref())
+            .is_some_and(|handshake| handshake.best_share_height > ours)
     }
 
     /// Whether a connected peer may be asked to help with catching up now:

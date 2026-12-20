@@ -2894,6 +2894,14 @@ asked again.
   burst of refusals to the 16 requests a peer may have open counts once. The
   first rest is short, because a peer also refuses before this node's
   handshake reaches it.
+- **The same holds for shares:** a request for a peer's newest shares answered
+  with nothing new counts as no help while the peer claims a higher best
+  share than this node's. A timeout counts while it claims more blocks or a
+  higher share. Between two nodes at the same height, nothing new is the
+  normal answer to that request, and nobody rests for it. Without this, a
+  peer that claimed our block height and a billion shares cost a synced node
+  about 5,700 requests in 5 seconds. After a fork, two honest nodes could do
+  the same to each other until the next share.
 - **The first answer that brings something new ends the rest:** headers or
   blocks this node lacks, or shares it lacks. An answer with nothing new in
   it does not.
@@ -2910,7 +2918,8 @@ asked again.
   chain and the choice of whom to ask for what waits** pass over a peer that
   rests and take the next. If all of them rest, the node waits for the first
   to be ready.
-- `NodeStats` counts `no_help`.
+- `NodeStats` counts `no_help`, and `catch_up_requests` among the requests
+  sent.
 
 Tested:
 - A fresh node beside a seed that refuses and is one block ahead reaches the
@@ -2921,6 +2930,9 @@ Tested:
   seed's tip. Against a peer that answers with nothing, it does that with
   fewer than 500 requests; against one that never answers, after the 10
   seconds.
+- A synced node beside a peer that claims its block height and a billion
+  shares sends fewer than 20 requests to catch up in 5 seconds.
+- Two nodes on one chain at the same height for 30 ticks: `no_help` stays 0.
 - 16 refusals at once rest a peer for 2 seconds.
 
 Without the rest, the refusing seed holds the node, the only peer gets about
