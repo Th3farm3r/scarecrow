@@ -4,9 +4,9 @@ mod common;
 
 use std::time::Duration;
 
-use common::{ALICE, Net, local_config, wait_until};
+use common::{ALICE, Net, local_config, make_share, wait_until};
 use sc_crypto::share_id;
-use sc_net::PeerId;
+use sc_net::{Clock, PeerId};
 use sc_primitives::{Block, Hash256, Share};
 
 /// The full blocks of `ids`, as node `index` holds them.
@@ -116,4 +116,108 @@ fn a_pass_over_the_waiting_list_does_not_ask_for_a_parent_that_waits_further_on(
     // what waiting items lack, and in the pass that tries them again. The
     // parent waits both times, so neither asks a peer for it.
     assert_eq!(skipped, 2);
+}
+
+/// Two seeds with the same chain: a block, `bare` shares that are not
+/// blocks, and a block. Returns the bare shares, the last block and a node
+/// that has no peers yet.
+fn two_seeds_with_bare_shares(bare: usize) -> (Net, Vec<Share>, Block, usize) {
+    let mut net = Net::start(2);
+    net.wait_fully_connected(&[0, 1]);
+    net.mine_block_now(0, *ALICE, 30);
+    let mut shares = Vec::new();
+    for _ in 0..bare {
+        net.clock.advance(5);
+        let now = net.clock.now();
+        let share = net.call(0, move |node| make_share(node, *ALICE, now));
+        let id = share_id(&share.header);
+        let sent = share.clone();
+        net.call(0, move |node| node.submit_share(sent).expect("taken"));
+        net.wait_for_share(&[0, 1], id);
+        shares.push(share);
+    }
+    let last = net.mine_block_now(0, *ALICE, 30);
+    net.wait_for_share(&[1], last);
+    let last = blocks_of(&net, 0, vec![last]).remove(0);
+    let late = net.add_node_with(local_config(Vec::new()));
+    (net, shares, last, late)
+}
+
+/// Gives node `late` the bare shares from the eleventh on and the last
+/// block, as if seed A had sent them: they wait for the tenth.
+fn waiting_from_a(net: &Net, late: usize, shares: &[Share], last: &Block) {
+    let a = net.node(0).peer_id();
+    let shares = shares[10..].to_vec();
+    let last = last.clone();
+    let tenth = share_id(&shares[0].header);
+    net.call(late, move |node| {
+        for share in shares {
+            node.take_share_from(share, a).expect("taken");
+        }
+        node.take_block_from(last, a).expect("taken");
+        assert!(node.is_waiting(&tenth));
+    });
+}
+
+fn reaches_the_tip_of(net: &Net, late: usize, seed: usize) {
+    let tip = net.best_share(seed);
+    wait_until(30, "the late node reaches the tip from seed B", || {
+        net.best_share(late) == tip
+    });
+}
+
+/// Sets seed A's upload limit so low that it refuses every answer to catch
+/// up, after one that a node started for it takes.
+fn a_refuses_to_help(net: &mut Net) {
+    net.call(0, |node| node.set_upload_limit(Some(1)));
+    let seed = net.address_of(0);
+    net.add_node_with(local_config(vec![seed]));
+    wait_until(30, "seed A gives its one answer", || {
+        net.call(0, |node| node.traffic().totals().kinds[3].1 > 0)
+    });
+}
+
+#[test]
+fn shares_that_wait_on_a_seed_that_left_are_fetched_from_the_other_seed() {
+    let (net, shares, last, late) = two_seeds_with_bare_shares(24);
+    net.call(0, |node| node.pause());
+    waiting_from_a(&net, late, &shares, &last);
+    let b = net.address_of(1);
+    net.call(late, move |node| node.dial(b));
+    reaches_the_tip_of(&net, late, 1);
+}
+
+#[test]
+fn shares_that_wait_on_a_seed_that_refuses_are_fetched_from_the_other_seed() {
+    let (mut net, shares, last, late) = two_seeds_with_bare_shares(24);
+    a_refuses_to_help(&mut net);
+    // Seed B is away until the shares wait, so the late node can't find it
+    // through A first.
+    net.call(1, |node| node.pause());
+    let a = net.address_of(0);
+    net.call(late, move |node| node.dial(a));
+    std::thread::sleep(Duration::from_secs(2));
+    waiting_from_a(&net, late, &shares, &last);
+    net.call(1, |node| node.resume());
+    let b = net.address_of(1);
+    net.call(late, move |node| node.dial(b));
+    reaches_the_tip_of(&net, late, 1);
+}
+
+#[test]
+fn shares_that_wait_on_the_only_peer_are_fetched_from_the_next_one() {
+    let (mut net, shares, last, late) = two_seeds_with_bare_shares(24);
+    a_refuses_to_help(&mut net);
+    // Seed B is away while A is the late node's only peer.
+    net.call(1, |node| node.pause());
+    let a = net.address_of(0);
+    net.call(late, move |node| node.dial(a));
+    std::thread::sleep(Duration::from_secs(2));
+    waiting_from_a(&net, late, &shares, &last);
+    std::thread::sleep(Duration::from_secs(1));
+    net.call(0, |node| node.pause());
+    net.call(1, |node| node.resume());
+    let b = net.address_of(1);
+    net.call(late, move |node| node.dial(b));
+    reaches_the_tip_of(&net, late, 1);
 }
