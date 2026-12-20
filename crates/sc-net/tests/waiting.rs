@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{ALICE, Net, local_config, wait_until};
 use sc_crypto::share_id;
 use sc_net::PeerId;
@@ -88,4 +90,30 @@ fn a_share_with_a_wrong_candidate_that_others_wait_for_is_replaced_from_another_
     net.call(alone, move |node| {
         assert!(!node.is_waiting(&wrong_id) && !node.is_waiting(&next_id));
     });
+}
+
+#[test]
+fn a_pass_over_the_waiting_list_does_not_ask_for_a_parent_that_waits_further_on() {
+    let mut net = Net::start(1);
+    let ids: Vec<Hash256> = (0..3).map(|_| net.mine_block_now(0, *ALICE, 30)).collect();
+    let blocks = blocks_of(&net, 0, ids);
+    // This node ticks only when the test says so.
+    let mut config = local_config(Vec::new());
+    config.tick = Duration::from_secs(3600);
+    let alone = net.add_node_with(config);
+    let [child, parent] = [blocks[2].clone(), blocks[1].clone()];
+    let peer = PeerId::random();
+    let skipped = net.call(alone, move |node| {
+        // The child first, then its parent, both behind the first block,
+        // which the node lacks.
+        node.take_block_from(child, peer).expect("taken");
+        node.take_block_from(parent, peer).expect("taken");
+        let before = node.stats().fetch_skipped;
+        node.tick_now().expect("a tick");
+        node.stats().fetch_skipped - before
+    });
+    // In a tick the child wants its parent twice: when the tick asks for
+    // what waiting items lack, and in the pass that tries them again. The
+    // parent waits both times, so neither asks a peer for it.
+    assert_eq!(skipped, 2);
 }

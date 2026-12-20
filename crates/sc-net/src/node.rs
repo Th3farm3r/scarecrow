@@ -951,6 +951,12 @@ impl Node {
         self.submit(Item::Block(block))
     }
 
+    /// Runs one tick now. For tests whose node ticks too seldom to matter.
+    #[doc(hidden)]
+    pub fn tick_now(&mut self) -> Result<(), NetError> {
+        self.tick()
+    }
+
     /// Takes a share as if `peer` had sent it in answer to a request. For
     /// tests that need items in a chosen order.
     #[doc(hidden)]
@@ -1558,21 +1564,22 @@ impl Node {
 
     /// One pass over every waiting item, for what the keyed retries cannot
     /// see, such as an item added some other way. What it adds frees what
-    /// waited for it.
+    /// waited for it. Each item is taken out alone, and the others stay in
+    /// the list meanwhile: an item whose parent waits further on does not
+    /// ask a peer for it (to-agent/0072).
     fn retry_waiting_measured(&mut self) -> Result<(), NetError> {
-        let waiting = self.waiting.take_all();
+        let ids = self.waiting.ids();
         self.stats.retry_passes += 1;
-        self.stats.retry_items += waiting.len() as u64;
-        let mut added = Vec::new();
-        for entry in waiting {
-            let id = entry.item.id();
+        self.stats.retry_items += ids.len() as u64;
+        for id in ids {
+            // Gone already if an earlier item freed it.
+            let Some(entry) = self.waiting.take(&id) else {
+                continue;
+            };
             let outcome = self.process(&entry.item, &entry.source)?;
             if self.judge(entry.item, entry.source, outcome) {
-                added.push(id);
+                self.retry_for(id)?;
             }
-        }
-        for id in added {
-            self.retry_for(id)?;
         }
         Ok(())
     }

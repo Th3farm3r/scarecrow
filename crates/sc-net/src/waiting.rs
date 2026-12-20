@@ -135,11 +135,9 @@ impl<I, S> WaitingList<I, S> {
         self.remove(age)
     }
 
-    /// Takes out every item, oldest first.
-    pub(crate) fn take_all(&mut self) -> Vec<Entry<I, S>> {
-        self.by_lack.clear();
-        self.by_id.clear();
-        std::mem::take(&mut self.by_age).into_values().collect()
+    /// The IDs of the items, oldest first.
+    pub(crate) fn ids(&self) -> Vec<Hash256> {
+        self.by_age.values().map(|entry| entry.id).collect()
     }
 
     /// The items, oldest first.
@@ -194,7 +192,12 @@ mod tests {
         assert!(list.take_lacking(&h(1)).is_empty());
         assert_eq!(list.push(h(3), h(1), 0, "b", ()), Kept::Yes);
         assert_eq!(list.push(h(4), h(1), 0, "c", ()), Kept::DroppingTheOldest);
-        let left: Vec<_> = list.take_all().into_iter().map(|e| e.item).collect();
+        assert_eq!(list.ids(), [h(3), h(4)]);
+        let left: Vec<_> = list
+            .take_lacking(&h(1))
+            .into_iter()
+            .map(|e| e.item)
+            .collect();
         assert_eq!(left, ["b", "c"]);
         assert_eq!(list.len(), 0);
         assert!(list.take_lacking(&h(1)).is_empty());
