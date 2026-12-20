@@ -366,6 +366,47 @@ pub struct Peer {
     /// time they were last measured at.
     pub rate: (u64, u64),
     sampled: Option<(u64, u64, Instant)>,
+    /// Whether it is left alone for a while after refusing to help with
+    /// catching up.
+    pub rest: Rest,
+}
+
+/// How long a peer that refused to help with catching up rests first.
+/// Short, because a peer also refuses before this node's handshake reaches
+/// it.
+pub const FIRST_REST: Duration = Duration::from_secs(2);
+
+/// The longest a peer that keeps refusing rests.
+pub const LONGEST_REST: Duration = Duration::from_secs(60);
+
+/// A peer's rest from helping with catching up: [`FIRST_REST`] after a
+/// refusal, twice as long after each further one, up to [`LONGEST_REST`],
+/// and none once it answers.
+#[derive(Clone, Debug, Default)]
+pub struct Rest {
+    length: Option<Duration>,
+    until: Option<Instant>,
+}
+
+impl Rest {
+    /// It refused at `now`.
+    pub fn refused(&mut self, now: Instant) {
+        let length = self
+            .length
+            .map_or(FIRST_REST, |length| (length * 2).min(LONGEST_REST));
+        self.length = Some(length);
+        self.until = Some(now + length);
+    }
+
+    /// It answered.
+    pub fn answered(&mut self) {
+        *self = Rest::default();
+    }
+
+    /// Whether it rests at `now`.
+    pub fn rests(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
 }
 
 impl Peer {
@@ -386,6 +427,7 @@ impl Peer {
             answer_time: None,
             rate: (0, 0),
             sampled: None,
+            rest: Rest::default(),
         }
     }
 
@@ -414,6 +456,27 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_that_refuses_rests_longer_each_time_and_not_at_all_once_it_answers() {
+        let start = Instant::now();
+        let mut rest = Rest::default();
+        assert!(!rest.rests(start));
+        rest.refused(start);
+        // A refusal because the handshake was late costs no more than 3 s.
+        assert!(rest.rests(start + Duration::from_millis(1_900)));
+        assert!(!rest.rests(start + Duration::from_secs(2)));
+        let mut lengths = Vec::new();
+        for _ in 0..7 {
+            rest.refused(start);
+            lengths.push(rest.length.unwrap().as_secs());
+        }
+        assert_eq!(lengths, [4, 8, 16, 32, 60, 60, 60]);
+        rest.answered();
+        assert!(!rest.rests(start));
+        rest.refused(start);
+        assert_eq!(rest.length, Some(FIRST_REST));
+    }
 
     fn address(port: u16) -> Multiaddr {
         format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()

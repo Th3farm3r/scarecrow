@@ -2868,3 +2868,33 @@ rc.3, 22.5 s and 4.5 MB with the repair, before the one-at-a-time pass.
   is added.** Today only answers to requests start that, so the rest are
   hashed one after the other, and on a busy computer each one waits its turn
   for a core.
+
+### Q148. A peer that refuses to help with catching up rests (2026-12-20)
+
+A refused request was followed at once by the next sync step, which picked
+the same peer again: the peer with the highest height, and among equals
+whichever came first in the list. In a test a node sent about 19,000
+requests in 5 seconds to a seed that refused, and never caught up from a
+second seed that would have answered. Since the wallet has an upload limit,
+the people who set one would have had their line filled with requests to
+refuse.
+
+- **A peer that answers a request to help with catching up with a refusal
+  rests:** it isn't asked to help for 2 seconds, then twice as long after
+  each further refusal, up to 60 seconds. Its first real answer ends that.
+  The first rest is short because a peer also refuses before this node's
+  handshake reaches it.
+- **Catching up** is what the upload limit counts on the serving side:
+  headers, share chains, and more than one block or share. A single new
+  share or block, a handshake and a peer list are not.
+- **Sync, the check for a peer's newest shares, the request for a share
+  chain and the choice of whom to ask for what waits** pass over a peer that
+  rests and take the next. If all of them rest, the node waits for the first
+  to be ready.
+- `NodeStats` counts `refusals`.
+
+Tested: a fresh node beside a seed that refuses and is one block ahead
+reaches the other seed's tip with fewer than 10 refusals. A node whose only
+peer refuses for 5 seconds gets fewer than 10 refusals in that time, and
+catches up by itself once the peer helps again. Without the rest the first
+never catches up, and the second gets about 19,000 refusals.

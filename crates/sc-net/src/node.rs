@@ -252,6 +252,8 @@ pub struct NodeStats {
     /// Requests not sent because what they would ask for waits already in
     /// this node's list of waiting items.
     pub fetch_skipped: u64,
+    /// Requests to help with catching up that peers refused.
+    pub refusals: u64,
 }
 
 mod behaviour {
@@ -1503,6 +1505,16 @@ impl Node {
             self.stats.fetch_skipped += 1;
             return;
         }
+        // A share chain is help with catching up: not from a peer that rests
+        // (Q148). The tick asks another one.
+        if matches!(missing, Missing::ShareChain(_))
+            && self
+                .peers
+                .get(&from)
+                .is_some_and(|state| state.rest.rests(Instant::now()))
+        {
+            return;
+        }
         let (request, pending) = match missing {
             Missing::ShareChain(id) => (
                 Request::ShareChain {
@@ -1900,6 +1912,18 @@ impl Node {
         if let Some(kind) = kind_of_response(&response) {
             self.traffic.received(kind, response.encoded_len());
         }
+        // A peer that refuses to help with catching up is left alone for a
+        // while, and its first real answer ends that (Q148).
+        if is_catch_up(&pending)
+            && let Some(state) = self.peers.get_mut(&peer)
+        {
+            if matches!(response, Response::Refused) {
+                self.stats.refusals += 1;
+                state.rest.refused(Instant::now());
+            } else {
+                state.rest.answered();
+            }
+        }
         self.clear_pending(&pending, peer);
         match (pending, response) {
             (Pending::Handshake, Response::Handshake(handshake)) => {
@@ -2095,10 +2119,12 @@ impl Node {
         }
         let our_block = self.chain.best_block().height();
         let our_share = self.chain.best_share().height();
+        let now = Instant::now();
         if self.headers_from.is_none() && self.requested.is_empty() {
             let ahead = self
                 .peers
                 .iter()
+                .filter(|(_, state)| !state.rest.rests(now))
                 .filter_map(|(peer, state)| state.handshake.as_ref().map(|h| (*peer, h)))
                 .filter(|(_, handshake)| handshake.best_block_height > our_block)
                 .max_by_key(|(_, handshake)| handshake.best_block_height)
@@ -2118,6 +2144,7 @@ impl Node {
             let ahead = self
                 .peers
                 .iter()
+                .filter(|(_, state)| !state.rest.rests(now))
                 .filter_map(|(peer, state)| state.handshake.as_ref().map(|h| (*peer, h)))
                 .filter(|(_, handshake)| {
                     handshake.best_block_height <= our_block
@@ -2149,9 +2176,11 @@ impl Node {
             return;
         }
         let our_block = self.chain.best_block().height();
+        let now = Instant::now();
         let peer = self
             .peers
             .iter()
+            .filter(|(_, state)| !state.rest.rests(now))
             .filter_map(|(peer, state)| state.handshake.as_ref().map(|h| (*peer, h)))
             .filter(|(_, handshake)| handshake.best_block_height <= our_block)
             .max_by_key(|(_, handshake)| handshake.best_share_height)
@@ -2387,16 +2416,19 @@ impl Node {
     /// Whom to ask for what a waiting item lacks. For an item a peer sent by
     /// gossip, that peer. For one this node asked for, its sender and, tick
     /// by tick in turn, every connected peer whose handshake shows a share
-    /// as high, in case the sender has gone or refuses (Q147).
+    /// as high, in case the sender has gone or refuses (Q147). A peer that
+    /// rests after refusing is passed over (Q148).
     fn whom_to_ask(&self, source: &Source, share_height: u64) -> Option<PeerId> {
         let Source::Sync { peer: sender } = source else {
             return source.peer();
         };
+        let now = Instant::now();
         let mut others: Vec<PeerId> = self
             .peers
             .iter()
             .filter(|(peer, state)| {
                 *peer != sender
+                    && !state.rest.rests(now)
                     && state
                         .handshake
                         .as_ref()
@@ -2405,10 +2437,23 @@ impl Node {
             .map(|(peer, _)| *peer)
             .collect();
         others.sort_unstable();
-        match (self.ticks % (others.len() as u64 + 1)) as usize {
-            0 => Some(*sender),
-            turn => Some(others[turn - 1]),
+        let mut turns = Vec::with_capacity(others.len() + 1);
+        if self.helps(sender) {
+            turns.push(*sender);
         }
+        turns.extend(others);
+        if turns.is_empty() {
+            return None;
+        }
+        Some(turns[(self.ticks % turns.len() as u64) as usize])
+    }
+
+    /// Whether a connected peer may be asked to help with catching up now:
+    /// it does not rest after refusing.
+    fn helps(&self, peer: &PeerId) -> bool {
+        self.peers
+            .get(peer)
+            .is_some_and(|state| !state.rest.rests(Instant::now()))
     }
 
     /// What an item still lacks, if anything.
@@ -2635,6 +2680,18 @@ fn kind_of_request(request: &Request) -> Option<Kind> {
         Request::Blocks(ids) if ids.len() == 1 => Some(Kind::Blocks),
         Request::Shares(ids) if ids.len() == 1 => Some(Kind::Shares),
         Request::Blocks(_) | Request::Shares(_) => Some(Kind::CatchUp),
+    }
+}
+
+/// Whether a request asks for help with catching up, as the upload limit
+/// counts it on the serving side: headers, share chains, and more than one
+/// block or share. A single new share or block is not, nor are handshakes
+/// and peer lists.
+fn is_catch_up(pending: &Pending) -> bool {
+    match pending {
+        Pending::Headers | Pending::ShareChain(_) => true,
+        Pending::Blocks(ids) | Pending::Shares(ids) => ids.len() > 1,
+        Pending::Handshake | Pending::Peers => false,
     }
 }
 

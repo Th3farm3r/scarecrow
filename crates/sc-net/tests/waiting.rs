@@ -112,10 +112,10 @@ fn a_pass_over_the_waiting_list_does_not_ask_for_a_parent_that_waits_further_on(
         node.tick_now().expect("a tick");
         node.stats().fetch_skipped - before
     });
-    // In a tick the child wants its parent twice: when the tick asks for
-    // what waiting items lack, and in the pass that tries them again. The
-    // parent waits both times, so neither asks a peer for it.
-    assert_eq!(skipped, 2);
+    // The sender isn't connected, so the tick's own asking passes the child
+    // by (Q148). In the pass that tries items again, the child wants its
+    // parent, which still waits, so it isn't asked for.
+    assert_eq!(skipped, 1);
 }
 
 /// Two seeds with the same chain: a block, `bare` shares that are not
