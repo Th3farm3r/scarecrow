@@ -135,6 +135,19 @@ impl<I, S> WaitingList<I, S> {
         self.remove(age)
     }
 
+    /// Takes out every item whose source matches.
+    pub(crate) fn remove_where(&mut self, matches: impl Fn(&S) -> bool) {
+        let ages: Vec<u64> = self
+            .by_age
+            .iter()
+            .filter(|(_, entry)| matches(&entry.source))
+            .map(|(&age, _)| age)
+            .collect();
+        for age in ages {
+            self.remove(age);
+        }
+    }
+
     /// The IDs of the items, oldest first.
     pub(crate) fn ids(&self) -> Vec<Hash256> {
         self.by_age.values().map(|entry| entry.id).collect()
@@ -224,5 +237,22 @@ mod tests {
             .collect();
         assert_eq!(freed, ["its block"]);
         assert_eq!(list.len(), 0);
+    }
+
+    #[test]
+    fn items_of_one_source_can_be_taken_out() {
+        let mut list = WaitingList::new(10);
+        list.push(h(2), h(1), 0, "from a", 'a');
+        list.push(h(3), h(1), 0, "from b", 'b');
+        list.push(h(4), h(3), 0, "from a too", 'a');
+        list.remove_where(|source| *source == 'a');
+        assert_eq!(list.ids(), [h(3)]);
+        let freed: Vec<_> = list
+            .take_lacking(&h(1))
+            .into_iter()
+            .map(|e| e.item)
+            .collect();
+        assert_eq!(freed, ["from b"]);
+        assert!(list.take_lacking(&h(3)).is_empty());
     }
 }

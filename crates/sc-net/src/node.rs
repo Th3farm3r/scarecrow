@@ -2289,6 +2289,13 @@ impl Node {
         if self.share_chain_from == Some(peer) {
             self.share_chain_from = None;
         }
+        // What this peer sent by gossip and still waits was never asked for.
+        // It leaves, and sync brings the real items. Its needs are not asked
+        // of other peers, so nobody can make this node trouble honest peers
+        // with invented shares (Q147).
+        self.waiting.remove_where(
+            |source| matches!(source, Source::GossipWaited { peer: from } if *from == peer),
+        );
         let stale: Vec<OutboundRequestId> = self
             .requests
             .iter()
@@ -2429,12 +2436,13 @@ impl Node {
             let _ = self.swarm.disconnect_peer_id(peer);
         }
 
-        // Ask again for whatever waiting items still lack.
+        // Ask again for whatever waiting items still lack. Only the ends of
+        // chains of waiting items ask: `fetch` skips what waits itself.
         let needs: Vec<(Missing, PeerId)> = self
             .waiting
             .iter()
             .filter_map(|entry| {
-                let peer = entry.source.peer()?;
+                let peer = self.whom_to_ask(&entry.source, entry.item.share_height())?;
                 self.missing_for(&entry.item).map(|missing| (missing, peer))
             })
             .collect();
@@ -2448,6 +2456,33 @@ impl Node {
             self.save_peers()?;
         }
         Ok(())
+    }
+
+    /// Whom to ask for what a waiting item lacks. For an item a peer sent by
+    /// gossip, that peer. For one this node asked for, its sender and, tick
+    /// by tick in turn, every connected peer whose handshake shows a share
+    /// as high, in case the sender has gone or refuses (Q147).
+    fn whom_to_ask(&self, source: &Source, share_height: u64) -> Option<PeerId> {
+        let Source::Sync { peer: sender } = source else {
+            return source.peer();
+        };
+        let mut others: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(peer, state)| {
+                *peer != sender
+                    && state
+                        .handshake
+                        .as_ref()
+                        .is_some_and(|handshake| handshake.best_share_height >= share_height)
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
+        others.sort_unstable();
+        match (self.ticks % (others.len() as u64 + 1)) as usize {
+            0 => Some(*sender),
+            turn => Some(others[turn - 1]),
+        }
     }
 
     /// What an item still lacks, if anything.
