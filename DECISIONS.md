@@ -2804,6 +2804,15 @@ branch, not on `main`:
 - The tick still passes over the whole list once a second, as a net for
   anything added some other way. It takes the items out one at a time, so
   the others stay in the list and still count as waiting.
+- Only the end of a chain of waiting items still asks. If it came by sync,
+  the tick asks its sender and, tick by tick in turn, every connected peer
+  whose handshake shows a share as high. So a sender that has gone or that
+  refuses can't hold the node back while another peer has the chain. Before,
+  every item asked its own sender, which healed that by waste.
+- When a peer goes, what it sent by gossip and still waits leaves the list.
+  Nobody asked for it, and sync brings the real items. Its needs aren't asked
+  of other peers, so nobody can make this node trouble honest peers with
+  invented shares.
 - `NodeStats` counts `requests_sent`, `items_received` and `fetch_skipped`.
 
 **Measured.** A fresh node catches up from rc.3's seeds. On Linux it is pinned
