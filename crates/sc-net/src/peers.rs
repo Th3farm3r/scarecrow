@@ -366,22 +366,23 @@ pub struct Peer {
     /// time they were last measured at.
     pub rate: (u64, u64),
     sampled: Option<(u64, u64, Instant)>,
-    /// Whether it is left alone for a while after refusing to help with
+    /// Whether it is left alone for a while after it didn't help with
     /// catching up.
     pub rest: Rest,
 }
 
-/// How long a peer that refused to help with catching up rests first.
-/// Short, because a peer also refuses before this node's handshake reaches
-/// it.
+/// How long a peer that didn't help with catching up rests first. Short,
+/// because a peer also refuses before this node's handshake reaches it.
 pub const FIRST_REST: Duration = Duration::from_secs(2);
 
-/// The longest a peer that keeps refusing rests.
+/// The longest a peer that keeps not helping rests.
 pub const LONGEST_REST: Duration = Duration::from_secs(60);
 
-/// A peer's rest from helping with catching up: [`FIRST_REST`] after a
-/// refusal, twice as long after each further one, up to [`LONGEST_REST`],
-/// and none once it answers.
+/// A peer's rest from helping with catching up (Q148): [`FIRST_REST`] after
+/// it didn't help, twice as long after each further time, up to
+/// [`LONGEST_REST`], and none once it brings something new. Not helping
+/// while it rests already changes nothing, so a burst of refusals counts
+/// once.
 #[derive(Clone, Debug, Default)]
 pub struct Rest {
     length: Option<Duration>,
@@ -389,8 +390,12 @@ pub struct Rest {
 }
 
 impl Rest {
-    /// It refused at `now`.
-    pub fn refused(&mut self, now: Instant) {
+    /// It refused, answered with nothing new while it claims more, or let a
+    /// request run out, at `now`.
+    pub fn no_help(&mut self, now: Instant) {
+        if self.rests(now) {
+            return;
+        }
         let length = self
             .length
             .map_or(FIRST_REST, |length| (length * 2).min(LONGEST_REST));
@@ -398,14 +403,20 @@ impl Rest {
         self.until = Some(now + length);
     }
 
-    /// It answered.
-    pub fn answered(&mut self) {
+    /// It brought something new.
+    pub fn helped(&mut self) {
         *self = Rest::default();
     }
 
     /// Whether it rests at `now`.
     pub fn rests(&self, now: Instant) -> bool {
         self.until.is_some_and(|until| now < until)
+    }
+
+    /// Whether it has helped every time since it last brought something
+    /// new: such a peer is chosen before one that has not.
+    pub fn is_clean(&self) -> bool {
+        self.length.is_none()
     }
 }
 
@@ -458,24 +469,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_peer_that_refuses_rests_longer_each_time_and_not_at_all_once_it_answers() {
+    fn a_peer_that_does_not_help_rests_longer_each_time_and_not_at_all_once_it_helps() {
         let start = Instant::now();
         let mut rest = Rest::default();
-        assert!(!rest.rests(start));
-        rest.refused(start);
+        assert!(!rest.rests(start) && rest.is_clean());
+        rest.no_help(start);
         // A refusal because the handshake was late costs no more than 3 s.
         assert!(rest.rests(start + Duration::from_millis(1_900)));
         assert!(!rest.rests(start + Duration::from_secs(2)));
+        assert!(!rest.is_clean());
+        let mut now = start;
         let mut lengths = Vec::new();
         for _ in 0..7 {
-            rest.refused(start);
+            now += rest.length.unwrap();
+            rest.no_help(now);
             lengths.push(rest.length.unwrap().as_secs());
         }
         assert_eq!(lengths, [4, 8, 16, 32, 60, 60, 60]);
-        rest.answered();
-        assert!(!rest.rests(start));
-        rest.refused(start);
+        rest.helped();
+        assert!(!rest.rests(now) && rest.is_clean());
+        rest.no_help(now);
         assert_eq!(rest.length, Some(FIRST_REST));
+    }
+
+    #[test]
+    fn sixteen_refusals_at_once_count_once() {
+        let start = Instant::now();
+        let mut rest = Rest::default();
+        for _ in 0..16 {
+            rest.no_help(start);
+        }
+        assert_eq!(rest.length, Some(FIRST_REST));
+        assert!(!rest.rests(start + FIRST_REST));
     }
 
     fn address(port: u16) -> Multiaddr {

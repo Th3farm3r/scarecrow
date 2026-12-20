@@ -252,8 +252,10 @@ pub struct NodeStats {
     /// Requests not sent because what they would ask for waits already in
     /// this node's list of waiting items.
     pub fetch_skipped: u64,
-    /// Requests to help with catching up that peers refused.
-    pub refusals: u64,
+    /// Times a peer didn't help with catching up: it refused, answered
+    /// headers with nothing new while it claimed more blocks, or let a
+    /// request run out.
+    pub no_help: u64,
 }
 
 mod behaviour {
@@ -460,6 +462,10 @@ enum Pending {
     Peers,
 }
 
+/// A request for headers unanswered this long holds back all others: sync
+/// asks another peer, and a late answer still counts (Q148).
+const HEADERS_DEADLINE: Duration = Duration::from_secs(10);
+
 /// A node whose newest block is older than this catches up, and checks
 /// proof of work on more cores while its miner is off.
 pub const CATCHING_UP_AFTER_SECS: u64 = 3_600;
@@ -509,6 +515,11 @@ pub struct Node {
     /// Answers to catch-up requests that the upload limit holds back, and
     /// when each may go.
     held: Vec<(Instant, ResponseChannel<Response>, Response)>,
+    /// For tests: heights to claim in handshakes, and whether to keep every
+    /// request but handshakes and peer lists without an answer.
+    claimed: Option<(u64, u64)>,
+    silent: bool,
+    withheld: Vec<ResponseChannel<Response>>,
 }
 
 impl Node {
@@ -672,6 +683,9 @@ impl Node {
             traffic: Traffic::new(meter, Instant::now()),
             asked_at: BTreeMap::new(),
             held: Vec::new(),
+            claimed: None,
+            silent: false,
+            withheld: Vec::new(),
         })
     }
 
@@ -929,6 +943,20 @@ impl Node {
         self.submit(Item::Block(block))
     }
 
+    /// Claims these block and share heights in handshakes. For tests of
+    /// peers that lie.
+    #[doc(hidden)]
+    pub fn claim_heights(&mut self, block: u64, share: u64) {
+        self.claimed = Some((block, share));
+    }
+
+    /// Keeps every request but handshakes and peer lists without an answer.
+    /// For tests of peers that give nothing.
+    #[doc(hidden)]
+    pub fn answer_nothing(&mut self) {
+        self.silent = true;
+    }
+
     /// Runs one tick now. For tests whose node ticks too seldom to matter.
     #[doc(hidden)]
     pub fn tick_now(&mut self) -> Result<(), NetError> {
@@ -1140,8 +1168,12 @@ impl Node {
             protocol_version: PROTOCOL_VERSION,
             chain_id: self.network.chain_id(),
             agent: AGENT.to_string(),
-            best_block_height: self.chain.best_block().height(),
-            best_share_height: self.chain.best_share().height(),
+            best_block_height: self
+                .claimed
+                .map_or(self.chain.best_block().height(), |c| c.0),
+            best_share_height: self
+                .claimed
+                .map_or(self.chain.best_share().height(), |c| c.1),
             listen_port: self.listen_port,
         }
     }
@@ -1782,6 +1814,15 @@ impl Node {
                 Response::Handshake(self.our_handshake())
             }
             _ if !handshaken => Response::Refused,
+            Request::Blocks(_)
+            | Request::Shares(_)
+            | Request::Headers { .. }
+            | Request::ShareChain { .. }
+                if self.silent =>
+            {
+                self.withheld.push(channel);
+                return;
+            }
             Request::Headers { locator, max } => Response::Headers(headers_after(
                 &self.chain,
                 &locator,
@@ -1912,16 +1953,31 @@ impl Node {
         if let Some(kind) = kind_of_response(&response) {
             self.traffic.received(kind, response.encoded_len());
         }
-        // A peer that refuses to help with catching up is left alone for a
-        // while, and its first real answer ends that (Q148).
-        if is_catch_up(&pending)
-            && let Some(state) = self.peers.get_mut(&peer)
-        {
-            if matches!(response, Response::Refused) {
-                self.stats.refusals += 1;
-                state.rest.refused(Instant::now());
-            } else {
-                state.rest.answered();
+        // A peer that doesn't help with catching up is left alone for a
+        // while, and the first answer that brings something new ends that
+        // (Q148).
+        if is_catch_up(&pending) {
+            let brings_new = match &response {
+                Response::Headers(headers) => headers
+                    .iter()
+                    .any(|share| self.chain.blocks().get(&share_id(&share.header)).is_none()),
+                Response::Blocks(blocks) => blocks.iter().any(|block| {
+                    self.chain
+                        .blocks()
+                        .get(&share_id(&block.share_header))
+                        .is_none()
+                }),
+                Response::Shares(shares) | Response::ShareChain(shares) => shares
+                    .iter()
+                    .any(|share| !self.chain.shares().contains(&share_id(&share.header))),
+                _ => false,
+            };
+            let no_help = matches!(response, Response::Refused)
+                || (matches!(pending, Pending::Headers) && !brings_new && self.claims_more(&peer));
+            if no_help {
+                self.no_help(peer);
+            } else if brings_new && let Some(state) = self.peers.get_mut(&peer) {
+                state.rest.helped();
             }
         }
         self.clear_pending(&pending, peer);
@@ -2005,6 +2061,14 @@ impl Node {
             }
             if let Some(state) = self.peers.get_mut(&peer) {
                 state.requests_in_flight = state.requests_in_flight.saturating_sub(1);
+            }
+            // A peer that claims more and lets a request to help with
+            // catching up run out rests (Q148).
+            if matches!(error, OutboundFailure::Timeout)
+                && is_catch_up(&pending)
+                && self.claims_more(&peer)
+            {
+                self.no_help(peer);
             }
             self.clear_pending(&pending, peer);
         }
@@ -2125,10 +2189,15 @@ impl Node {
                 .peers
                 .iter()
                 .filter(|(_, state)| !state.rest.rests(now))
-                .filter_map(|(peer, state)| state.handshake.as_ref().map(|h| (*peer, h)))
-                .filter(|(_, handshake)| handshake.best_block_height > our_block)
-                .max_by_key(|(_, handshake)| handshake.best_block_height)
-                .map(|(peer, _)| peer);
+                .filter_map(|(peer, state)| {
+                    state
+                        .handshake
+                        .as_ref()
+                        .map(|h| (*peer, h, state.rest.is_clean()))
+                })
+                .filter(|(_, handshake, _)| handshake.best_block_height > our_block)
+                .max_by_key(|(_, handshake, clean)| (*clean, handshake.best_block_height))
+                .map(|(peer, _, _)| peer);
             if let Some(peer) = ahead {
                 let request = Request::Headers {
                     locator: locator(&self.chain),
@@ -2145,13 +2214,18 @@ impl Node {
                 .peers
                 .iter()
                 .filter(|(_, state)| !state.rest.rests(now))
-                .filter_map(|(peer, state)| state.handshake.as_ref().map(|h| (*peer, h)))
-                .filter(|(_, handshake)| {
+                .filter_map(|(peer, state)| {
+                    state
+                        .handshake
+                        .as_ref()
+                        .map(|h| (*peer, h, state.rest.is_clean()))
+                })
+                .filter(|(_, handshake, _)| {
                     handshake.best_block_height <= our_block
                         && handshake.best_share_height > our_share
                 })
-                .max_by_key(|(_, handshake)| handshake.best_share_height)
-                .map(|(peer, _)| peer);
+                .max_by_key(|(_, handshake, clean)| (*clean, handshake.best_share_height))
+                .map(|(peer, _, _)| peer);
             if let Some(peer) = ahead {
                 let request = Request::ShareChain {
                     tip: None,
@@ -2405,6 +2479,22 @@ impl Node {
             self.fetch(missing, from);
         }
         self.retry_waiting()?;
+        // Sync asks one peer for headers at a time. One that leaves the
+        // request unanswered rests, and the next peer is asked.
+        if let Some(peer) = self.headers_from {
+            let late = self.requests.iter().any(|(id, (to, pending))| {
+                *to == peer
+                    && matches!(pending, Pending::Headers)
+                    && self
+                        .asked_at
+                        .get(id)
+                        .is_some_and(|at| at.elapsed() > HEADERS_DEADLINE)
+            });
+            if late {
+                self.headers_from = None;
+                self.no_help(peer);
+            }
+        }
         self.maybe_sync();
 
         if self.peers_dirty && self.ticks.is_multiple_of(10) {
@@ -2448,8 +2538,25 @@ impl Node {
         Some(turns[(self.ticks % turns.len() as u64) as usize])
     }
 
+    /// A peer didn't help with catching up: it rests (Q148).
+    fn no_help(&mut self, peer: PeerId) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            self.stats.no_help += 1;
+            state.rest.no_help(Instant::now());
+        }
+    }
+
+    /// Whether a peer's handshake claims more blocks than this node has.
+    fn claims_more(&self, peer: &PeerId) -> bool {
+        let ours = self.chain.best_block().height();
+        self.peers
+            .get(peer)
+            .and_then(|state| state.handshake.as_ref())
+            .is_some_and(|handshake| handshake.best_block_height > ours)
+    }
+
     /// Whether a connected peer may be asked to help with catching up now:
-    /// it does not rest after refusing.
+    /// it does not rest after it didn't help.
     fn helps(&self, peer: &PeerId) -> bool {
         self.peers
             .get(peer)

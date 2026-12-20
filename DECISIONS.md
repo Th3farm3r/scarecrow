@@ -2869,7 +2869,7 @@ rc.3, 22.5 s and 4.5 MB with the repair, before the one-at-a-time pass.
   hashed one after the other, and on a busy computer each one waits its turn
   for a core.
 
-### Q148. A peer that refuses to help with catching up rests (2026-12-20)
+### Q148. A peer that doesn't help with catching up rests (2026-12-20)
 
 A refused request was followed at once by the next sync step, which picked
 the same peer again: the peer with the highest height, and among equals
@@ -2879,11 +2879,30 @@ second seed that would have answered. Since the wallet has an upload limit,
 the people who set one would have had their line filled with requests to
 refuse.
 
-- **A peer that answers a request to help with catching up with a refusal
-  rests:** it isn't asked to help for 2 seconds, then twice as long after
-  each further refusal, up to 60 seconds. Its first real answer ends that.
-  The first rest is short because a peer also refuses before this node's
+The same held without a refusal. The height a peer claims in its handshake
+is not checked, and sync picks the highest. A peer that claimed far more
+blocks and answered headers with nothing got the next request at once,
+about 6,000 to 12,000 a second. One that didn't answer at all held a fresh
+node for good: each request ran out after 30 seconds, and the same peer was
+asked again.
+
+- **A peer that doesn't help with catching up rests.** That means it
+  refuses, answers headers with nothing new while it claims more blocks than
+  this node has, or lets a request to help run out while it claims more. It
+  isn't asked to help for 2 seconds, then twice as long each further time,
+  up to 60 seconds. Not helping while it rests already changes nothing, so a
+  burst of refusals to the 16 requests a peer may have open counts once. The
+  first rest is short, because a peer also refuses before this node's
   handshake reaches it.
+- **The first answer that brings something new ends the rest:** headers or
+  blocks this node lacks, or shares it lacks. An answer with nothing new in
+  it does not.
+- **A request for headers unanswered for 10 seconds** counts as not helping,
+  and sync asks the next peer, since it asks one peer for headers at a time.
+  A late answer still counts.
+- **Choosing:** sync takes a peer that has helped every time since it last
+  rested before one that hasn't, then the highest. A liar keeps its turn, but
+  only after the others, and at most every 60 seconds.
 - **Catching up** is what the upload limit counts on the serving side:
   headers, share chains, and more than one block or share. A single new
   share or block, a handshake and a peer list are not.
@@ -2891,10 +2910,19 @@ refuse.
   chain and the choice of whom to ask for what waits** pass over a peer that
   rests and take the next. If all of them rest, the node waits for the first
   to be ready.
-- `NodeStats` counts `refusals`.
+- `NodeStats` counts `no_help`.
 
-Tested: a fresh node beside a seed that refuses and is one block ahead
-reaches the other seed's tip with fewer than 10 refusals. A node whose only
-peer refuses for 5 seconds gets fewer than 10 refusals in that time, and
-catches up by itself once the peer helps again. Without the rest the first
-never catches up, and the second gets about 19,000 refusals.
+Tested:
+- A fresh node beside a seed that refuses and is one block ahead reaches the
+  other seed's tip, with fewer than 10 times of no help.
+- A node whose only peer refuses for 5 seconds gets fewer than 10 refusals in
+  that time, and catches up by itself once the peer helps again.
+- A fresh node whose first peer claims a billion blocks reaches the honest
+  seed's tip. Against a peer that answers with nothing, it does that with
+  fewer than 500 requests; against one that never answers, after the 10
+  seconds.
+- 16 refusals at once rest a peer for 2 seconds.
+
+Without the rest, the refusing seed holds the node, the only peer gets about
+19,000 refusals in 5 seconds, the empty answers cost about 6,000 requests,
+and the silent peer holds the node for good.

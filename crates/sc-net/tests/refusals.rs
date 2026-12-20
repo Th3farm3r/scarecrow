@@ -35,7 +35,7 @@ fn a_fresh_node_catches_up_beside_a_seed_that_refuses_and_asks_it_seldom() {
     wait_until(30, "the fresh node reaches seed B's tip", || {
         net.best_share(late) == tip
     });
-    let refusals = net.call(late, |node| node.stats().refusals);
+    let refusals = net.call(late, |node| node.stats().no_help);
     assert!(refusals < 10, "{refusals} requests refused");
 }
 
@@ -48,7 +48,7 @@ fn a_node_whose_only_peer_refuses_for_a_while_catches_up_once_it_helps() {
     let late = net.add_node_with(local_config(vec![seed]));
     std::thread::sleep(Duration::from_secs(5));
     let (refusals, height) = net.call(late, |node| {
-        (node.stats().refusals, node.chain().best_block().height())
+        (node.stats().no_help, node.chain().best_block().height())
     });
     assert_eq!(height, 0, "nothing came while the seed refused");
     assert!(refusals < 10, "{refusals} requests refused in 5 s");
