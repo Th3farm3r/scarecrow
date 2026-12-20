@@ -60,16 +60,16 @@ fn networks_have_distinct_chain_ids_and_prefixes() {
 
 #[test]
 fn the_genesis_timestamp_is_the_start_of_the_network() {
-    // 22:00 UTC, 20,804 days after 1 January 1970.
-    assert_eq!(GENESIS_TIMESTAMP, 20_804 * 86_400 + 22 * 3_600);
-    assert_eq!(GENESIS_TIMESTAMP, 1_797_544_800);
+    // 19:00 UTC, 20,808 days after 1 January 1970.
+    assert_eq!(GENESIS_TIMESTAMP, 20_808 * 86_400 + 19 * 3_600);
+    assert_eq!(GENESIS_TIMESTAMP, 1_797_879_600);
 }
 
 #[test]
 fn the_genesis_note_is_short_text() {
     assert_eq!(
         GENESIS_NOTE,
-        b"Scarecrow final rehearsal. This is not the test network. Bitcoin 980575 000000000000000000002310a4a82122db275b88189fc354141ef8972e34cd7c."
+        b"Scarecrow rehearsal of 0.1.0-rc.4. This is not the test network. Bitcoin 980970 0000000000000000000027b9cdf4570a6073e71f3e3840c49c27207f67180aac."
     );
     assert!(GENESIS_NOTE.is_ascii());
 }
