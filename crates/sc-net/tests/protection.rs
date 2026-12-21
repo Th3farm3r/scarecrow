@@ -304,38 +304,51 @@ fn the_node_warns_when_most_shares_from_peers_are_far_ahead_of_its_clock() {
 }
 
 #[test]
-fn a_transaction_with_a_bad_signature_is_not_passed_on_and_counts_as_an_offence() {
+fn a_transaction_wrong_in_every_state_is_not_passed_on_and_counts_as_an_offence() {
     use sc_crypto::ml_dsa_87::SigningKey;
     use sc_primitives::constants::{CHAIN_ID_TESTNET, SCHEME_ID_ML_DSA_87, TRANSACTION_VERSION};
     use sc_primitives::{Transaction, TransactionBody};
 
-    let mut net = Net::start(1);
+    let mut net = Net::start(2);
     let sender = net.add_node();
-    net.wait_fully_connected(&[0, sender]);
+    net.wait_fully_connected(&[0, 1, sender]);
 
-    let key = SigningKey::from_seed(&[1; 32]).unwrap();
-    let body = TransactionBody {
-        version: TRANSACTION_VERSION,
-        chain_id: CHAIN_ID_TESTNET,
-        scheme_id: SCHEME_ID_ML_DSA_87,
-        sender: *ALICE,
-        nonce: 0,
-        recipient: *BOB,
-        amount: 1,
-        fee: 1_000_000,
-        public_key: Some(key.public_key()),
+    // ALICE's address with BOB's key: wrong whatever the state. And a bad
+    // signature from an address that cannot pay: refused before the
+    // signature is checked, so no offence (DECISIONS.md, Q156).
+    let transaction = |key_fill: u8, nonce: u64| {
+        let key = SigningKey::from_seed(&[key_fill; 32]).unwrap();
+        let body = TransactionBody {
+            version: TRANSACTION_VERSION,
+            chain_id: CHAIN_ID_TESTNET,
+            scheme_id: SCHEME_ID_ML_DSA_87,
+            sender: *ALICE,
+            nonce,
+            recipient: *BOB,
+            amount: 1,
+            fee: 1_000_000,
+            public_key: Some(key.public_key()),
+        };
+        let transaction = Transaction {
+            body,
+            signature: vec![0; 4627],
+        };
+        let bytes = sc_primitives::encode(&transaction);
+        sc_primitives::decode::<Transaction>(&bytes).unwrap()
     };
-    let transaction = Transaction {
-        body,
-        signature: vec![0; 4627],
-    };
-    let bytes = sc_primitives::encode(&transaction);
-    let transaction: Transaction = sc_primitives::decode(&bytes).unwrap();
-    net.call(sender, move |node| node.broadcast_transaction(&transaction));
+    let (wrong_key, bad_signature) = (transaction(2, 0), transaction(1, 0));
+    net.call(sender, move |node| {
+        node.broadcast_transaction(&bad_signature)
+    });
+    net.call(sender, move |node| node.broadcast_transaction(&wrong_key));
     wait_until(30, "the offence", || {
         net.call(0, |node| node.stats().offences) >= 1
     });
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(net.call(0, |node| node.stats().offences), 1);
     assert!(net.call(0, |node| node.pool().is_empty()));
+    // Neither was passed on.
+    assert!(net.call(1, |node| node.pool().is_empty()));
 }
 
 #[test]

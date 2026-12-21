@@ -127,6 +127,23 @@ impl State {
             .map(|((day, address), &wisps)| (*day, address, wisps))
     }
 
+    /// A state that holds only the balances and auth records of
+    /// `addresses`: enough to apply transfers among them, as the
+    /// transaction pool does, without a copy of the whole state
+    /// (DECISIONS.md, Q156). Its totals are not the chain's.
+    pub fn part_for(&self, addresses: &[Address]) -> State {
+        let mut part = State::new();
+        for address in addresses {
+            if let Some(&wisps) = self.balances.get(address) {
+                part.balances.insert(*address, wisps);
+            }
+            if let Some(record) = self.auth_records.get(address) {
+                part.auth_records.insert(*address, record.clone());
+            }
+        }
+        part
+    }
+
     // --- Writing, for the host only -------------------------------------------
 
     /// Sets a balance. A balance of zero removes the entry.

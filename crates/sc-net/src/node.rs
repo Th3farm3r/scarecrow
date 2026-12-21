@@ -2549,24 +2549,29 @@ impl Node {
             }
             ConnectedPoint::Listener { send_back_addr, .. } => (false, send_back_addr),
         };
-        if !outbound && !self.peers.contains_key(&peer) && !self.make_room(&address) {
-            self.stats.refused_inbound += 1;
-            tracing::debug!(%peer, "refused: no inbound slot for its address");
-            self.swarm.close_connection(connection);
-            return;
-        }
+        let mut replaced = None;
         if let Some(existing) = self.peers.get(&peer) {
             // Both nodes dialed. Both keep the connection dialed by the node
             // with the smaller peer ID.
             let local = self.peer_id();
             let dialer_of_new = if outbound { local } else { peer };
-            if dialer_of_new < if existing.outbound { local } else { peer } {
-                let old = existing.connection;
-                self.swarm.close_connection(old);
-            } else {
+            if dialer_of_new >= if existing.outbound { local } else { peer } {
                 self.swarm.close_connection(connection);
                 return;
             }
+            replaced = Some((existing.connection, existing.outbound));
+        }
+        // An inbound connection takes a slot unless it replaces an inbound
+        // one, also when it replaces an outbound one (Q152).
+        let takes_slot = !outbound && replaced.is_none_or(|(_, was_outbound)| was_outbound);
+        if takes_slot && !self.make_room(&address) {
+            self.stats.refused_inbound += 1;
+            tracing::debug!(%peer, "refused: no inbound slot for its address");
+            self.swarm.close_connection(connection);
+            return;
+        }
+        if let Some((old, _)) = replaced {
+            self.swarm.close_connection(old);
         }
         let meter = self
             .traffic

@@ -326,3 +326,76 @@ fn the_pool_lists_its_transactions_by_fee_per_byte() {
         assert_eq!(size, sc_primitives::encode(transaction).len());
     }
 }
+
+/// A state of 100,000 funded accounts, as a chain has within months.
+fn large() -> State {
+    let mut state = State::new();
+    let payouts: Vec<(Address, Wisps)> = (0..100_000u32)
+        .map(|n| {
+            let mut key_hash = [0x51; 32];
+            key_hash[..4].copy_from_slice(&n.to_le_bytes());
+            let address = Address {
+                scheme_id: SCHEME_ID_ML_DSA_87,
+                key_hash,
+            };
+            (address, 9_000)
+        })
+        .collect();
+    credit_rewards(&mut state, 21_600, 0, &payouts).unwrap();
+    release_matured_buckets(&mut state, 27_360).unwrap();
+    state
+}
+
+/// The audit's case (network F6): a transaction sent by gossip from an
+/// address that holds nothing, or with the wrong nonce, cost a copy of the
+/// whole state before its nonce was read. Now 200 of them, against a state
+/// of 100,000 accounts, take well under the time of one such copy each.
+#[test]
+fn a_transaction_that_fails_the_cheap_checks_costs_no_copy_of_the_state() {
+    let state = large();
+    let mut pool = TxPool::new();
+    let mut transactions = Vec::new();
+    for n in 0..100u64 {
+        // From an address with nothing and no key, carrying no key.
+        let mut nobody = transfer(&State::new(), 0, 0, 1_000, fee_at(1));
+        nobody.body.sender.key_hash[..8].copy_from_slice(&n.to_le_bytes());
+        nobody.body.public_key = None;
+        transactions.push(nobody);
+        // From a funded wallet, with a nonce far ahead.
+        let mut ahead = transfer(&State::new(), 1, 1_000 + n, 1_000, fee_at(1));
+        ahead.body.public_key = None;
+        transactions.push(ahead);
+    }
+    let start = std::time::Instant::now();
+    for transaction in transactions {
+        assert!(
+            pool.insert(transaction, &state, &NativeRuntime, NETWORK)
+                .is_err()
+        );
+    }
+    let took = start.elapsed();
+    eprintln!("200 transactions took {took:?}");
+    assert!(took < std::time::Duration::from_millis(50), "{took:?}");
+}
+
+/// A sender with a key whose balance cannot pay is refused before anything
+/// is copied, and before its signature is checked.
+#[test]
+fn a_transfer_the_sender_cannot_pay_is_refused_against_the_state_read_only() {
+    let state = large();
+    let mut pool = TxPool::new();
+    // Wallet 0 holds nothing in this state; it carries its key.
+    let transactions: Vec<Transaction> = (0..100u64)
+        .map(|n| transfer(&State::new(), 0, 0, 1_000 + n, fee_at(1)))
+        .collect();
+    let start = std::time::Instant::now();
+    for transaction in transactions {
+        assert!(
+            pool.insert(transaction, &state, &NativeRuntime, NETWORK)
+                .is_err()
+        );
+    }
+    let took = start.elapsed();
+    eprintln!("100 transactions took {took:?}");
+    assert!(took < std::time::Duration::from_millis(50), "{took:?}");
+}

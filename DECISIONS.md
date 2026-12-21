@@ -3320,3 +3320,46 @@ Tested:
 
 On rc.4's code: 64 of the one host and 224 from the one source are learned,
 and every address of the third test.
+
+### Q156. The transaction pool checks without copying the state (2026-12-21)
+
+The audit of rc.4 (network F6) found that every transaction the pool was
+given, by gossip or by hand, cost a copy of the whole state before its
+nonce was read: every balance, every stored key of 2,592 bytes, the lock
+ledger. A transaction from an address with nothing, or with a nonce out of
+turn, is no offence. So about 100 bytes from a peer cost a copy of a state
+that grows to several MB, and about 1,000 a second would stop the node's
+event loop.
+
+- **Checks that read and copy nothing come first**, in the order of the
+  rules, with the sender's pooled transactions counted: the version, the
+  chain, the nonce, the key (the first pooled transaction of a sender
+  carries its key if none is stored), and whether the balance left after
+  its pooled transactions pays the amount and fee. A failure gives the
+  same error the full rules would.
+- **The rest is applied to a part of the state** (`State::part_for`): the
+  balances and records of the sender, the recipient, and the recipients of
+  the sender's pooled transactions. A transfer touches nothing else.
+- `sc_chain` now also exports the runtime's `Rejection`, for the pool's
+  balance check.
+- After each new best block the pool still checks all it holds against one
+  copy of the state: once a block, not once a transaction.
+
+Not done: a limit per peer on transactions sent by gossip, which the audit
+also suggested. What a transaction from nobody costs now is a few map
+lookups; one from an address with coins costs a signature check, and its
+sender pays for each one that enters a block.
+
+Tested, against a state of 100,000 accounts:
+- 100 transactions from addresses with nothing and no key, and 100 from a
+  funded address with nonces far ahead: all refused, in 2.2 ms together.
+- 100 transactions that carry a key, from an address with nothing: all
+  refused, in 1.7 ms together, before any signature is checked.
+
+On rc.4's code these took 576 ms and 321 ms: a copy of the state each.
+
+A fix to Q152 rides with this: an inbound connection that replaces an
+outbound one to the same peer (both nodes dialed at once) now takes an
+inbound slot like any newcomer. Since Q152 raised libp2p's own limit, nothing
+counted it, and `a_node_keeps_to_its_connection_limits` failed 3 runs in 10
+with 3 or 4 inbound peers of 2. With the fix it passed 20 runs in 20.

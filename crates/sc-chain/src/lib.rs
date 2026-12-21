@@ -44,6 +44,8 @@ pub use block_rules::{BlockError, apply_block};
 pub use chain::{Chain, ChainError};
 pub use payout::{PayoutError, divide_miner_pool};
 pub use runtime::{NativeRuntime, Runtime};
+/// Why the runtime rejects a transfer, for the transaction pool's checks.
+pub use sc_runtime::Rejection;
 pub use state::{State, StateError};
 pub use state_diff::StateDiff;
 pub use storage::{Storage, StorageError};

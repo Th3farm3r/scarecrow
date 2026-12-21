@@ -11,7 +11,11 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use sc_chain::{Runtime, State, TransactionError, apply_transaction, host_settings};
+use sc_chain::transaction_rules::{
+    chain_id_matches, key_hashes_to_sender, key_is_supplied_exactly_when_none_is_stored,
+    version_is_known,
+};
+use sc_chain::{Rejection, Runtime, State, TransactionError, apply_transaction, host_settings};
 use sc_crypto::transaction_id;
 use sc_primitives::{Address, Hash256, Network, Transaction};
 
@@ -144,16 +148,25 @@ impl TxPool {
             .map_or(state_nonce, |last| last.saturating_add(1))
     }
 
-    /// The state with the sender's pooled transactions applied, and the
-    /// nonce the sender's next transaction must carry.
+    /// The part of the state a transfer from `sender` to `recipient` needs,
+    /// with the sender's pooled transactions applied (Q156).
     fn state_for_sender(
         &self,
         state: &State,
         runtime: &dyn Runtime,
         network: Network,
         sender: &Address,
-    ) -> (State, u64) {
-        let mut scratch = state.clone();
+        recipient: &Address,
+    ) -> State {
+        let mut addresses = vec![*sender, *recipient];
+        if let Some(queued) = self.by_sender.get(sender) {
+            addresses.extend(
+                queued
+                    .values()
+                    .map(|id| self.entries[id].transaction.body.recipient),
+            );
+        }
+        let mut scratch = state.part_for(&addresses);
         let settings = host_settings();
         if let Some(queued) = self.by_sender.get(sender) {
             for id in queued.values() {
@@ -163,8 +176,68 @@ impl TxPool {
                 let _ = apply_transaction(&mut scratch, runtime, &settings, network, transaction);
             }
         }
-        let next = scratch.nonce(sender);
-        (scratch, next)
+        scratch
+    }
+
+    /// The checks that read the state and copy nothing, with the sender's
+    /// pooled transactions counted: the version, the chain, the nonce, the
+    /// key and its hash, and whether the balance can pay (Q156). A
+    /// transaction from an address that holds nothing, or with a nonce out
+    /// of turn, fails here, before its signature is checked.
+    fn cheap_checks(
+        &self,
+        transaction: &Transaction,
+        state: &State,
+        network: Network,
+    ) -> Result<(), PoolError> {
+        let body = &transaction.body;
+        let auth = |error| PoolError::Invalid(TransactionError::Auth(error));
+        version_is_known(body).map_err(auth)?;
+        chain_id_matches(body, network).map_err(auth)?;
+        let sender = &body.sender;
+        let expected = self.next_nonce(sender, state.nonce(sender));
+        if body.nonce != expected {
+            return Err(PoolError::NonceNotNext {
+                expected,
+                actual: body.nonce,
+            });
+        }
+        let queued: Vec<&Transaction> = self
+            .by_sender
+            .get(sender)
+            .map(|queued| {
+                queued
+                    .values()
+                    .map(|id| &self.entries[id].transaction)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The first of the sender's pooled transactions carries its key, if
+        // none is stored.
+        let stored = state.stored_key(sender).or_else(|| {
+            queued
+                .first()
+                .and_then(|first| first.body.public_key.as_deref())
+        });
+        let key = key_is_supplied_exactly_when_none_is_stored(body, stored).map_err(auth)?;
+        key_hashes_to_sender(body, key).map_err(auth)?;
+        // What is left once its pooled transactions have paid, as the
+        // runtime would find it.
+        let pooled: u128 = queued
+            .iter()
+            .map(|queued| u128::from(queued.body.amount) + u128::from(queued.body.fee))
+            .sum();
+        let available = u128::from(state.balance(sender)).saturating_sub(pooled);
+        let needed = u128::from(body.amount) + u128::from(body.fee);
+        if needed > available {
+            return Err(PoolError::Invalid(TransactionError::Rejected(
+                Rejection::InsufficientBalance {
+                    needed,
+                    available: u64::try_from(available).unwrap_or(u64::MAX),
+                },
+            )));
+        }
+        Ok(())
     }
 
     /// Checks a transaction against `state`, the state after the best
@@ -181,13 +254,9 @@ impl TxPool {
             return Err(PoolError::AlreadyKnown);
         }
         let sender = transaction.body.sender;
-        let (mut scratch, expected) = self.state_for_sender(state, runtime, network, &sender);
-        if transaction.body.nonce != expected {
-            return Err(PoolError::NonceNotNext {
-                expected,
-                actual: transaction.body.nonce,
-            });
-        }
+        self.cheap_checks(&transaction, state, network)?;
+        let recipient = transaction.body.recipient;
+        let mut scratch = self.state_for_sender(state, runtime, network, &sender, &recipient);
         apply_transaction(
             &mut scratch,
             runtime,
