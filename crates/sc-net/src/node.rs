@@ -72,9 +72,9 @@ use crate::peers::{
 };
 use crate::pool::{PoolError, TxPool};
 use crate::protocol::{
-    AGENT, Handshake, MAX_BLOCKS_PER_REQUEST, MAX_GOSSIP_BYTES, MAX_HEADERS_PER_REQUEST,
-    MAX_PEERS_PER_RESPONSE, MAX_SHARES_PER_REQUEST, PROTOCOL_VERSION, Request, Response,
-    blocks_topic, shares_topic, sync_protocol, transactions_topic,
+    AGENT, Handshake, MAX_AGENT_BYTES, MAX_BLOCKS_PER_REQUEST, MAX_GOSSIP_BYTES,
+    MAX_HEADERS_PER_REQUEST, MAX_PEERS_PER_RESPONSE, MAX_SHARES_PER_REQUEST, PROTOCOL_VERSION,
+    Request, Response, blocks_topic, shares_topic, sync_protocol, transactions_topic,
 };
 use crate::traffic::{Kind, Meter, Traffic};
 use crate::transport::{TcpFromListenAddress, socket_address};
@@ -252,6 +252,9 @@ pub struct NodeStats {
     pub requests_sent: u64,
     /// Of those, requests to help with catching up.
     pub catch_up_requests: u64,
+    /// Answers that were not what their request asked for: refused whole,
+    /// before anything in them is looked at (DECISIONS.md, Q151).
+    pub unfit_answers: u64,
     /// Shares and blocks received in answers to requests.
     pub items_received: u64,
     /// Requests not sent because what they would ask for waits already in
@@ -441,8 +444,13 @@ enum Check {
     Item { item: Box<Item>, source: Source },
     /// The hash of one header of a batch.
     Header { batch: u64, index: usize },
-    /// A hash computed ahead of its share's turn.
-    Ahead { id: Hash256 },
+    /// A hash computed ahead of its share's turn, for a share `peer` sent
+    /// that claims `difficulty`.
+    Ahead {
+        id: Hash256,
+        peer: PeerId,
+        difficulty: u128,
+    },
 }
 
 /// A batch of headers whose hashes are being checked.
@@ -460,11 +468,38 @@ struct HeaderBatch {
 #[derive(Clone, Debug)]
 enum Pending {
     Handshake,
-    Headers,
+    Headers {
+        max: u16,
+    },
     Blocks(Vec<Hash256>),
     Shares(Vec<Hash256>),
-    ShareChain(Option<Hash256>),
+    /// `ahead`: whether the shares of the answer are hashed ahead of their
+    /// turn. Only for catch-up, not for a chain asked for because of
+    /// something sent by gossip (Q151).
+    ShareChain {
+        tip: Option<Hash256>,
+        max: u16,
+        ahead: bool,
+    },
     Peers,
+}
+
+impl Pending {
+    /// What a request waits for.
+    fn of(request: &Request) -> Pending {
+        match request {
+            Request::Handshake(_) => Pending::Handshake,
+            Request::Headers { max, .. } => Pending::Headers { max: *max },
+            Request::Blocks(ids) => Pending::Blocks(ids.clone()),
+            Request::Shares(ids) => Pending::Shares(ids.clone()),
+            Request::ShareChain { tip, max } => Pending::ShareChain {
+                tip: *tip,
+                max: *max,
+                ahead: tip.is_none(),
+            },
+            Request::Peers => Pending::Peers,
+        }
+    }
 }
 
 /// A request for headers unanswered this long holds back all others: sync
@@ -525,7 +560,13 @@ pub struct Node {
     claimed: Option<(u64, u64)>,
     silent: bool,
     withheld: Vec<ResponseChannel<Response>>,
+    /// For tests: what to answer a request for a share chain with, from
+    /// the tip asked for.
+    share_chain_answer: Option<ShareChainAnswer>,
 }
+
+/// How a test's peer answers a request for a share chain.
+type ShareChainAnswer = Box<dyn Fn(Option<Hash256>) -> Vec<Share> + Send>;
 
 impl Node {
     fn new(
@@ -690,6 +731,7 @@ impl Node {
             held: Vec::new(),
             claimed: None,
             silent: false,
+            share_chain_answer: None,
             withheld: Vec::new(),
         })
     }
@@ -962,6 +1004,17 @@ impl Node {
         self.silent = true;
     }
 
+    /// Answers every request for a share chain with what `answer` makes of
+    /// the tip asked for. For tests of peers that answer with what was not
+    /// asked for.
+    #[doc(hidden)]
+    pub fn answer_share_chains_with(
+        &mut self,
+        answer: impl Fn(Option<Hash256>) -> Vec<Share> + Send + 'static,
+    ) {
+        self.share_chain_answer = Some(Box::new(answer));
+    }
+
     /// Runs one tick now. For tests whose node ticks too seldom to matter.
     #[doc(hidden)]
     pub fn tick_now(&mut self) -> Result<(), NetError> {
@@ -1183,7 +1236,12 @@ impl Node {
         }
     }
 
-    fn send_request(&mut self, peer: PeerId, request: Request, pending: Pending) -> bool {
+    fn send_request(&mut self, peer: PeerId, request: Request) -> bool {
+        let pending = Pending::of(&request);
+        self.send_request_as(peer, request, pending)
+    }
+
+    fn send_request_as(&mut self, peer: PeerId, request: Request, pending: Pending) -> bool {
         let Some(state) = self.peers.get_mut(&peer) else {
             return false;
         };
@@ -1236,11 +1294,15 @@ impl Node {
                     .header_batches
                     .get(batch)
                     .is_some_and(|entry| entry.peer == peer),
-                Check::Ahead { .. } => false,
+                Check::Ahead { peer: sender, .. } => *sender == peer,
             })
             .map(|(ticket, _)| *ticket)
             .collect();
         self.workers.cancel(queued);
+        // What it sent and still waits is not asked of other peers: the
+        // parents it lacks may be made up (Q151).
+        self.waiting
+            .remove_where(|source| source.peer() == Some(peer));
         self.stats.bans += 1;
         self.peers_dirty = true;
         self.swarm.behaviour_mut().blocked.block_peer(peer);
@@ -1318,7 +1380,20 @@ impl Node {
             },
         };
         let job = match job {
-            Err(error) => return Ok(share_error_outcome(&error)),
+            Err(error) => {
+                let outcome = share_error_outcome(&error);
+                // An item sent by gossip that lacks something makes this
+                // node ask its sender, and an answer can bring up to 128
+                // shares to hash ahead. So it takes from the budget, once,
+                // when it first comes (Q151).
+                if matches!(outcome, Outcome::Missing(_))
+                    && matches!(source, Source::Gossip { .. })
+                    && !self.take_budget(source, now)
+                {
+                    return Ok(Outcome::Dropped);
+                }
+                return Ok(outcome);
+            }
             Ok(job) => job,
         };
         let Some(job) = job else {
@@ -1441,8 +1516,21 @@ impl Node {
                 }
             }
             Check::Header { batch, index } => self.on_header_hash(batch, index, done.result),
-            Check::Ahead { id } => {
+            Check::Ahead {
+                id,
+                peer,
+                difficulty,
+            } => {
                 self.hashing_ahead.remove(&id);
+                // A hash that misses the difficulty its share claims fails
+                // whatever comes before the share: its sender is banned,
+                // and the rest of what it sent is not hashed (Q151).
+                if let Some(Ok(computed)) = &done.result
+                    && !sc_pow::meets_difficulty(computed.hash(), difficulty)
+                {
+                    self.ban(peer);
+                    return Ok(());
+                }
                 if let Some(Ok(computed)) = done.result {
                     if self.verified_ahead.len() >= MAX_VERIFIED_AHEAD {
                         self.verified_ahead.clear();
@@ -1504,7 +1592,8 @@ impl Node {
             Outcome::Known | Outcome::Dropped | Outcome::Ignored | Outcome::Checking => false,
             Outcome::Missing(missing) => {
                 if let Some(peer) = source.peer() {
-                    self.fetch(missing, peer);
+                    let for_sync = matches!(source, Source::Sync { .. });
+                    self.fetch(missing, peer, for_sync);
                 }
                 self.keep_waiting(item, source, missing.id());
                 false
@@ -1540,7 +1629,7 @@ impl Node {
     /// already, is being checked, or waits itself. What waits is asked for
     /// by the end of its own chain of waiting items, and the tick asks again
     /// for it once it is dropped (Q147).
-    fn fetch(&mut self, missing: Missing, from: PeerId) {
+    fn fetch(&mut self, missing: Missing, from: PeerId, for_sync: bool) {
         let id = missing.id();
         if self.requested.contains(&id)
             || self.in_check.contains(&id)
@@ -1567,18 +1656,19 @@ impl Node {
         {
             return;
         }
-        let (request, pending) = match missing {
-            Missing::ShareChain(id) => (
-                Request::ShareChain {
-                    tip: Some(id),
-                    max: MAX_SHARES_PER_REQUEST,
-                },
-                Pending::ShareChain(Some(id)),
-            ),
-            Missing::Share(id) => (Request::Shares(vec![id]), Pending::Shares(vec![id])),
-            Missing::Block(id) => (Request::Blocks(vec![id]), Pending::Blocks(vec![id])),
+        let request = match missing {
+            Missing::ShareChain(id) => Request::ShareChain {
+                tip: Some(id),
+                max: MAX_SHARES_PER_REQUEST,
+            },
+            Missing::Share(id) => Request::Shares(vec![id]),
+            Missing::Block(id) => Request::Blocks(vec![id]),
         };
-        if self.send_request(from, request, pending) {
+        let mut pending = Pending::of(&request);
+        if let Pending::ShareChain { ahead, .. } = &mut pending {
+            *ahead = for_sync;
+        }
+        if self.send_request_as(from, request, pending) {
             self.requested.insert(id);
         }
     }
@@ -1634,25 +1724,43 @@ impl Node {
 
     /// Takes solicited items, oldest first, then tries waiting items again.
     fn take_solicited(&mut self, items: Vec<Item>, from: PeerId) -> Result<(), NetError> {
+        self.take_solicited_with(items, from, &[])
+    }
+
+    /// Takes a share chain that answers a request for catch-up, oldest
+    /// first. It links, so every share but the first has its parent in the
+    /// answer, and is hashed ahead (Q151).
+    fn take_solicited_chain(&mut self, shares: Vec<Share>, from: PeerId) -> Result<(), NetError> {
+        let ahead: Vec<Share> = shares.iter().skip(1).cloned().collect();
+        let items = shares.into_iter().map(Item::Share).collect();
+        self.take_solicited_with(items, from, &ahead)
+    }
+
+    fn take_solicited_with(
+        &mut self,
+        items: Vec<Item>,
+        from: PeerId,
+        ahead: &[Share],
+    ) -> Result<(), NetError> {
         let source = Source::Sync { peer: from };
         self.stats.items_received += items.len() as u64;
-        let mut shares = Vec::new();
         let mut added = Vec::new();
+        let mut waits = BTreeSet::new();
         for item in items {
-            if let Item::Share(share) = &item {
-                shares.push(share.clone());
-            }
             let outcome = self.process(&item, &source)?;
             let id = item.id();
+            if matches!(outcome, Outcome::Missing(_)) {
+                waits.insert(id);
+            }
             if self.judge(item, source.clone(), outcome) {
                 added.push(id);
             }
         }
-        // Shares that wait for their parents can still have their hashes
-        // computed now, on all the workers at once, when the block their
-        // candidate names is known: the key comes from that block.
-        for share in &shares {
-            self.hash_ahead(share);
+        // Only shares that wait for their parents: not one that failed.
+        for share in ahead {
+            if waits.contains(&share_id(&share.header)) {
+                self.hash_ahead(share, from);
+            }
         }
         for id in added {
             self.retry_for(id)?;
@@ -1660,10 +1768,18 @@ impl Node {
         Ok(())
     }
 
-    /// Computes a share's hash ahead of its turn, if the key is known.
-    fn hash_ahead(&mut self, share: &Share) {
+    /// Computes a share's hash ahead of its turn, if the key is known. A
+    /// share that waits for its parent can have its hash computed now, on
+    /// all the workers at once, when the block its candidate names is known:
+    /// the key comes from that block. Only a share whose parent came in the
+    /// same answer to a request for catch-up, and that claims at least a
+    /// quarter of the best share's difficulty, is hashed ahead: one that
+    /// claims less is still checked in its turn (Q151).
+    fn hash_ahead(&mut self, share: &Share, from: PeerId) {
         let id = share_id(&share.header);
-        if self.chain.shares().contains(&id)
+        let floor = self.chain.best_share().share().header.share_difficulty / 4;
+        if share.header.share_difficulty < floor
+            || self.chain.shares().contains(&id)
             || self.in_check.contains(&id)
             || self.hashing_ahead.contains(&id)
             || self.verified_ahead.contains_key(&id)
@@ -1676,7 +1792,11 @@ impl Node {
         self.hashing_ahead.insert(id);
         self.check_pow(
             PowJob::for_header(&share.header, prev_block.randomx_key),
-            Check::Ahead { id },
+            Check::Ahead {
+                id,
+                peer: from,
+                difficulty: share.header.share_difficulty,
+            },
         );
     }
 
@@ -1864,6 +1984,10 @@ impl Node {
                     .map(|share| share.share().clone())
                     .collect(),
             ),
+            Request::ShareChain { tip, .. } if self.share_chain_answer.is_some() => {
+                let answer = self.share_chain_answer.as_ref().expect("checked above");
+                Response::ShareChain(answer(tip))
+            }
             Request::ShareChain { tip, max } => {
                 let tip = tip.unwrap_or(*self.chain.best_share().id());
                 let genesis = *self.chain.shares().genesis_id();
@@ -1934,6 +2058,10 @@ impl Node {
     }
 
     fn on_handshake(&mut self, peer: PeerId, handshake: Handshake) {
+        if handshake.agent.len() > MAX_AGENT_BYTES {
+            self.offence(peer);
+            return;
+        }
         if !handshake.is_compatible(self.network) {
             tracing::info!(%peer, "disconnected: another network or protocol version");
             let _ = self.swarm.disconnect_peer_id(peer);
@@ -1973,6 +2101,18 @@ impl Node {
         if let Some(kind) = kind_of_response(&response) {
             self.traffic.received(kind, response.encoded_len());
         }
+        // An answer that is not what was asked is an offence, and nothing in
+        // it is looked at, let alone hashed (DECISIONS.md, Q151).
+        if !answer_fits(&pending, &response) {
+            self.stats.unfit_answers += 1;
+            self.clear_pending(&pending, peer);
+            if is_catch_up(&pending) {
+                self.no_help(peer);
+            }
+            self.offence(peer);
+            self.maybe_sync();
+            return Ok(());
+        }
         // A peer that doesn't help with catching up is left alone for a
         // while, and the first answer that brings something new ends that
         // (Q148).
@@ -1993,10 +2133,10 @@ impl Node {
                 _ => false,
             };
             let no_help = matches!(response, Response::Refused)
-                || (matches!(pending, Pending::Headers)
+                || (matches!(pending, Pending::Headers { .. })
                     && !brings_new
                     && self.claims_more_blocks(&peer))
-                || (matches!(pending, Pending::ShareChain(None))
+                || (matches!(pending, Pending::ShareChain { tip: None, .. })
                     && !brings_new
                     && self.claims_more_shares(&peer));
             if no_help {
@@ -2010,7 +2150,7 @@ impl Node {
             (Pending::Handshake, Response::Handshake(handshake)) => {
                 self.on_handshake(peer, handshake);
             }
-            (Pending::Headers, Response::Headers(headers)) => {
+            (Pending::Headers { .. }, Response::Headers(headers)) => {
                 self.on_headers(peer, headers);
             }
             (Pending::Blocks(_), Response::Blocks(blocks)) => {
@@ -2019,9 +2159,14 @@ impl Node {
             (Pending::Shares(_), Response::Shares(shares)) => {
                 self.take_solicited(shares.into_iter().map(Item::Share).collect(), peer)?;
             }
-            (Pending::ShareChain(_), Response::ShareChain(mut shares)) => {
+            (Pending::ShareChain { ahead, .. }, Response::ShareChain(mut shares)) => {
+                // Oldest first.
                 shares.reverse();
-                self.take_solicited(shares.into_iter().map(Item::Share).collect(), peer)?;
+                if ahead {
+                    self.take_solicited_chain(shares, peer)?;
+                } else {
+                    self.take_solicited(shares.into_iter().map(Item::Share).collect(), peer)?;
+                }
             }
             (Pending::Peers, Response::Peers(addresses)) => {
                 for address in addresses.iter().take(MAX_PEERS_PER_RESPONSE) {
@@ -2049,7 +2194,7 @@ impl Node {
                     self.requested.remove(id);
                 }
             }
-            Pending::ShareChain(tip) => {
+            Pending::ShareChain { tip, .. } => {
                 if let Some(tip) = tip {
                     self.requested.remove(tip);
                 }
@@ -2057,7 +2202,7 @@ impl Node {
                     self.share_chain_from = None;
                 }
             }
-            Pending::Headers => {
+            Pending::Headers { .. } => {
                 if self.headers_from == Some(peer) {
                     self.headers_from = None;
                 }
@@ -2095,15 +2240,21 @@ impl Node {
             {
                 self.no_help(peer);
             }
+            // An answer too large for its kind, or that does not decode, is
+            // not what was asked: an offence (Q151).
+            if matches!(error, OutboundFailure::Io(io) if io.kind() == std::io::ErrorKind::InvalidData)
+            {
+                self.stats.unfit_answers += 1;
+                if is_catch_up(&pending) {
+                    self.no_help(peer);
+                }
+                self.offence(peer);
+            }
             self.clear_pending(&pending, peer);
         }
     }
 
     fn on_headers(&mut self, peer: PeerId, headers: Vec<Share>) {
-        if headers.len() > usize::from(MAX_HEADERS_PER_REQUEST) {
-            self.offence(peer);
-            return;
-        }
         match check_headers_before_pow(&self.chain, &headers) {
             Ok(jobs) if jobs.is_empty() => {}
             Ok(jobs) => {
@@ -2181,11 +2332,7 @@ impl Node {
         }
         for chunk in wanted.chunks(MAX_BLOCKS_PER_REQUEST) {
             let chunk = chunk.to_vec();
-            if self.send_request(
-                entry.peer,
-                Request::Blocks(chunk.clone()),
-                Pending::Blocks(chunk.clone()),
-            ) {
+            if self.send_request(entry.peer, Request::Blocks(chunk.clone())) {
                 self.requested.extend(chunk);
             }
         }
@@ -2228,7 +2375,7 @@ impl Node {
                     locator: locator(&self.chain),
                     max: MAX_HEADERS_PER_REQUEST,
                 };
-                if self.send_request(peer, request, Pending::Headers) {
+                if self.send_request(peer, request) {
                     self.headers_from = Some(peer);
                 }
                 return;
@@ -2256,7 +2403,7 @@ impl Node {
                     tip: None,
                     max: MAX_SHARES_PER_REQUEST,
                 };
-                if self.send_request(peer, request, Pending::ShareChain(None)) {
+                if self.send_request(peer, request) {
                     self.share_chain_from = Some(peer);
                 }
             }
@@ -2289,7 +2436,7 @@ impl Node {
                 tip: None,
                 max: RECENT_SHARES,
             };
-            if self.send_request(peer, request, Pending::ShareChain(None)) {
+            if self.send_request(peer, request) {
                 self.share_chain_from = Some(peer);
             }
         }
@@ -2344,7 +2491,7 @@ impl Node {
         state.meter = meter;
         self.peers.insert(peer, state);
         let handshake = self.our_handshake();
-        self.send_request(peer, Request::Handshake(handshake), Pending::Handshake);
+        self.send_request(peer, Request::Handshake(handshake));
     }
 
     fn on_connection_closed(&mut self, peer: PeerId, connection: ConnectionId) {
@@ -2389,6 +2536,15 @@ impl Node {
                 self.clear_pending(&pending, peer);
             }
         }
+        // Hashes it asked this node to compute ahead are not worth it any
+        // more: a share that waits is hashed when its turn comes (Q151).
+        let ahead: Vec<u64> = self
+            .checks
+            .iter()
+            .filter(|(_, check)| matches!(check, Check::Ahead { peer: from, .. } if *from == peer))
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        self.workers.cancel(ahead);
     }
 
     /// Whether an address belongs to this node or to a connected peer.
@@ -2455,11 +2611,7 @@ impl Node {
                 let handshake = self.our_handshake();
                 let peers: Vec<PeerId> = self.peers.keys().copied().collect();
                 for peer in peers {
-                    self.send_request(
-                        peer,
-                        Request::Handshake(handshake.clone()),
-                        Pending::Handshake,
-                    );
+                    self.send_request(peer, Request::Handshake(handshake.clone()));
                 }
             }
 
@@ -2470,7 +2622,7 @@ impl Node {
             {
                 let index = (self.ticks / 10) as usize % self.peers.len();
                 if let Some(peer) = self.peers.keys().nth(index).copied() {
-                    self.send_request(peer, Request::Peers, Pending::Peers);
+                    self.send_request(peer, Request::Peers);
                 }
             }
         }
@@ -2503,16 +2655,18 @@ impl Node {
 
         // Ask again for whatever waiting items still lack. Only the ends of
         // chains of waiting items ask: `fetch` skips what waits itself.
-        let needs: Vec<(Missing, PeerId)> = self
+        let needs: Vec<(Missing, PeerId, bool)> = self
             .waiting
             .iter()
             .filter_map(|entry| {
                 let peer = self.whom_to_ask(&entry.source, entry.item.share_height())?;
-                self.missing_for(&entry.item).map(|missing| (missing, peer))
+                let for_sync = matches!(entry.source, Source::Sync { .. });
+                self.missing_for(&entry.item)
+                    .map(|missing| (missing, peer, for_sync))
             })
             .collect();
-        for (missing, from) in needs {
-            self.fetch(missing, from);
+        for (missing, from, for_sync) in needs {
+            self.fetch(missing, from, for_sync);
         }
         self.retry_waiting()?;
         // Sync asks one peer for headers at a time. One that leaves the
@@ -2520,7 +2674,7 @@ impl Node {
         if let Some(peer) = self.headers_from {
             let late = self.requests.iter().any(|(id, (to, pending))| {
                 *to == peer
-                    && matches!(pending, Pending::Headers)
+                    && matches!(pending, Pending::Headers { .. })
                     && self
                         .asked_at
                         .get(id)
@@ -2757,6 +2911,61 @@ async fn until(time: Option<std::time::Instant>) {
     }
 }
 
+/// Whether an answer is what its request asked for (DECISIONS.md, Q151):
+/// - the right kind, or a refusal;
+/// - blocks and shares that were asked for, each once, and no more of them
+///   than were asked for;
+/// - a share chain of at most the shares asked for, that starts at the tip
+///   asked for and links, each share the child of the next;
+/// - at most the headers asked for, and at most [`MAX_PEERS_PER_RESPONSE`]
+///   addresses;
+/// - a handshake whose agent is at most [`MAX_AGENT_BYTES`] long.
+fn answer_fits(pending: &Pending, response: &Response) -> bool {
+    fn asked_once(asked: &[Hash256], given: impl Iterator<Item = Hash256>) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        given
+            .into_iter()
+            .all(|id| asked.contains(&id) && seen.insert(id))
+    }
+    match (pending, response) {
+        (_, Response::Refused) => true,
+        (Pending::Handshake, Response::Handshake(handshake)) => {
+            handshake.agent.len() <= MAX_AGENT_BYTES
+        }
+        (Pending::Headers { max }, Response::Headers(headers)) => {
+            headers.len() <= usize::from((*max).min(MAX_HEADERS_PER_REQUEST))
+        }
+        (Pending::Blocks(ids), Response::Blocks(blocks)) => {
+            blocks.len() <= ids.len()
+                && asked_once(
+                    ids,
+                    blocks.iter().map(|block| share_id(&block.share_header)),
+                )
+        }
+        (Pending::Shares(ids), Response::Shares(shares)) => {
+            shares.len() <= ids.len()
+                && asked_once(ids, shares.iter().map(|share| share_id(&share.header)))
+        }
+        (Pending::ShareChain { tip, max, .. }, Response::ShareChain(shares)) => {
+            if shares.len() > usize::from((*max).min(MAX_SHARES_PER_REQUEST)) {
+                return false;
+            }
+            let starts_at_tip = match (tip, shares.first()) {
+                (Some(tip), Some(first)) => share_id(&first.header) == *tip,
+                _ => true,
+            };
+            starts_at_tip
+                && shares.windows(2).all(|pair| {
+                    pair[0].header.prev_share == share_id(&pair[1].header)
+                        && pair[1].header.share_height.checked_add(1)
+                            == Some(pair[0].header.share_height)
+                })
+        }
+        (Pending::Peers, Response::Peers(addresses)) => addresses.len() <= MAX_PEERS_PER_RESPONSE,
+        _ => false,
+    }
+}
+
 /// What a share error means for the item that caused it.
 fn share_error_outcome(error: &ShareError) -> Outcome {
     match error {
@@ -2842,7 +3051,7 @@ fn kind_of_request(request: &Request) -> Option<Kind> {
 /// and peer lists.
 fn is_catch_up(pending: &Pending) -> bool {
     match pending {
-        Pending::Headers | Pending::ShareChain(_) => true,
+        Pending::Headers { .. } | Pending::ShareChain { .. } => true,
         Pending::Blocks(ids) | Pending::Shares(ids) => ids.len() > 1,
         Pending::Handshake | Pending::Peers => false,
     }
@@ -3075,6 +3284,144 @@ impl Drop for NodeHandle {
 
 #[cfg(test)]
 mod tests {
+    mod answers {
+        use sc_primitives::{Address, BlockCandidate, Hash256, Share, ShareHeader, Uncles};
+
+        use super::super::{Pending, Response, answer_fits, share_id};
+        use crate::protocol::Handshake;
+
+        fn share(height: u64, parent: Hash256) -> Share {
+            Share {
+                header: ShareHeader {
+                    version: 1,
+                    chain_id: 2,
+                    share_height: height,
+                    prev_share: parent,
+                    uncles: Uncles::new(Vec::new()).unwrap(),
+                    miner: Address {
+                        scheme_id: 3,
+                        key_hash: [0; 32],
+                    },
+                    share_difficulty: 1,
+                    timestamp: 0,
+                    block_commitment: Hash256::ZERO,
+                    nonce: height,
+                },
+                candidate: BlockCandidate {
+                    height: 1,
+                    prev_block: Hash256::ZERO,
+                    tx_root: Hash256::ZERO,
+                    state_root: Hash256::ZERO,
+                    block_difficulty: 1,
+                },
+            }
+        }
+
+        /// A chain of `count` shares that link, newest first.
+        fn chain(count: u64) -> Vec<Share> {
+            let mut parent = Hash256::ZERO;
+            let mut shares = Vec::new();
+            for height in 1..=count {
+                let next = share(height, parent);
+                parent = share_id(&next.header);
+                shares.push(next);
+            }
+            shares.reverse();
+            shares
+        }
+
+        fn id(share: &Share) -> Hash256 {
+            share_id(&share.header)
+        }
+
+        #[test]
+        fn a_share_chain_must_start_at_the_tip_and_link() {
+            let shares = chain(10);
+            let tip = id(&shares[0]);
+            let asked = |tip, max| Pending::ShareChain {
+                tip,
+                max,
+                ahead: true,
+            };
+            let fits = |pending: &Pending, shares: &[Share]| {
+                answer_fits(pending, &Response::ShareChain(shares.to_vec()))
+            };
+            assert!(fits(&asked(Some(tip), 128), &shares));
+            assert!(fits(&asked(None, 128), &shares));
+            assert!(fits(&asked(Some(tip), 128), &[]));
+            // Another tip.
+            assert!(!fits(&asked(Some(id(&shares[1])), 128), &shares));
+            // More than asked.
+            assert!(!fits(&asked(Some(tip), 9), &shares));
+            // A gap.
+            let mut gap = shares.clone();
+            gap.remove(4);
+            assert!(!fits(&asked(Some(tip), 128), &gap));
+            // Oldest first.
+            let mut reversed = shares.clone();
+            reversed.reverse();
+            assert!(!fits(&asked(None, 128), &reversed));
+            // A link whose height does not step by one.
+            let mut wrong = chain(2);
+            wrong[1].header.share_height = 7;
+            wrong[0].header.prev_share = id(&wrong[1]);
+            assert!(!fits(&asked(None, 128), &wrong));
+        }
+
+        #[test]
+        fn shares_and_blocks_must_be_the_ones_asked_for_each_once() {
+            let shares = chain(3);
+            let ids: Vec<Hash256> = shares.iter().map(id).collect();
+            let fits = |asked: &[Hash256], given: &[Share]| {
+                answer_fits(
+                    &Pending::Shares(asked.to_vec()),
+                    &Response::Shares(given.to_vec()),
+                )
+            };
+            assert!(fits(&ids, &shares));
+            assert!(fits(&ids, &shares[..1]));
+            assert!(fits(&ids, &[]));
+            assert!(!fits(&ids[..2], &shares));
+            assert!(!fits(&ids, &[shares[0].clone(), shares[0].clone()]));
+            assert!(!fits(&ids[1..], &shares[..1]));
+            assert!(!answer_fits(
+                &Pending::Blocks(ids.clone()),
+                &Response::Shares(shares.clone())
+            ));
+        }
+
+        #[test]
+        fn lists_are_no_longer_than_asked_and_kinds_must_match() {
+            let headers = |count| Response::Headers(chain(count));
+            assert!(answer_fits(&Pending::Headers { max: 64 }, &headers(64)));
+            assert!(!answer_fits(&Pending::Headers { max: 64 }, &headers(65)));
+            assert!(!answer_fits(&Pending::Headers { max: 8 }, &headers(9)));
+            let peers = |count| Response::Peers(vec![String::new(); count]);
+            assert!(answer_fits(&Pending::Peers, &peers(32)));
+            assert!(!answer_fits(&Pending::Peers, &peers(33)));
+            assert!(!answer_fits(&Pending::Peers, &headers(1)));
+            assert!(answer_fits(&Pending::Peers, &Response::Refused));
+            let handshake = |agent: &str| {
+                Response::Handshake(Handshake {
+                    protocol_version: 1,
+                    chain_id: 2,
+                    agent: agent.to_owned(),
+                    best_block_height: 0,
+                    best_share_height: 0,
+                    listen_port: 0,
+                })
+            };
+            assert!(answer_fits(
+                &Pending::Handshake,
+                &handshake(&"a".repeat(64))
+            ));
+            assert!(!answer_fits(
+                &Pending::Handshake,
+                &handshake(&"a".repeat(65))
+            ));
+        }
+    }
+
     use sc_chain::transaction_rules::AuthError;
 
     use super::is_wrong_in_every_state;

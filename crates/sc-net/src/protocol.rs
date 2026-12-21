@@ -46,6 +46,39 @@ pub const MAX_SHARES_PER_REQUEST: u16 = 128;
 /// The most addresses one peer list response carries.
 pub const MAX_PEERS_PER_RESPONSE: usize = 32;
 
+/// The longest `agent` a handshake may carry (DECISIONS.md, Q151).
+pub const MAX_AGENT_BYTES: usize = 64;
+
+/// At least the size of the largest share: one with three uncles. A test
+/// checks it.
+pub const MAX_SHARE_BYTES: usize = 512;
+
+/// The longest address text in a peer list.
+pub const MAX_ADDRESS_BYTES: usize = 256;
+
+/// The largest answer of each kind, by the first byte of its encoding, which
+/// names the kind (Q151). Before Q151 any answer could be as large as eight
+/// whole blocks.
+pub fn max_response_bytes(kind: u8) -> usize {
+    // The kind's byte, and the length of a list.
+    const HEAD: usize = 1 + 4;
+    match kind {
+        // A handshake: numbers and the agent, with room to spare.
+        0 => 1_024,
+        // Headers.
+        1 => HEAD + usize::from(MAX_HEADERS_PER_REQUEST) * MAX_SHARE_BYTES,
+        // Blocks.
+        2 => MAX_RESPONSE_BYTES,
+        // Shares, and a share chain.
+        3 | 4 => HEAD + usize::from(MAX_SHARES_PER_REQUEST) * MAX_SHARE_BYTES,
+        // A peer list.
+        5 => HEAD + MAX_PEERS_PER_RESPONSE * (4 + MAX_ADDRESS_BYTES),
+        // A refusal.
+        6 => 1,
+        _ => 0,
+    }
+}
+
 /// The first message on every connection, in both directions. The node that
 /// dials sends it as a request, and the other answers with its own.
 ///

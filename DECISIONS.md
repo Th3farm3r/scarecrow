@@ -2086,7 +2086,9 @@ worker however many there are. Defaults:
   sync, not twice as Q74 described.
 - A hash computed ahead is computed before the cheap rules run on its share.
   Only shares and headers the node asked for are hashed ahead, so a peer can
-  cause at most one request's worth.
+  cause at most one request's worth. (This was not so: nothing checked that
+  an answer was what was asked. Q151 makes it so, and narrows what is hashed
+  ahead.)
 - No new sync request goes out while hashes from the last one are still
   being checked, so that a slow machine is not sent the same shares again.
 
@@ -3070,3 +3072,70 @@ Tested:
 On rc.4's code the uncle is pruned, and the side block is refused with
 `Weights(ShareUnknown)`.
 
+### Q151. Answers are checked against their requests (2026-12-21)
+
+The audit of rc.4 (network F1 and F15) found that an answer to a request was
+taken whatever it held. Only a batch of headers was counted. A peer asked for
+a share chain could answer with about 31,800 shares of its own making, and
+each one that named a known block was hashed ahead: about 380 seconds of one
+core, with no budget, no offence and no ban. Any answer could be 8.45 MB,
+even a handshake or a peer list. Q89 said only what was asked for is hashed
+ahead; nothing made it so.
+
+- **An answer must be what was asked** (`answer_fits`): the kind asked for,
+  or a refusal; blocks and shares that were asked for, each once, and no
+  more of them than asked; at most the headers asked for; at most 32 peer
+  addresses; a handshake whose `agent` is at most 64 bytes; and a share
+  chain of at most the shares asked for that starts at the tip asked for and
+  links, each share the child of the next, one height lower. An answer that
+  is not is refused whole before anything in it is looked at, and is an
+  offence. A request for catch-up that it answered counts as no help (Q148).
+- **Each kind of answer has a size limit**, read from its first byte before
+  the rest: a handshake 1 kB; headers 64, and shares 128, of up to 512 bytes
+  each (a share with three uncles is about 330); 32 addresses of up to 256
+  bytes; a refusal 1 byte; blocks as before. An answer over its limit is not
+  read, and is an offence like one that does not decode. A handshake sent as
+  a request with a longer `agent` is an offence too, and is not kept.
+- **What is hashed ahead:**
+  - only the shares of a share chain asked for to catch up: the newest
+    shares of a peer that is ahead, or the parents of shares that came that
+    way. A chain asked for because of a share sent by gossip is not: each
+    such share takes from its sender's budget (Q58) when it first comes, and
+    its chain is checked in turn, one share after another, so a peer that
+    makes chains up gets nothing hashed;
+  - only shares whose parent came in the same answer, and that wait for it:
+    not one that failed its other checks;
+  - only shares that claim at least a quarter of the best share's
+    difficulty. One that claims less is still checked in its turn: this only
+    keeps made-up shares with almost no work from being hashed ahead.
+- **A hash computed ahead that misses the difficulty its share claims** fails
+  whatever comes before that share, so its sender is banned. A peer's hashes
+  still queued to be computed ahead are cancelled when it is banned or
+  leaves, and what it sent that still waits is dropped when it is banned, so
+  other peers are not asked for parents it made up.
+
+What the rest costs: a peer that is ahead, or claims to be, can still make
+the node hash one answer, 127 shares, before the first hash comes back and
+it is banned. With RandomX most of those are still queued then, and are
+cancelled. Claiming to be ahead with nothing behind it is group 9's work
+(A10, the `is_syncing` liar).
+
+Tested:
+- A peer gossips one share whose parent nobody holds. Asked for that parent's
+  chain, it answers with 20,000 shares, and in a second test with 100, that
+  are not that chain. Nothing is hashed, and it is an offence.
+- A peer gossips 100 shares whose parents nobody holds, and answers each
+  request with a made-up chain of 128 that does start at the tip asked for
+  and links. Nothing is hashed.
+- A peer claims to be 1,280 shares ahead, and answers every request with a
+  made-up chain from the tip asked for, with no work. It is banned at its
+  first hash, at most one answer is hashed, and none of what it sent still
+  waits.
+- A handshake answer with a 100 kB `agent`, 100,000 peer addresses, and a
+  share chain of 200, are each refused by the codec. Unit tests check the
+  first byte of each kind, and what `answer_fits` takes and refuses.
+
+On rc.4's code: 100 junk shares, 100 hashes and no offence; 20,000, 75,463
+hashes and no offence; 100 made-up chains by gossip, 5,760 hashes; the peer
+that claims to be ahead is never banned; and all three large answers are
+read.
