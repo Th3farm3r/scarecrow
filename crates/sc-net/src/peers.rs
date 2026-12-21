@@ -906,15 +906,16 @@ mod tests {
             assert!(book.learn(&at(&format!("/ip4/192.0.2.{host}/tcp/1")), None));
         }
         assert!(!book.learn(&at("/ip4/192.0.2.100/tcp/1"), None));
-        // Sixty-four from one source's group, here IPv6 /32s of their own.
+        // Sixty-four from one source's group, here IPv6 /32s of their own, in the
+        // documentation range 3fff::/20.
         // A peer in the same /16 as the first source.
         let other: IpAddr = "198.51.100.8".parse().unwrap();
         for net in 0..62u16 {
-            let address = at(&format!("/ip6/2001:{net:x}::1/tcp/1"));
+            let address = at(&format!("/ip6/3fff:{net:x}::1/tcp/1"));
             assert!(book.learn(&address, Some(other)), "{net}");
         }
-        assert!(!book.learn(&at("/ip6/2001:ff::1/tcp/1"), Some(other)));
-        assert!(book.learn(&at("/ip6/2001:ff::1/tcp/1"), None));
+        assert!(!book.learn(&at("/ip6/3fff:ff::1/tcp/1"), Some(other)));
+        assert!(book.learn(&at("/ip6/3fff:ff::1/tcp/1"), None));
     }
 
     #[test]

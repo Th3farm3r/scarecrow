@@ -43,6 +43,18 @@ LC_ALL=C grep -aoE '(^|[^0-9.])([0-9]{1,3}\.){3}[0-9]{1,3}($|[^0-9.])' "$work/hi
     | grep -vxE '51\.222\.73\.158|107\.175\.213\.57' >"$work/found" || true
 report "IP addresses"
 
+# IPv6 addresses of machines: not loopback, nor the documentation ranges (Q166).
+LC_ALL=C grep -aoE '([0-9A-Fa-f]{1,4}:){1,7}:?([0-9A-Fa-f]{1,4}:?){0,7}' "$work/history" \
+    | python3 -I ci/anonymity.py ipv6 >"$work/found" || true
+report "IPv6 addresses"
+
+# Pictures with metadata, in every commit (Q166).
+if ! python3 -I ci/anonymity.py pictures --history >"$work/pictures"; then
+    echo "Pictures with metadata:"
+    cat "$work/pictures"
+    status=1
+fi
+
 LC_ALL=C grep -aiE '^ *(co-authored-by|signed-off-by|[a-z]+-session):' "$work/history" \
     >"$work/found" || true
 report "Trailers"

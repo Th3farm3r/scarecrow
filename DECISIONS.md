@@ -3714,3 +3714,23 @@ apps' Q96 does the same for the website and the wallet.
 - `ci/check-figures.sh`, in the whole check, looks for the memory figure as
   it was once said wrongly, and for a ruling at the top of each of those five
   entries.
+
+### Q166. Pictures without metadata, and no machine's IPv6 address (2026-12-21)
+
+Audit item 24, the two additions the designer asked for (to-agent/0090).
+
+- **Pictures:** `ci/anonymity.py pictures` reads every tracked picture, and
+  in the history scan every picture in any commit, and refuses one with
+  metadata, whatever it holds: in PNG the text, EXIF and time chunks, in JPEG
+  EXIF, XMP, IPTC and comments, PNG icons inside an ICO, GIF comments and XMP,
+  WebP EXIF and XMP, SVG metadata, and any TIFF. A place or a camera's serial
+  can be in any of them, and a picture of ours needs none.
+- **IPv6:** the history scan looks for IPv6 addresses as it does for IPv4. It
+  refuses global, unique local and link-local ones (the last may hold a
+  network card's serial), and leaves loopback and the documentation ranges
+  (`2001:db8::/32`, `3fff::/20`). A test of the peer book used `2001:ff::1`, a made-up address outside them; it now uses `3fff:ff::1`, and the scan leaves the old one, which stays in the history.
+- The pre-push hook is not needed: the push scripts scan a fresh clone.
+- `ci/check-anonymity-cases.sh` has six cases more: a clean picture, one
+  with an author, a JPEG with EXIF, a picture removed but still in the
+  history, a machine's IPv6 address, and documentation and loopback ones. On
+  rc.4's scripts the four that must fail all passed.

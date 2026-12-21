@@ -64,6 +64,13 @@ for tag in $(git for-each-ref refs/tags --format='%(objecttype) %(refname:short)
     fi
 done
 
+# Pictures with metadata: a place, a camera's serial, an author (Q166).
+python3 -I ci/anonymity.py pictures >/dev/null || {
+    echo "Pictures with metadata:"
+    python3 -I ci/anonymity.py pictures
+    status=1
+}
+
 ci/scan-history.sh || status=1
 
 [ "$status" -eq 0 ] && echo "ok"
