@@ -3734,3 +3734,13 @@ Audit item 24, the two additions the designer asked for (to-agent/0090).
   with an author, a JPEG with EXIF, a picture removed but still in the
   history, a machine's IPv6 address, and documentation and loopback ones. On
   rc.4's scripts the four that must fail all passed.
+
+### Q167. A release built ahead passes its start check by waiting (2026-12-21)
+
+`ci/check-release-starts.sh` starts the Windows release's node and mines with
+it for a moment. Before its network's start, a release computes nothing
+until 59 s before the genesis time (Q145), so a release built ahead, as each
+candidate is, failed the check, and Q163 keeps files only from green runs.
+Now, if the node says it waits, the check holds it to the genesis time it was
+built with, 59 s before, stops it and passes. After the start it must compute
+hashes, as before. The checks of RandomX's JIT and of memory are unchanged.

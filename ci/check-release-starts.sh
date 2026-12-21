@@ -40,6 +40,17 @@ for _ in $(seq 120); do
 done
 cat "$work/status"
 grep -q '"mining":true' "$work/status"
+# Built ahead of its network's start, a release must wait for it and compute
+# nothing until a minute before (Q145): that is what it should do then. It
+# waits for the genesis time it was built with, or this fails.
+begins=$(sed -n 's/.*"begins_at":\([0-9][0-9]*\).*/\1/p' "$work/status")
+if [ -n "$begins" ] && [ "$begins" -gt "$(date +%s)" ]; then
+    genesis=$(sed -n 's/^pub const GENESIS_TIMESTAMP: u64 = \([0-9_]*\);/\1/p' crates/sc-primitives/src/constants.rs | tr -d _)
+    [ "$begins" -eq $((genesis - 59)) ] || { echo "it waits until $begins, not 59 s before the genesis, $genesis"; exit 1; }
+    ask stop_mining '[]' | grep -q '"mining":false'
+    echo "The release's node starts, and waits to mine until 59 s before its network's start, as it should before then."
+    exit 0
+fi
 # Not "! grep": set -e lets a negated command fail without stopping.
 if grep -q '"hash_rate":0' "$work/status"; then
     echo "The release's node computes no hashes."
