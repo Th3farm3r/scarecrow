@@ -104,6 +104,9 @@ jobs:
       - name: Double-click the terminal programs
         shell: pwsh
         run: ci/try-double-click.ps1 (Get-Item "$env:RUNNER_TEMP\first\*.zip").FullName "$env:RUNNER_TEMP\pictures"
+      - name: Check a signature as the download page says, in Windows PowerShell 5.1
+        shell: powershell
+        run: ci/try-verify.ps1 (Get-Item "$env:RUNNER_TEMP\first\*.zip").FullName
       - name: Keep the pictures
         if: always()
         uses: actions/upload-artifact@v4
