@@ -898,6 +898,8 @@ alternative is to depend on a crate for it.
 
 ### Q46. The genesis constants (milestone 4)
 
+> Ruling: the timestamp and note change with each release candidate, on its own branch, and `main` carries the newest one's (Q95). The ID below no longer exists in the code. The rest stands.
+
 The specification says the genesis timestamp and note are constants and does
 not give them. It gives the genesis share no proof of work and no weight.
 
@@ -1657,6 +1659,8 @@ seven stand by R33. The text of each is kept as it was logged.
 
 ### Q96. RPC conventions (milestone 7, 2026-12-15)
 
+> Ruling: changed by R32. Amounts in the RPC are decimal strings of wisps, not JSON numbers.
+
 The specification names the methods but not their form. Defaults:
 
 - JSON-RPC 2.0, over HTTP and WebSocket on one port. The default port is
@@ -1711,6 +1715,8 @@ Defaults:
   the connection stays open. It can call `get_info` to catch up.
 
 ### Q99. The RPC addresses (milestone 7, 2026-12-15)
+
+> Ruling: changed by R32. A `--rpc-bind` that is not loopback is refused, not warned about.
 
 Defaults:
 
@@ -1770,6 +1776,8 @@ The phrase is never written to disk. Defaults:
   An empty passphrase is refused.
 
 ### Q102. How the CLI sends and reports (milestone 7, 2026-12-15)
+
+> Ruling: changed by R32. `get_account` also returns the next nonce counting the pool's transactions, and the CLI uses it, so several sends from one address can wait in the pool together.
 
 Defaults:
 
@@ -2300,6 +2308,8 @@ shares, which are kept as well.
 Each question states the default in force.
 
 ### Q95. The public network's start time and genesis note (milestone 7, 2026-12-15)
+
+> Ruling: to-agent/0023 takes the Bitcoin block at T minus 24 hours, not one hour before T, because the wallet is built with it. The strawpaper says the same. Each release candidate sets the timestamp and the note on its own branch; `main` has rc.4's. The test network's come with its start.
 
 Revision 12 names the seeds and how the rest is chosen: the start time T is
 announced at least three days ahead, once the dress rehearsal passes, and the
@@ -3688,3 +3698,19 @@ on rc.4 with the new cases, it missed 9 of 14.
 Not in this item: IPv6 addresses, metadata inside pictures, and a hook
 before each push. The agent's push scripts already scan a fresh clone with
 the private words before they push.
+
+### Q165. Texts for people say what the code does (2026-12-21)
+
+Audit item 26, ruled in to-agent/0082 (the gaps audit's F7 and F10). The
+apps' Q96 does the same for the website and the wallet.
+
+- **The miner needs about 2.5 GB of free memory,** which is
+  `MINING_MEMORY`, 2,400 MiB. The README said about 2 GB, and the guide to
+  running a node said 2 GB more.
+- **Replaced decisions say so.** Q46, Q95, Q96, Q99 and Q102 now begin with
+  the ruling that replaced them, as other replaced entries do. Q95 names the
+  same Bitcoin block as the strawpaper: the one at T minus 24 hours
+  (to-agent/0023).
+- `ci/check-figures.sh`, in the whole check, looks for the memory figure as
+  it was once said wrongly, and for a ruling at the top of each of those five
+  entries.

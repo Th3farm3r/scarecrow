@@ -137,7 +137,7 @@ and logs to standard error.
 scarecrowd --mine --address <address> [--threads <n>] [--mine-alone]
 ```
 
-The miner uses RandomX's fast mode, which needs about 2 GB of memory, and by
+The miner uses RandomX's fast mode, which needs about 2.5 GB of free memory, and by
 default half the cores. The node does not start if the machine has less
 memory free, or fewer cores than `--threads`, as `start_mining` refuses
 then. Rewards go to `--address`, which must be an address

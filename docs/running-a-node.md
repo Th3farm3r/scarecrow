@@ -6,7 +6,7 @@ needed to try a node: for that, start `scarecrowd` in a terminal.
 ## What it needs
 
 - x86-64 Linux with systemd, 2 GB of memory and 2 processor cores. Mining
-  needs 2 GB of memory more.
+  needs about 2.5 GB of free memory more.
 - A clock that is right. A node refuses shares and blocks too far from its
   own time.
 - TCP port 28280 open to the internet, if other nodes are to reach it. A node

@@ -48,6 +48,9 @@ step "Anonymity"
 ci/check-anonymity.sh
 sh ci/check-anonymity-cases.sh
 
+step "Texts for people: the figures match the code"
+sh ci/check-figures.sh
+
 step "Licences, sources and bans ($(cargo deny --version))"
 cargo deny check bans licenses sources
 
