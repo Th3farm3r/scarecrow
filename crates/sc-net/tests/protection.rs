@@ -422,7 +422,12 @@ fn a_banned_peer_cannot_return_from_the_same_address_under_a_new_peer_id() {
         !net.call(0, |node| node.connected_peers())
             .contains(&again_id)
     );
-    assert!(net.call(again, |node| node.connected_peers()).is_empty());
+    // The connection is made, then closed when the node sees whose it is
+    // (`on_connected`). The returning node learns of the close a moment
+    // later, longer on a busy machine, so this waits for it.
+    wait_until(30, "the returning node to be left alone", || {
+        net.call(again, |node| node.connected_peers()).is_empty()
+    });
 
     // A node on loopback is not refused: the ban is on the address.
     let mut honest_config = local_config(Vec::new());
