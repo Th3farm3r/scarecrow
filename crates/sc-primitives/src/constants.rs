@@ -40,11 +40,11 @@ pub const SHARE_VERSION: u8 = 1;
 
 // --- Genesis ------------------------------------------------------------
 
-/// Timestamp of the genesis block: 2026-12-17 22:00:00 UTC.
-pub const GENESIS_TIMESTAMP: u64 = 1_797_544_800;
+/// Timestamp of the genesis block: 2026-12-22 02:00:00 UTC.
+pub const GENESIS_TIMESTAMP: u64 = 1_797_904_800;
 /// The genesis note. The genesis candidate's `prev_block` is its SHA3-256
 /// hash.
-pub const GENESIS_NOTE: &[u8] = b"Scarecrow final rehearsal. This is not the test network. Bitcoin 980575 000000000000000000002310a4a82122db275b88189fc354141ef8972e34cd7c.";
+pub const GENESIS_NOTE: &[u8] = b"Scarecrow rehearsal of 0.1.0-rc.5. This is not the test network. Bitcoin 981095 00000000000000000000cfa1b9d18e70c65ff346e491540ab2425a4869f3f9f6.";
 
 // --- Timing -------------------------------------------------------------
 

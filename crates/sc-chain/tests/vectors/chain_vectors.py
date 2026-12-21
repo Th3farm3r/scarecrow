@@ -13,8 +13,8 @@ u64 = lambda n: n.to_bytes(8, "little")
 u128 = lambda n: n.to_bytes(16, "little")
 
 # --- Genesis ---------------------------------------------------------------------
-GENESIS_TIMESTAMP = 1797544800  # 2026-12-17 22:00:00 UTC
-GENESIS_NOTE = b"Scarecrow final rehearsal. This is not the test network. Bitcoin 980575 000000000000000000002310a4a82122db275b88189fc354141ef8972e34cd7c."
+GENESIS_TIMESTAMP = 1797904800  # 2026-12-22 02:00:00 UTC
+GENESIS_NOTE = b"Scarecrow rehearsal of 0.1.0-rc.5. This is not the test network. Bitcoin 981095 00000000000000000000cfa1b9d18e70c65ff346e491540ab2425a4869f3f9f6."
 EMPTY_STATE_ROOT = b"SPARSE_MERKLE_PLACEHOLDER_HASH__"
 treasury = b"\x00" + sha3(b"scarecrow/treasury")
 
