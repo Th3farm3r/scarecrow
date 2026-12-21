@@ -125,7 +125,9 @@ scarecrowd --mine --address <address> [--threads <n>] [--mine-alone]
 ```
 
 The miner uses RandomX's fast mode, which needs about 2 GB of memory, and by
-default half the cores. Rewards go to `--address`, which must be an address
+default half the cores. The node does not start if the machine has less
+memory free, or fewer cores than `--threads`, as `start_mining` refuses
+then. Rewards go to `--address`, which must be an address
 the wallet can sign for. They unlock after the lock period, and can be spent
 from the block after the one that unlocks them: `scarecrow-cli balance` shows
 both heights. The RPC's `start_mining` and `stop_mining` switch the miner while
@@ -222,7 +224,9 @@ scarecrow-cli history [--from <height>]
 ```
 
 `new-wallet` shows a 24-word recovery phrase once. Write it down: it is
-never stored, and it is the only way to restore the wallet. The wallet file,
+never stored, and it is the only way to restore the wallet. `restore` asks
+for it; on a terminal the words do not show as they are typed, as a
+passphrase does not. The wallet file,
 `.scarecrow/testnet-wallet.dat` in the home directory unless `--wallet`
 names another, is encrypted under a passphrase. The wallet talks to the node
 at `http://127.0.0.1:28281` unless `--rpc` names another loopback address,

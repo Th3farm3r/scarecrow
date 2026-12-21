@@ -189,9 +189,92 @@ impl MiningControl {
     }
 }
 
+/// Why a miner cannot start on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CannotMine {
+    /// No threads, or more than the machine has cores.
+    Threads {
+        /// The threads asked for.
+        threads: usize,
+        /// The machine's cores.
+        cores: usize,
+    },
+    /// Less memory free than a miner needs.
+    Memory,
+}
+
+impl std::fmt::Display for CannotMine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CannotMine::Threads { threads, cores } => write!(
+                f,
+                "this machine can mine with 1 to {cores} threads, not {threads}"
+            ),
+            CannotMine::Memory => write!(
+                f,
+                "mining needs {} MB of free memory, and this machine has less",
+                crate::memory::MINING_MEMORY / (1024 * 1024)
+            ),
+        }
+    }
+}
+
+/// Whether a miner of `threads` threads can start on a machine with
+/// `cores` cores and, by `enough_memory`, the memory for it or not; a
+/// machine that does not say is given the benefit of the doubt. `--mine`
+/// and `start_mining` both ask (DECISIONS.md, Q125, Q160).
+pub fn why_not_mine(
+    threads: usize,
+    cores: usize,
+    enough_memory: Option<bool>,
+) -> Option<CannotMine> {
+    if threads == 0 || threads > cores {
+        return Some(CannotMine::Threads { threads, cores });
+    }
+    (enough_memory == Some(false)).then_some(CannotMine::Memory)
+}
+
+/// The machine's cores, as the miner counts them.
+pub fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_miner_needs_threads_the_machine_has_and_its_memory() {
+        assert_eq!(why_not_mine(4, 4, Some(true)), None);
+        assert_eq!(why_not_mine(1, 4, None), None);
+        assert_eq!(
+            why_not_mine(5, 4, Some(true)),
+            Some(CannotMine::Threads {
+                threads: 5,
+                cores: 4
+            })
+        );
+        assert_eq!(
+            why_not_mine(0, 4, Some(true)),
+            Some(CannotMine::Threads {
+                threads: 0,
+                cores: 4
+            })
+        );
+        assert_eq!(why_not_mine(2, 4, Some(false)), Some(CannotMine::Memory));
+        assert_eq!(
+            CannotMine::Memory.to_string(),
+            "mining needs 2400 MB of free memory, and this machine has less"
+        );
+        assert_eq!(
+            CannotMine::Threads {
+                threads: 9,
+                cores: 4
+            }
+            .to_string(),
+            "this machine can mine with 1 to 4 threads, not 9"
+        );
+    }
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 

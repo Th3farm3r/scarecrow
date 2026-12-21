@@ -2336,7 +2336,9 @@ Defaults:
   one to release its memory, so there are never two datasets.
 - It refuses an address the wallet cannot sign for, no threads, more threads
   than the machine has, and a machine without the memory, with the new error
-  code 4. `--mine` starts without the last two checks, as before.
+  code 4. `--mine` starts without the last two checks, as before. (Q160
+  changed this: `--mine` makes the same checks, and the node does not
+  start.)
 - `get_mining_status` has a new field, `error`: why the miner ended, if it did
   so by itself. Until now such a miner was still reported as running.
 - It does not wait for the node to be synced. The wallet decides that, as its
@@ -3539,3 +3541,33 @@ Tested:
   answered.
 - A side block is pruned 7 days after it, and stays pruned after a restart,
   while a block of the best chain as old stays. On rc.4 it was kept.
+
+### Q160. `--mine` checks as `start_mining` does; the phrase is not shown (2026-12-21)
+
+The audit of rc.4 found (gaps F2, F13): `scarecrowd --mine` started the
+miner without the checks `start_mining` makes over the RPC, more threads
+than cores and the memory, so on a machine with too little memory the
+miner built its 2 GB dataset until the system ended the node, while the
+guide says the node checks first; and `scarecrow-cli restore` read the 24
+words with the terminal's echo on, so they stood in full on the screen.
+
+- **`--mine` is refused as `start_mining` is,** by one check both call
+  (`mining_control::why_not_mine`): threads from 1 to the machine's cores,
+  and at least 2,400 MB free, a machine that does not say being given the
+  benefit of the doubt. It is made right after the options, before the
+  data directory is opened, and a refusal stops the node with the message
+  the RPC gives. A node that starts with enough memory and loses it later
+  is as before: the miner's memory is taken when it starts.
+- **`restore` reads the words without echo on a terminal,** with the
+  library that reads passphrases. A phrase piped in by a script is read as
+  a line, as before.
+
+Tested:
+- `scarecrowd --mine` with one thread more than the machine's cores stops
+  with "this machine can mine with 1 to N threads". On rc.4 the node
+  started (stopped by the test after 10 s, on loopback).
+- The check itself: threads beyond the cores, none, and too little memory
+  are refused with the RPC's messages.
+- `restore` on a pseudo-terminal made by util-linux's `script`, with echo
+  on: the screen shows the prompt and not the words, and the wallet is
+  restored. On rc.4 the screen showed all 24 words. Linux only.

@@ -42,8 +42,9 @@ use std::sync::Arc;
 
 use sc_crypto::decode_address;
 use sc_net::{Config, Multiaddr, SystemClock, start};
+use sc_node::memory;
 use sc_node::mining::wallet_can_sign_for;
-use sc_node::mining_control::MiningControl;
+use sc_node::mining_control::{MiningControl, cores, why_not_mine};
 use sc_node::rpc::RpcContext;
 use sc_node::rpc_server::{self, Cookie, Endpoint, Tls, check_local_address, check_public_address};
 use sc_pow::{ProofOfWork, SharedCaches, Verifier, self_test};
@@ -228,8 +229,7 @@ fn default_data_dir() -> Option<PathBuf> {
 
 /// Half the cores, at least one.
 fn default_miner_threads() -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    (cores / 2).max(1)
+    (cores() / 2).max(1)
 }
 
 /// Starts the RPC servers on a thread of their own. Returns once they
@@ -389,6 +389,15 @@ fn node() -> Ending {
             return Ending::Said(ExitCode::FAILURE);
         }
     };
+    // `--mine` is refused as `start_mining` is, before the node starts
+    // (DECISIONS.md, Q160).
+    if options.mine {
+        let threads = options.threads.unwrap_or_else(default_miner_threads);
+        if let Some(refusal) = why_not_mine(threads, cores(), memory::enough_to_mine()) {
+            eprintln!("--mine: {refusal}");
+            return Ending::Said(ExitCode::FAILURE);
+        }
+    }
     let Some(data_dir) = options.data_dir.clone().or_else(default_data_dir) else {
         eprintln!("no data directory: give --data-dir");
         return Ending::Said(ExitCode::FAILURE);

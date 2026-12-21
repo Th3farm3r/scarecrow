@@ -228,6 +228,25 @@ fn remind(
     writeln!(out, "Without the 24 words, nobody can restore this wallet.")
 }
 
+/// The 24 words: typed on a terminal, which does not show them, as it does
+/// not show a passphrase; or a line from a script (DECISIONS.md, Q160).
+fn recovery_phrase() -> Result<Zeroizing<String>, String> {
+    let unreadable = |error: std::io::Error| format!("the phrase could not be read: {error}");
+    if std::io::stdin().is_terminal() {
+        return rpassword::prompt_password("Recovery phrase: ")
+            .map(Zeroizing::new)
+            .map_err(unreadable);
+    }
+    eprint!("Recovery phrase: ");
+    let _ = std::io::stderr().flush();
+    let mut line = Zeroizing::new(String::new());
+    std::io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(unreadable)?;
+    Ok(line)
+}
+
 fn restore(options: &Options, args: &[String]) -> Result<(), String> {
     let addresses = match args {
         [] => 1,
@@ -244,13 +263,7 @@ fn restore(options: &Options, args: &[String]) -> Result<(), String> {
             options.wallet.display()
         ));
     }
-    eprint!("Recovery phrase: ");
-    let _ = std::io::stderr().flush();
-    let mut line = Zeroizing::new(String::new());
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|error| format!("the phrase could not be read: {error}"))?;
+    let line = recovery_phrase()?;
     let entropy = from_phrase(&line).map_err(|error| error.to_string())?;
     let passphrase = new_passphrase()?;
     let contents = WalletContents { entropy, addresses };

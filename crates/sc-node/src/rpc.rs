@@ -43,7 +43,7 @@ use serde_json::Value;
 
 use crate::memory;
 use crate::mining::wallet_can_sign_for;
-use crate::mining_control::{MiningControl, MiningState};
+use crate::mining_control::{CannotMine, MiningControl, MiningState, cores, why_not_mine};
 use crate::rpc_local;
 
 /// The error code for a block, share, transaction or address the node does
@@ -880,18 +880,11 @@ pub fn start_mining(
             "the wallet cannot sign for that address, so rewards sent there could never be spent",
         ));
     }
-    let most = std::thread::available_parallelism().map_or(1, usize::from);
-    if threads == 0 || threads > most {
-        return Err(invalid(format!(
-            "this machine can mine with 1 to {most} threads, not {threads}"
-        )));
-    }
     let cannot = |reason: String| ErrorObjectOwned::owned(CANNOT_MINE, reason, None::<()>);
-    if enough_memory_to_mine(mining) == Some(false) {
-        return Err(cannot(format!(
-            "mining needs {} MB of free memory, and this machine has less",
-            memory::MINING_MEMORY / (1024 * 1024)
-        )));
+    match why_not_mine(threads, cores(), enough_memory_to_mine(mining)) {
+        Some(refusal @ CannotMine::Threads { .. }) => return Err(invalid(refusal.to_string())),
+        Some(refusal @ CannotMine::Memory) => return Err(cannot(refusal.to_string())),
+        None => {}
     }
     mining
         .start(address, threads)
