@@ -80,7 +80,7 @@ use crate::protocol::{
 use crate::traffic::{Kind, Meter, Traffic};
 use crate::transport::{TcpFromListenAddress, socket_address};
 use crate::verify::{PowDone, PowFactory, PowPool, catch_up_workers, default_workers};
-use crate::waiting::WaitingList;
+use crate::waiting::{Kept, Limits, WaitingList};
 
 /// How far, in share heights, an unsolicited share may be from the best
 /// share.
@@ -96,8 +96,24 @@ const CLOCK_SAMPLES: usize = 20;
 /// How long between two clock warnings, in seconds.
 const CLOCK_WARNING_EVERY: u64 = 600;
 
-/// The most shares and blocks that wait for something the node lacks.
-const MAX_WAITING: usize = 4096;
+/// What may wait for something the node lacks (DECISIONS.md, Q153): 4,096
+/// items and 64 MiB in all; of what came unasked, 32 items and 2 MiB from
+/// one peer, and 8 MiB of blocks from every peer.
+const WAITING_LIMITS: Limits = Limits {
+    items: 4096,
+    bytes: 64 << 20,
+    items_per_peer: 32,
+    bytes_per_peer: 2 << 20,
+    unasked_block_bytes: 8 << 20,
+};
+
+/// How many ticks, 5 minutes at the usual tick, an item sent unasked waits
+/// at most (Q153).
+const UNASKED_WAIT_TICKS: u64 = 300;
+
+/// How many ticks, 30 minutes at the usual tick, an item that was asked for
+/// waits at most (Q153).
+const ASKED_WAIT_TICKS: u64 = 1_800;
 
 /// The most requests in flight to one peer.
 const MAX_REQUESTS_PER_PEER: u32 = 16;
@@ -250,6 +266,10 @@ pub struct NodeStats {
     pub dropped_out_of_window: u64,
     /// Peers banned.
     pub bans: u64,
+    /// Waiting items dropped to make room for another (Q153).
+    pub waiting_dropped: u64,
+    /// Items that found no room to wait (Q153).
+    pub waiting_refused: u64,
     /// Inbound connections refused: too many from the address or its group,
     /// or no slot free and none to make room in (Q152).
     pub refused_inbound: u64,
@@ -717,7 +737,7 @@ impl Node {
             dialing: BTreeMap::new(),
             requests: BTreeMap::new(),
             requested: BTreeSet::new(),
-            waiting: WaitingList::new(MAX_WAITING),
+            waiting: WaitingList::with_limits(WAITING_LIMITS),
             checks: BTreeMap::new(),
             next_ticket: 0,
             in_check: BTreeSet::new(),
@@ -1636,7 +1656,19 @@ impl Node {
             Item::Share(_) => 0,
             Item::Block(_) => 1,
         };
-        self.waiting.push(item.id(), lacks, rank, item, source);
+        let size = item.encoded_len();
+        let unasked_from = match source {
+            Source::Gossip { peer, .. } | Source::GossipWaited { peer } => Some(peer),
+            Source::Sync { .. } | Source::Local => None,
+        };
+        match self
+            .waiting
+            .push_sized(item.id(), lacks, rank, item, source, size, unasked_from)
+        {
+            Kept::Yes | Kept::No => {}
+            Kept::DroppingTheOldest => self.stats.waiting_dropped += 1,
+            Kept::NoRoom => self.stats.waiting_refused += 1,
+        }
     }
 
     /// Asks a peer for something an item needs, unless it was asked for
@@ -1687,13 +1719,12 @@ impl Node {
         }
     }
 
-    /// One pass over every waiting item, for what the keyed retries cannot
-    /// see, such as an item added some other way. What it adds frees what
-    /// waited for it. Each item is taken out alone, and the others stay in
-    /// the list meanwhile: an item whose parent waits further on does not
+    /// Tries again the waiting items `ids`, for what the keyed retries
+    /// cannot see, such as an item added some other way. What it adds frees
+    /// what waited for it. Each item is taken out alone, and the others stay
+    /// in the list meanwhile: an item whose parent waits further on does not
     /// ask a peer for it (Q147).
-    fn retry_waiting(&mut self) -> Result<(), NetError> {
-        let ids = self.waiting.ids();
+    fn retry_waiting(&mut self, ids: Vec<Hash256>) -> Result<(), NetError> {
         for id in ids {
             // Gone already if an earlier item freed it.
             let Some(entry) = self.waiting.take(&id) else {
@@ -2702,23 +2733,36 @@ impl Node {
             !matches!(entry.source, Source::Sync { .. } | Source::Local)
                 && shares.contains(entry.lacks())
         });
+        // Nothing waits for ever (Q153).
+        let unasked =
+            |source: &Source| matches!(source, Source::Gossip { .. } | Source::GossipWaited { .. });
+        self.waiting
+            .remove_stale(UNASKED_WAIT_TICKS, |entry| unasked(&entry.source));
+        self.waiting
+            .remove_stale(ASKED_WAIT_TICKS, |entry| !unasked(&entry.source));
 
         // Ask again for whatever waiting items still lack. Only the ends of
-        // chains of waiting items ask: `fetch` skips what waits itself.
-        let needs: Vec<(Missing, PeerId, bool)> = self
-            .waiting
-            .iter()
-            .filter_map(|entry| {
-                let peer = self.whom_to_ask(&entry.source, entry.item.share_height())?;
-                let for_sync = matches!(entry.source, Source::Sync { .. });
-                self.missing_for(&entry.item)
-                    .map(|missing| (missing, peer, for_sync))
-            })
-            .collect();
+        // chains of waiting items ask: `fetch` skips what waits itself. An
+        // item that lacks something else now, or nothing, is tried again;
+        // the others are not, so that no block is encoded again at every
+        // tick (Q153).
+        let mut needs: Vec<(Missing, PeerId, bool)> = Vec::new();
+        let mut changed = Vec::new();
+        for entry in self.waiting.iter() {
+            match self.missing_for(&entry.item) {
+                Some(missing) if missing.id() == *entry.lacks() => {
+                    if let Some(peer) = self.whom_to_ask(&entry.source, entry.item.share_height()) {
+                        let for_sync = matches!(entry.source, Source::Sync { .. });
+                        needs.push((missing, peer, for_sync));
+                    }
+                }
+                _ => changed.push(entry.item.id()),
+            }
+        }
         for (missing, from, for_sync) in needs {
             self.fetch(missing, from, for_sync);
         }
-        self.retry_waiting()?;
+        self.retry_waiting(changed)?;
         // Sync asks one peer for headers at a time. One that leaves the
         // request unanswered rests, and the next peer is asked.
         if let Some(peer) = self.headers_from {
@@ -2818,10 +2862,23 @@ impl Node {
         let now = self.clock.now();
         let result = match item {
             Item::Share(share) => self.chain.precheck_share(share, now).map(|_| ()),
-            Item::Block(block) => match self.chain.precheck_block(block, now) {
-                Err(BlockError::Share(error)) => Err(error),
-                _ => Ok(()),
-            },
+            // As `precheck_block`, but without its size rule: a block's size
+            // was checked when it came, and stays (Q153).
+            Item::Block(block) => {
+                let id = share_id(&block.share_header);
+                if self.chain.blocks().get(&id).is_some()
+                    || self.chain.refused(&id)
+                    || self.chain.shares().contains(&id)
+                {
+                    Ok(())
+                } else {
+                    let share = Share {
+                        header: block.share_header.clone(),
+                        candidate: block.candidate.clone(),
+                    };
+                    self.chain.precheck_share(&share, now).map(|_| ())
+                }
+            }
         };
         match result {
             Err(error) => match share_error_outcome(&error) {

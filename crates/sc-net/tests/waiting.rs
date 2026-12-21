@@ -103,19 +103,25 @@ fn a_pass_over_the_waiting_list_does_not_ask_for_a_parent_that_waits_further_on(
     let alone = net.add_node_with(config);
     let [child, parent] = [blocks[2].clone(), blocks[1].clone()];
     let peer = PeerId::random();
-    let skipped = net.call(alone, move |node| {
+    let (asked, waits) = net.call(alone, move |node| {
         // The child first, then its parent, both behind the first block,
         // which the node lacks.
+        let child_id = share_id(&child.share_header);
         node.take_block_from(child, peer).expect("taken");
         node.take_block_from(parent, peer).expect("taken");
-        let before = node.stats().fetch_skipped;
+        let before = node.stats().requests_sent;
         node.tick_now().expect("a tick");
-        node.stats().fetch_skipped - before
+        (
+            node.stats().requests_sent - before,
+            node.is_waiting(&child_id),
+        )
     });
     // The sender isn't connected, so the tick's own asking passes the child
-    // by (Q148). In the pass that tries items again, the child wants its
-    // parent, which still waits, so it isn't asked for.
-    assert_eq!(skipped, 1);
+    // by (Q148). The child lacks what it lacked, its parent, which still
+    // waits, so it is not tried again either (Q153): nothing is asked for,
+    // and it still waits.
+    assert_eq!(asked, 0);
+    assert!(waits);
 }
 
 /// Two seeds with the same chain: a block, `bare` shares that are not

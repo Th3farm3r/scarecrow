@@ -2804,6 +2804,8 @@ branch, not on `main`:
   an uncle, a block, or its own hash being computed ahead. When that ID is
   added, only the items that waited for it are tried again, and in turn what
   waited for each of them. The limit stays 4,096; the oldest makes room.
+  (Q153 adds limits in bytes and per peer, and age limits, and unasked
+  items make room first.)
 - A block and the bare share inside it have the same ID. A block ranks above
   its share: a share never takes the place of a waiting block, so the
   block's transactions are not asked for again. A block replaces its waiting
@@ -3188,3 +3190,58 @@ On rc.4's code (with only the change to the loopback source address, so
 that the test's hosts are told apart): 64 connections from the one host and
 the fresh node refused; 16 from the /24; and no newcomer gets into a full
 node.
+
+### Q153. The waiting list in bytes, per peer, and by age (2026-12-21)
+
+The audit of rc.4 (network F3) found that the list of items waiting for
+something the node lacks had only one limit: 4,096 items, the oldest
+dropped whatever its source. A peer could send by gossip blocks of about
+1 MB whose parent shares nobody holds. Each waited, with no proof of work, no
+budget and no offence, and nothing expired while the peer stayed: about
+4 GB. Every tick, each waiting block was also encoded twice, in full, for
+its size rule: about 8 GB a second of copying on the event loop at 4,096.
+Small shares the same way pushed out honest catch-up items.
+
+Since Q151, such an item takes from its sender's budget of 30 a minute. That
+slows the flood, but nothing ends it.
+
+- **Limits** (`WAITING_LIMITS`): 4,096 items and 64 MiB in all. Of what came
+  unasked, by gossip: 32 items and 2 MiB from one peer, and 8 MiB of blocks
+  from every peer together. Each item's size is measured once, when it
+  comes to wait.
+- **Making room:** an unasked item first drops its sender's oldest unasked
+  items, and an unasked block the oldest unasked blocks. Then the oldest
+  unasked items go, whoever sent them. Only an item that was asked for may
+  push out another asked one; an unasked item that finds only those is not
+  kept.
+- **Ages:** an unasked item waits at most 300 ticks, and an asked one 1,800:
+  5 and 30 minutes at the usual tick of 1 s.
+- **No encoding at every tick:** the tick finds what each waiting item lacks
+  with the share's precheck alone. A block's size rule needs no new look: it
+  was checked when the block came, and a block's size does not change. Only
+  an item that now lacks something else, or nothing, is tried again in
+  full. Until now every waiting item was tried again at every tick.
+- Two new stats: `waiting_dropped` and `waiting_refused`.
+
+What it costs: an honest miner's block sent by gossip that waits for its
+parent, when the parent never comes from that peer, goes after 5 minutes,
+and sync brings it if it matters. A node that catches up holds at most
+64 MiB of blocks that wait; a long run of full blocks is fetched again as
+room comes.
+
+Tested:
+- A peer sends by gossip 20 blocks of about 980 kB whose parents nobody
+  holds, within its budget. At most 2 wait.
+- A peer sends 150 shares the same way, 30 a minute. At most 32 wait.
+- 60 blocks of about 980 kB that were asked for wait for their parents. The
+  quickest of five ticks takes under 2 ms (94 µs here).
+- Unit tests of the limits per peer, of the share left for unasked blocks,
+  and that unasked items never push out asked ones.
+
+On rc.4's code: all 20 blocks and all 150 shares wait, and the quickest tick
+takes 9.5 ms with 60 blocks waiting, which grows with the list: about
+0.6 s a tick with 4,096 such blocks.
+
+`a_pass_over_the_waiting_list_does_not_ask_for_a_parent_that_waits_further_on`
+now checks that nothing is asked for and the item still waits, since items
+whose lack did not change are no longer tried again.

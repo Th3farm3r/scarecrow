@@ -698,7 +698,10 @@ mod tests {
             Some("192.0.2.200".parse().unwrap()),
             &group
         ));
-        assert!(inbound_allowed(Some("203.0.113.1".parse().unwrap()), &group));
+        assert!(inbound_allowed(
+            Some("203.0.113.1".parse().unwrap()),
+            &group
+        ));
         let v6: Vec<_> = (1..=8)
             .map(|host| slot(host, &format!("2001:db8:1:{host}::1"), 0, 0))
             .collect();
