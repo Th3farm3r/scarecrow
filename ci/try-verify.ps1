@@ -51,3 +51,6 @@ if ($code -eq 0) { throw "a changed list verified" }
 Write-Output "A changed list fails, as it must."
 Set-Location $env:TEMP
 Remove-Item -Recurse -Force $work
+# GitHub ends the step with the last program's exit code, which was the
+# failure above.
+exit 0
