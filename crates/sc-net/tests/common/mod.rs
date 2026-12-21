@@ -1,7 +1,9 @@
 //! Helpers for the network tests: a simulated clock, local nodes that mine
 //! with the stand-in for RandomX, and waiting until nodes agree.
 //!
-//! Every node listens on 127.0.0.1 with a port the system picks. All nodes
+//! Every node listens on a loopback address of its own, 127.A.B.1, with a
+//! port the system picks: each node stands for a machine of its own, in a
+//! /24 of its own, as the limits on inbound connections expect. All nodes
 //! of a test share one clock, which moves on with the work mined, at 500
 //! hashes a second, as in the chain tests: a share costs its difficulty in
 //! hashes, so shares and blocks come at the pace the difficulty rules aim
@@ -62,10 +64,23 @@ pub static ALICE: LazyLock<Address> = LazyLock::new(|| address(1));
 pub static BOB: LazyLock<Address> = LazyLock::new(|| address(2));
 pub static CAROL: LazyLock<Address> = LazyLock::new(|| address(3));
 
+/// A loopback address that no other node of this test program has, each
+/// in a /24 of its own.
+pub fn fresh_ip() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, Ordering::SeqCst);
+    format!("127.{}.{}.1", 1 + next / 256, next % 256)
+}
+
 /// The config of a local test node.
 pub fn local_config(seeds: Vec<Multiaddr>) -> Config {
+    config_at(&fresh_ip(), seeds)
+}
+
+/// The config of a local test node that listens on `ip`, and dials from it.
+pub fn config_at(ip: &str, seeds: Vec<Multiaddr>) -> Config {
     let mut config = Config::testnet(None, seeds);
-    config.listen = vec!["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+    config.listen = vec![format!("/ip4/{ip}/tcp/0").parse().unwrap()];
     config.tick = Duration::from_millis(100);
     config.pow_workers = 2;
     config

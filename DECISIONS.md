@@ -3139,3 +3139,52 @@ On rc.4's code: 100 junk shares, 100 hashes and no offence; 20,000, 75,463
 hashes and no offence; 100 made-up chains by gossip, 5,760 hashes; the peer
 that claims to be ahead is never banned; and all three large answers are
 read.
+
+### Q152. Inbound slots by address, kept slots, and eviction (2026-12-21)
+
+The audit of rc.4 (network F2) found that the only limits on connections
+were 64 inbound, 8 outbound and 2 per peer ID. Peer IDs are free. So one
+machine could open 64 connections to each seed, answer handshakes, and keep
+them for ever. Every fresh node, which knows only the seeds, was then
+refused, and never learned another address. At the start every node is
+fresh.
+
+- **At most 2 inbound connections from one IP address, and 8 from one
+  group:** an IPv4 /24 or an IPv6 /48. An IPv4 address written as IPv6
+  counts as IPv4. A newcomer over either limit is refused when it connects.
+  Loopback addresses count like any other: only bans pass over them (Q90).
+- **When the 64 inbound slots are full, a newcomer evicts a peer:**
+  - the 8 inbound peers that brought the most are kept: shares and blocks
+    they were first to bring that were added. A peer that brought nothing
+    is never kept this way;
+  - of the rest, one from the group with the most of them goes; in it, the
+    one that brought least, and of those the newest.
+
+  So a range that crowds in evicts its own first. If every inbound peer is
+  kept, the newcomer is refused. Outbound peers are never evicted.
+- libp2p's own count allows 8 more inbound connections than the limit, so a
+  newcomer to a full node can connect before a peer is evicted for it.
+- **A node that listens on a named loopback address dials loopback from
+  it** (until now, from any). This lets the tests stand nodes on one
+  machine for machines of their own. Each test node now listens on a
+  loopback address of its own, in a /24 of its own. A node that listens on
+  every address, as a real one does, dials as before.
+
+What it costs: a third machine behind one home address cannot connect to a
+node that two machines from that address are connected to already. It can
+still be given another node of its own as a seed.
+
+Tested:
+- One host dials a seed with 64 peer IDs. It gets 2 slots, and a fresh node
+  joins.
+- Sixteen hosts in one /24 dial a seed. Eight get in.
+- A node with 4 inbound slots, all taken, makes room for a newcomer.
+- A node with 4 inbound slots keeps a peer that brought it blocks while six
+  newcomers come, one after another, and each gets in.
+- Unit tests of the limits, by IPv4, IPv4 as IPv6 and IPv6, and of which
+  peer is evicted.
+
+On rc.4's code (with only the change to the loopback source address, so
+that the test's hosts are told apart): 64 connections from the one host and
+the fresh node refused; 16 from the /24; and no newcomer gets into a full
+node.

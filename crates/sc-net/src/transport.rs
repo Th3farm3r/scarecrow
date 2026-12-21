@@ -39,15 +39,21 @@ pub enum Source {
 
 /// Where to dial `target` from, for a node that listens on `listen`.
 ///
-/// - Loopback addresses are dialed from anywhere, and listening on one
-///   limits nothing: no other machine sees either.
+/// - Loopback addresses are dialed from the first loopback address the node
+///   listens on, of the target's family, or from any if it listens on none:
+///   so that nodes on one machine, each on a loopback address of its own,
+///   are told apart as if they were machines of their own (DECISIONS.md,
+///   Q152). Listening on one limits nothing else: no other machine sees it.
 /// - A node that listens on every address of a family dials it from any.
 /// - A node that listens on named addresses of a family dials from the first.
 /// - A node that listens on named addresses, but on none of the target's
 ///   family, does not dial it.
 pub fn source_for(listen: &[IpAddr], target: IpAddr) -> Source {
     if target.is_loopback() {
-        return Source::Any;
+        return listen
+            .iter()
+            .find(|ip| ip.is_loopback() && ip.is_ipv4() == target.is_ipv4())
+            .map_or(Source::Any, |ip| Source::From(*ip));
     }
     let outside = || listen.iter().filter(|ip| !ip.is_loopback());
     let mut family = outside().filter(|ip| ip.is_ipv4() == target.is_ipv4());
@@ -192,9 +198,19 @@ mod tests {
         for target in ["198.51.100.7", "2001:db8::7", "127.0.0.1"] {
             assert_eq!(source(&["0.0.0.0"], target), Source::Any);
             assert_eq!(source(&["0.0.0.0", "::"], target), Source::Any);
+        }
+        for target in ["198.51.100.7", "2001:db8::7"] {
             assert_eq!(source(&["127.0.0.1"], target), Source::Any);
         }
         assert_eq!(source(&["192.0.2.1"], "127.0.0.1"), Source::Any);
+    }
+
+    #[test]
+    fn a_node_on_a_loopback_address_dials_loopback_from_it() {
+        let named = Source::From("127.0.5.1".parse().unwrap());
+        assert_eq!(source(&["127.0.5.1"], "127.0.0.1"), named);
+        assert_eq!(source(&["192.0.2.1", "127.0.5.1"], "127.0.9.1"), named);
+        assert_eq!(source(&["127.0.5.1"], "::1"), Source::Any);
     }
 
     /// Listens with `transport`, dials a peer, closes, and dials it again at

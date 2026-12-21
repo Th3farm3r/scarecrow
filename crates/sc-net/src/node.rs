@@ -68,7 +68,8 @@ use crate::headers::{
     headers_after, locator,
 };
 use crate::peers::{
-    AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_OFFENCES, Peer, ip_of,
+    AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_OFFENCES, Peer, Slot,
+    inbound_allowed, ip_of, to_evict,
 };
 use crate::pool::{PoolError, TxPool};
 use crate::protocol::{
@@ -121,6 +122,11 @@ const MAX_VERIFIED_AHEAD: usize = 8192;
 /// The most peers whose address the node remembers after they disconnect,
 /// so that a ban decided after the disconnection still covers the address.
 const MAX_DEPARTED: usize = 1024;
+
+/// Room above the inbound limit in libp2p's count of connections: a
+/// newcomer to a full node must connect before a peer is evicted for it
+/// (Q152).
+const INBOUND_ROOM: u32 = 8;
 
 /// How many gossip heartbeats a message waiting for its verdict is held.
 /// With the heartbeat of 500 ms, 30 seconds: long enough for the hash to be
@@ -244,6 +250,11 @@ pub struct NodeStats {
     pub dropped_out_of_window: u64,
     /// Peers banned.
     pub bans: u64,
+    /// Inbound connections refused: too many from the address or its group,
+    /// or no slot free and none to make room in (Q152).
+    pub refused_inbound: u64,
+    /// Inbound peers evicted to make room for a newcomer (Q152).
+    pub evicted: u64,
     /// Offences counted against peers.
     pub offences: u64,
     /// Warnings that the clock seems slow.
@@ -605,7 +616,7 @@ impl Node {
         );
         let limits = connection_limits::Behaviour::new(
             connection_limits::ConnectionLimits::default()
-                .with_max_established_incoming(Some(config.max_inbound))
+                .with_max_established_incoming(Some(config.max_inbound + INBOUND_ROOM))
                 .with_max_established_outgoing(Some(config.max_outbound))
                 // Two, so that when two nodes dial each other at once both
                 // connections are made and the node can choose one.
@@ -1584,6 +1595,9 @@ impl Node {
         }
         match outcome {
             Outcome::Added => {
+                if let Some(state) = source.peer().and_then(|peer| self.peers.get_mut(&peer)) {
+                    state.brought += 1;
+                }
                 if matches!(source, Source::Local | Source::GossipWaited { .. }) {
                     self.publish(item);
                 }
@@ -2468,6 +2482,12 @@ impl Node {
             }
             ConnectedPoint::Listener { send_back_addr, .. } => (false, send_back_addr),
         };
+        if !outbound && !self.peers.contains_key(&peer) && !self.make_room(&address) {
+            self.stats.refused_inbound += 1;
+            tracing::debug!(%peer, "refused: no inbound slot for its address");
+            self.swarm.close_connection(connection);
+            return;
+        }
         if let Some(existing) = self.peers.get(&peer) {
             // Both nodes dialed. Both keep the connection dialed by the node
             // with the smaller peer ID.
@@ -2492,6 +2512,36 @@ impl Node {
         self.peers.insert(peer, state);
         let handshake = self.our_handshake();
         self.send_request(peer, Request::Handshake(handshake));
+    }
+
+    /// Whether a newcomer that dialed from `address` may have an inbound
+    /// slot, evicting a peer to make room if they are full (Q152).
+    fn make_room(&mut self, address: &Multiaddr) -> bool {
+        let inbound: Vec<Slot<PeerId>> = self
+            .peers
+            .iter()
+            .filter(|(_, state)| !state.outbound)
+            .map(|(peer, state)| Slot {
+                key: *peer,
+                ip: ip_of(&state.address),
+                brought: state.brought,
+                connected_tick: state.connected_tick,
+            })
+            .collect();
+        if !inbound_allowed(ip_of(address), &inbound) {
+            return false;
+        }
+        if inbound.len() < self.config.max_inbound as usize {
+            return true;
+        }
+        let Some(victim) = to_evict(&inbound) else {
+            return false;
+        };
+        self.stats.evicted += 1;
+        tracing::debug!(peer = %victim, "evicted to make room for a newcomer");
+        let _ = self.swarm.disconnect_peer_id(victim);
+        self.on_disconnected(victim);
+        true
     }
 
     fn on_connection_closed(&mut self, peer: PeerId, connection: ConnectionId) {

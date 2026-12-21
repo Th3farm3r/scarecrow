@@ -323,7 +323,8 @@ fn the_local_address_tells_of_peers_traffic_and_the_past() {
     let peers = served.ok("get_peers", vec![]);
     assert_eq!(peers.as_array().unwrap().len(), 1);
     let peer = &peers[0];
-    assert!(peer["address"].as_str().unwrap().starts_with("127.0.0.1:"));
+    // Each test node listens on a loopback address of its own (Q152).
+    assert!(peer["address"].as_str().unwrap().starts_with("127."));
     assert!(peer["agent"].as_str().unwrap().starts_with("scarecrowd/"));
     let id = peer["id"].as_str().unwrap().to_string();
 

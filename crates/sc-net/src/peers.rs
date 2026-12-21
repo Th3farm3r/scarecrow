@@ -307,6 +307,93 @@ pub fn ip_of(address: &Multiaddr) -> Option<IpAddr> {
     })
 }
 
+/// The most inbound connections from one IP address (Q152).
+pub const MAX_INBOUND_PER_IP: usize = 2;
+
+/// The most inbound connections from one address group: an IPv4 /24 or an
+/// IPv6 /48 (Q152).
+pub const MAX_INBOUND_PER_GROUP: usize = 8;
+
+/// How many inbound peers that brought the most are never evicted to make
+/// room (Q152).
+pub const KEPT_INBOUND: usize = 8;
+
+/// The address group of an IP address: its /24 for IPv4, its /48 for IPv6.
+/// An IPv4 address written as IPv6 counts as IPv4.
+pub fn group_of(ip: IpAddr) -> [u8; 6] {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            [4, a, b, c, 0, 0]
+        }
+        IpAddr::V6(ip) => {
+            let o = ip.octets();
+            [o[0], o[1], o[2], o[3], o[4], o[5]]
+        }
+    }
+}
+
+/// What is known of an inbound peer when slots are full.
+#[derive(Clone, Copy, Debug)]
+pub struct Slot<K> {
+    /// Which peer it is.
+    pub key: K,
+    /// The IP address it dialed from.
+    pub ip: Option<IpAddr>,
+    /// See [`Peer::brought`].
+    pub brought: u64,
+    /// The housekeeping tick at which it connected.
+    pub connected_tick: u64,
+}
+
+/// Whether a newcomer from `ip` may take an inbound slot beside `inbound`:
+/// not more than [`MAX_INBOUND_PER_IP`] from its address, nor more than
+/// [`MAX_INBOUND_PER_GROUP`] from its group.
+pub fn inbound_allowed<K>(ip: Option<IpAddr>, inbound: &[Slot<K>]) -> bool {
+    let Some(ip) = ip.map(|ip| ip.to_canonical()) else {
+        return true;
+    };
+    let same_ip = inbound
+        .iter()
+        .filter(|slot| slot.ip.map(|other| other.to_canonical()) == Some(ip))
+        .count();
+    let same_group = inbound
+        .iter()
+        .filter(|slot| slot.ip.map(group_of) == Some(group_of(ip)))
+        .count();
+    same_ip < MAX_INBOUND_PER_IP && same_group < MAX_INBOUND_PER_GROUP
+}
+
+/// The inbound peer to evict to make room, or `None` if every one is kept:
+/// - the [`KEPT_INBOUND`] that brought the most, if they brought anything,
+///   are kept;
+/// - of the rest, one from the group with the most of them;
+/// - in it, the one that brought the least, and of those the newest.
+pub fn to_evict<K: Copy>(inbound: &[Slot<K>]) -> Option<K> {
+    let mut ranked: Vec<&Slot<K>> = inbound.iter().collect();
+    ranked.sort_by_key(|slot| (std::cmp::Reverse(slot.brought), slot.connected_tick));
+    let kept = ranked
+        .iter()
+        .take(KEPT_INBOUND)
+        .take_while(|slot| slot.brought > 0)
+        .count();
+    let rest = &ranked[kept..];
+    let size_of = |slot: &Slot<K>| {
+        rest.iter()
+            .filter(|other| other.ip.map(group_of) == slot.ip.map(group_of))
+            .count()
+    };
+    rest.iter()
+        .max_by_key(|slot| {
+            (
+                size_of(slot),
+                std::cmp::Reverse(slot.brought),
+                slot.connected_tick,
+            )
+        })
+        .map(|slot| slot.key)
+}
+
 /// A peer's budget of proof-of-work checks for shares and blocks the node
 /// did not ask for.
 #[derive(Clone, Copy, Debug, Default)]
@@ -369,6 +456,9 @@ pub struct Peer {
     /// Whether it is left alone for a while after it didn't help with
     /// catching up.
     pub rest: Rest,
+    /// Shares and blocks it was the first to bring that were added: what
+    /// keeps its slot when inbound slots are full (Q152).
+    pub brought: u64,
 }
 
 /// How long a peer that didn't help with catching up rests first. Short,
@@ -439,6 +529,7 @@ impl Peer {
             rate: (0, 0),
             sampled: None,
             rest: Rest::default(),
+            brought: 0,
         }
     }
 
@@ -580,6 +671,66 @@ mod tests {
         );
         assert!(bans.is_address_banned("2001:db8:1:2:ffff::9".parse().unwrap(), 1_001));
         assert!(!bans.is_address_banned("2001:db8:1:3::5".parse().unwrap(), 1_001));
+    }
+
+    fn slot(key: u32, ip: &str, brought: u64, connected_tick: u64) -> Slot<u32> {
+        Slot {
+            key,
+            ip: Some(ip.parse().unwrap()),
+            brought,
+            connected_tick,
+        }
+    }
+
+    #[test]
+    fn inbound_slots_are_limited_by_address_and_group() {
+        let two = [slot(1, "192.0.2.1", 0, 0), slot(2, "192.0.2.1", 0, 0)];
+        assert!(!inbound_allowed(Some("192.0.2.1".parse().unwrap()), &two));
+        assert!(!inbound_allowed(
+            Some("::ffff:192.0.2.1".parse().unwrap()),
+            &two
+        ));
+        assert!(inbound_allowed(Some("192.0.2.2".parse().unwrap()), &two));
+        let group: Vec<_> = (1..=8)
+            .map(|host| slot(host, &format!("192.0.2.{host}"), 0, 0))
+            .collect();
+        assert!(!inbound_allowed(
+            Some("192.0.2.200".parse().unwrap()),
+            &group
+        ));
+        assert!(inbound_allowed(Some("203.0.113.1".parse().unwrap()), &group));
+        let v6: Vec<_> = (1..=8)
+            .map(|host| slot(host, &format!("2001:db8:1:{host}::1"), 0, 0))
+            .collect();
+        assert!(!inbound_allowed(
+            Some("2001:db8:1:99::1".parse().unwrap()),
+            &v6
+        ));
+        assert!(inbound_allowed(Some("2001:db8:2::1".parse().unwrap()), &v6));
+    }
+
+    #[test]
+    fn the_newest_of_the_largest_group_is_evicted_and_helpers_are_kept() {
+        let inbound = [
+            slot(1, "192.0.2.1", 0, 1),
+            slot(2, "192.0.2.2", 0, 5),
+            slot(3, "192.0.2.3", 0, 3),
+            slot(4, "198.51.100.1", 0, 9),
+        ];
+        assert_eq!(to_evict(&inbound), Some(2));
+        // One that brought something is kept, though its group is largest.
+        let inbound = [
+            slot(1, "192.0.2.1", 0, 1),
+            slot(2, "192.0.2.2", 3, 5),
+            slot(4, "198.51.100.1", 0, 9),
+        ];
+        assert_eq!(to_evict(&inbound), Some(4));
+        // Helpers are kept, up to eight; then the rest are judged.
+        let helpers: Vec<_> = (1..=9)
+            .map(|host| slot(host, &format!("192.0.2.{host}"), 10 + u64::from(host), 0))
+            .collect();
+        assert_eq!(to_evict(&helpers), Some(1));
+        assert_eq!(to_evict(&helpers[1..]), None);
     }
 
     #[test]
