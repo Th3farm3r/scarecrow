@@ -1,5 +1,6 @@
 #!/bin/sh
-# Searches every commit on every branch, with its message and its author, for
+# Searches every commit on every branch, with its message and its author, and
+# every tag, with its message and its tagger, for
 # what must never be published: home directory paths, email addresses, IP
 # addresses of real machines, and trailers that name an author or a tool.
 #
@@ -15,6 +16,8 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 git log --all --format='commit %h%n%an <%ae>%n%cn <%ce>%n%B' -p --text >"$work/history"
+# The tags' taggers and messages too (Q164).
+git for-each-ref refs/tags --format='tag %(refname:short)%0a%(taggername) <%(taggeremail:trim)>%0a%(contents)' >>"$work/history"
 status=0
 
 report() {

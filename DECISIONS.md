@@ -3660,3 +3660,31 @@ were pinned by tag, which can be moved.
 Before the Farmer signs, the run that made the files must be a push or a
 run started by hand, at the release's commit, and green: the agent's fetch
 script checks that.
+
+### Q164. The anonymity check reads names, tags and signatures (2026-12-21)
+
+Audit item 24, ruled in to-agent/0082 (the operations audit's F7). The
+apps' Q94 is the same.
+
+Before, the check required the alias's domain in each commit's emails and a
+UTC time, on the current branch only. A commit with the alias's email
+but the name "Real Name" passed, as did any tag and any signature. Tried
+on rc.4 with the new cases, it missed 9 of 14.
+
+- **Commits,** on every branch: the author and the committer are both
+  `Farmer`, with the alias's email, at `+0000`.
+- **No signatures.** A signature names its key, and an SSH key the account it
+  is registered on. Git shows an SSH signature it cannot check as none
+  (`%G?` gives `N` without a list of signers), so the check looks for the
+  `gpgsig` header in the commits themselves.
+- **Tags:** a tag with a message has the alias as tagger, at `+0000`, and no
+  signature. A tag without a message has no tagger and is fine. The history
+  scan reads the tags' taggers and messages too, for emails and private
+  words.
+- `ci/check-anonymity-cases.sh`, in the whole check, tries the check on 14
+  small repositories, each with one thing added, and with no git settings of
+  the machine.
+
+Not in this item: IPv6 addresses, metadata inside pictures, and a hook
+before each push. The agent's push scripts already scan a fresh clone with
+the private words before they push.

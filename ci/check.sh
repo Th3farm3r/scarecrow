@@ -46,6 +46,7 @@ python3 -I ci/check-workflows.py
 
 step "Anonymity"
 ci/check-anonymity.sh
+sh ci/check-anonymity-cases.sh
 
 step "Licences, sources and bans ($(cargo deny --version))"
 cargo deny check bans licenses sources
