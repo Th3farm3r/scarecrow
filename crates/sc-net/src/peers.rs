@@ -3,6 +3,8 @@
 //! offences and its proof-of-work budget.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,6 +33,76 @@ pub const MAX_KNOWN_ADDRESSES: usize = 1000;
 /// How many failed dials in a row drop an address that is not a seed.
 pub const MAX_DIAL_FAILURES: u32 = 10;
 
+/// How many addresses of one IP the peer list holds (DECISIONS.md, Q155).
+pub const MAX_ADDRESSES_PER_IP: usize = 2;
+
+/// How many addresses of one group, see [`book_group`], the peer list holds
+/// (Q155).
+pub const MAX_ADDRESSES_PER_GROUP: usize = 32;
+
+/// How many addresses learned from peers of one group the peer list holds
+/// (Q155).
+pub const MAX_ADDRESSES_PER_SOURCE: usize = 64;
+
+/// What an IP address is to the peer list (Q155).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// No node can be dialed on it: unspecified, "this network",
+    /// multicast or broadcast.
+    Never,
+    /// This machine.
+    Loopback,
+    /// A local network: private, link-local, shared (100.64/10), or an IPv6
+    /// unique local or link-local address.
+    Local,
+    /// Anything else.
+    Public,
+}
+
+/// What `ip` is to the peer list. An IPv4 address written as IPv6 counts as
+/// IPv4.
+pub fn reach_of(ip: IpAddr) -> Reach {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            if a == 0 || ip.is_multicast() || ip.is_broadcast() {
+                Reach::Never
+            } else if ip.is_loopback() {
+                Reach::Loopback
+            } else if ip.is_private() || ip.is_link_local() || (a == 100 && b & 0xc0 == 64) {
+                Reach::Local
+            } else {
+                Reach::Public
+            }
+        }
+        IpAddr::V6(ip) => {
+            let first = ip.segments()[0];
+            if ip.is_unspecified() || ip.is_multicast() {
+                Reach::Never
+            } else if ip.is_loopback() {
+                Reach::Loopback
+            } else if first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80 {
+                Reach::Local
+            } else {
+                Reach::Public
+            }
+        }
+    }
+}
+
+/// The group of an IP address in the peer list: its /16 for a public IPv4
+/// address, its /32 for a public IPv6 address, and the address itself on a
+/// local network or this machine, where each machine stands alone (Q155).
+pub fn book_group(ip: IpAddr) -> Vec<u8> {
+    let ip = ip.to_canonical();
+    match (reach_of(ip), ip) {
+        (Reach::Public, IpAddr::V4(ip)) => vec![4, ip.octets()[0], ip.octets()[1]],
+        (Reach::Public, IpAddr::V6(ip)) => [&[6][..], &ip.octets()[..4]].concat(),
+        (_, IpAddr::V4(ip)) => [&[0, 4][..], &ip.octets()[..]].concat(),
+        (_, IpAddr::V6(ip)) => [&[0, 6][..], &ip.octets()[..]].concat(),
+    }
+}
+
 /// What the node stores about an address in its peer list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct AddressRecord {
@@ -45,7 +117,16 @@ pub struct AddressRecord {
 /// for each failure in a row, up to 20.
 pub const RETRY_TICKS_PER_FAILURE: u64 = 10;
 
-/// The addresses the node can dial.
+/// The addresses the node can dial (Q155):
+/// - only addresses some node could dial: public ones, and loopback or local
+///   ones only for a node that listens on such an address or has a seed on
+///   one;
+/// - at most [`MAX_ADDRESSES_PER_IP`] of one IP and
+///   [`MAX_ADDRESSES_PER_GROUP`] of one group, and at most
+///   [`MAX_ADDRESSES_PER_SOURCE`] learned from peers of one group;
+/// - when full, a new address takes the place of one chosen by a key of this
+///   node's own, which no one else can foresee, from those never connected
+///   to if there are any. Seeds are never dropped.
 #[derive(Clone, Debug, Default)]
 pub struct AddressBook {
     addresses: BTreeMap<String, AddressRecord>,
@@ -53,20 +134,118 @@ pub struct AddressBook {
     /// Not stored: a restart tries every address again.
     retry_at: BTreeMap<String, u64>,
     seeds: Vec<String>,
+    /// Each address's IP and group.
+    groups: BTreeMap<String, (IpAddr, Vec<u8>)>,
+    /// The group of the peer each address was learned from. Not stored.
+    sources: BTreeMap<String, Vec<u8>>,
+    /// Whether loopback and local addresses are learned.
+    takes_loopback: bool,
+    takes_local: bool,
+    /// The key of the choice of which address leaves a full book.
+    key: RandomState,
 }
 
 impl AddressBook {
-    /// A book holding the seed addresses and the stored peer list.
-    pub fn new(seeds: &[Multiaddr], stored: Vec<(String, AddressRecord)>) -> AddressBook {
+    /// A book holding the seed addresses and the stored peer list, for a
+    /// node that listens on `listen`. The stored addresses pass the same
+    /// checks as learned ones.
+    pub fn new(
+        seeds: &[Multiaddr],
+        listen: &[Multiaddr],
+        stored: Vec<(String, AddressRecord)>,
+    ) -> AddressBook {
+        let reaches: Vec<Reach> = seeds
+            .iter()
+            .chain(listen)
+            .filter_map(ip_of)
+            .map(reach_of)
+            .collect();
         let mut book = AddressBook {
-            addresses: stored.into_iter().collect(),
-            retry_at: BTreeMap::new(),
             seeds: seeds.iter().map(ToString::to_string).collect(),
+            takes_loopback: reaches.contains(&Reach::Loopback),
+            takes_local: reaches.contains(&Reach::Local),
+            ..AddressBook::default()
         };
-        for seed in &book.seeds {
-            book.addresses.entry(seed.clone()).or_default();
+        for seed in seeds {
+            book.insert(seed, AddressRecord::default(), None);
+        }
+        for (text, record) in stored {
+            if let Ok(address) = text.parse::<Multiaddr>()
+                && book.may_learn(&address, None)
+            {
+                book.insert(&address, record, None);
+            }
         }
         book
+    }
+
+    /// Whether `address` may join the book, learned from a peer at
+    /// `source`, if there is room.
+    fn may_learn(&self, address: &Multiaddr, source: Option<&Vec<u8>>) -> bool {
+        let Some(ip) = ip_of(address).map(|ip| ip.to_canonical()) else {
+            return false;
+        };
+        let fits = match reach_of(ip) {
+            Reach::Never => false,
+            Reach::Loopback => self.takes_loopback,
+            Reach::Local => self.takes_local,
+            Reach::Public => true,
+        };
+        let group = book_group(ip);
+        fits && self
+            .groups
+            .values()
+            .filter(|(other, _)| *other == ip)
+            .count()
+            < MAX_ADDRESSES_PER_IP
+            && self
+                .groups
+                .values()
+                .filter(|(_, other)| *other == group)
+                .count()
+                < MAX_ADDRESSES_PER_GROUP
+            && source.is_none_or(|source| {
+                self.sources
+                    .values()
+                    .filter(|other| *other == source)
+                    .count()
+                    < MAX_ADDRESSES_PER_SOURCE
+            })
+    }
+
+    fn insert(&mut self, address: &Multiaddr, record: AddressRecord, source: Option<Vec<u8>>) {
+        let text = address.to_string();
+        if let Some(ip) = ip_of(address).map(|ip| ip.to_canonical()) {
+            self.groups.insert(text.clone(), (ip, book_group(ip)));
+        }
+        if let Some(source) = source {
+            self.sources.insert(text.clone(), source);
+        }
+        self.addresses.insert(text, record);
+    }
+
+    fn remove(&mut self, text: &str) {
+        self.addresses.remove(text);
+        self.retry_at.remove(text);
+        self.groups.remove(text);
+        self.sources.remove(text);
+    }
+
+    /// Makes room for one address: drops one that is not a seed, chosen
+    /// by this node's key, from those never connected to if there are any.
+    fn make_room(&mut self) {
+        let choice = |never: bool| {
+            self.addresses
+                .iter()
+                .filter(|(text, record)| {
+                    !self.seeds.contains(text) && (!never || record.last_connected == 0)
+                })
+                .min_by_key(|(text, _)| self.key.hash_one(text))
+                .map(|(text, _)| text.clone())
+        };
+        if let Some(text) = choice(true).or_else(|| choice(false)) {
+            self.remove(&text);
+        }
     }
 
     /// Every address with its record, in address order.
@@ -74,20 +253,38 @@ impl AddressBook {
         self.addresses.iter()
     }
 
-    /// Adds an address learned from a peer, if the book has room.
-    pub fn learn(&mut self, address: &Multiaddr) {
-        if self.addresses.len() < MAX_KNOWN_ADDRESSES {
-            self.addresses.entry(address.to_string()).or_default();
+    /// Adds an address learned from a peer at `source`, or given by hand
+    /// if `None`, if it may join the book (see [`AddressBook`]). Returns
+    /// whether the book holds it.
+    pub fn learn(&mut self, address: &Multiaddr, source: Option<IpAddr>) -> bool {
+        if self.addresses.contains_key(&address.to_string()) {
+            return true;
         }
+        let source = source.map(book_group);
+        if !self.may_learn(address, source.as_ref()) {
+            return false;
+        }
+        if self.addresses.len() >= MAX_KNOWN_ADDRESSES {
+            self.make_room();
+        }
+        self.insert(address, AddressRecord::default(), source);
+        true
     }
 
     /// Records a successful connection to an address.
     pub fn connected(&mut self, address: &Multiaddr, now: u64) {
         let text = address.to_string();
         self.retry_at.remove(&text);
-        let record = self.addresses.entry(text).or_default();
-        record.last_connected = now;
-        record.failures = 0;
+        if !self.addresses.contains_key(&text) {
+            if self.addresses.len() >= MAX_KNOWN_ADDRESSES {
+                self.make_room();
+            }
+            self.insert(address, AddressRecord::default(), None);
+        }
+        if let Some(record) = self.addresses.get_mut(&text) {
+            record.last_connected = now;
+            record.failures = 0;
+        }
     }
 
     /// Records a failed dial at housekeeping tick `tick`. The wait before
@@ -104,8 +301,7 @@ impl AddressBook {
         self.retry_at
             .insert(text.clone(), tick.saturating_add(wait));
         if record.failures >= MAX_DIAL_FAILURES && !is_seed {
-            self.addresses.remove(&text);
-            self.retry_at.remove(&text);
+            self.remove(&text);
         }
     }
 
@@ -594,8 +790,123 @@ mod tests {
         assert!(!rest.rests(start + FIRST_REST));
     }
 
-    fn address(port: u16) -> Multiaddr {
-        format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()
+    /// A loopback address of its own for each `n`.
+    fn address(n: u16) -> Multiaddr {
+        format!("/ip4/127.{}.{}.1/tcp/28280", n / 256, n % 256)
+            .parse()
+            .unwrap()
+    }
+
+    /// A book of a node on loopback, with these seeds.
+    fn book_with(seeds: &[Multiaddr]) -> AddressBook {
+        AddressBook::new(seeds, &[address(9_999)], Vec::new())
+    }
+
+    fn at(text: &str) -> Multiaddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn what_each_address_is_to_the_book() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        assert_eq!(reach_of(v4(192, 0, 2, 1)), Reach::Public);
+        assert_eq!(reach_of(v4(127, 3, 0, 1)), Reach::Loopback);
+        for local in [v4(10, 0, 0, 1), v4(172, 31, 0, 1), v4(192, 168, 0, 1)] {
+            assert_eq!(reach_of(local), Reach::Local);
+        }
+        assert_eq!(reach_of(v4(169, 254, 0, 1)), Reach::Local);
+        assert_eq!(reach_of(v4(100, 64, 0, 1)), Reach::Local);
+        assert_eq!(reach_of(v4(100, 128, 0, 1)), Reach::Public);
+        for never in [
+            v4(0, 0, 0, 0),
+            v4(0, 1, 2, 3),
+            v4(224, 0, 0, 1),
+            v4(255, 255, 255, 255),
+        ] {
+            assert_eq!(reach_of(never), Reach::Never);
+        }
+        let v6 = |first| IpAddr::V6(Ipv6Addr::new(first, 0, 0, 0, 0, 0, 0, 1));
+        assert_eq!(reach_of(v6(0x2001)), Reach::Public);
+        assert_eq!(reach_of(v6(0xfd12)), Reach::Local);
+        assert_eq!(reach_of(v6(0xfe80)), Reach::Local);
+        assert_eq!(reach_of(v6(0xff02)), Reach::Never);
+        assert_eq!(reach_of("::1".parse().unwrap()), Reach::Loopback);
+        assert_eq!(reach_of("::ffff:192.0.2.1".parse().unwrap()), Reach::Public);
+        // Groups: /16, /32, and a local address alone.
+        let group = |text: &str| book_group(text.parse().unwrap());
+        assert_eq!(group("192.0.2.1"), group("192.0.2.200"));
+        assert_ne!(group("192.0.2.1"), group("198.51.100.1"));
+        assert_eq!(group("2001:db8:1::1"), group("2001:db8:ffff::1"));
+        assert_ne!(group("127.0.0.1"), group("127.0.0.2"));
+    }
+
+    #[test]
+    fn a_node_on_the_internet_learns_only_public_addresses() {
+        let mut book = AddressBook::new(&[at("/ip4/198.51.100.1/tcp/28280")], &[], Vec::new());
+        assert!(book.learn(&at("/ip4/192.0.2.1/tcp/28280"), None));
+        assert!(!book.learn(&at("/ip4/127.0.0.1/tcp/28280"), None));
+        let private = std::net::Ipv4Addr::new(10, 0, 0, 1);
+        assert!(!book.learn(&at(&format!("/ip4/{private}/tcp/28280")), None));
+        assert!(!book.learn(&at("/ip4/0.0.0.0/tcp/28280"), None));
+    }
+
+    #[test]
+    fn an_ip_a_group_and_a_source_have_limits() {
+        let mut book = AddressBook::new(&[], &[], Vec::new());
+        let source: IpAddr = "198.51.100.7".parse().unwrap();
+        // Two of one IP.
+        assert!(book.learn(&at("/ip4/192.0.2.1/tcp/1"), Some(source)));
+        assert!(book.learn(&at("/ip4/192.0.2.1/tcp/2"), Some(source)));
+        assert!(!book.learn(&at("/ip4/192.0.2.1/tcp/3"), Some(source)));
+        // Thirty-two of one /16.
+        for host in 2..=31 {
+            assert!(book.learn(&at(&format!("/ip4/192.0.2.{host}/tcp/1")), None));
+        }
+        assert!(!book.learn(&at("/ip4/192.0.2.100/tcp/1"), None));
+        // Sixty-four from one source's group, here IPv6 /32s of their own.
+        // A peer in the same /16 as the first source.
+        let other: IpAddr = "198.51.100.8".parse().unwrap();
+        for net in 0..62u16 {
+            let address = at(&format!("/ip6/2001:{net:x}::1/tcp/1"));
+            assert!(book.learn(&address, Some(other)), "{net}");
+        }
+        assert!(!book.learn(&at("/ip6/2001:ff::1/tcp/1"), Some(other)));
+        assert!(book.learn(&at("/ip6/2001:ff::1/tcp/1"), None));
+    }
+
+    #[test]
+    fn a_full_book_makes_room_and_keeps_its_seeds_and_peers() {
+        let seed = address(0);
+        let mut book = book_with(std::slice::from_ref(&seed));
+        for n in 1..MAX_KNOWN_ADDRESSES as u16 {
+            assert!(book.learn(&address(n), None));
+        }
+        book.connected(&address(1), 50);
+        assert_eq!(book.records().count(), MAX_KNOWN_ADDRESSES);
+        for n in 1_000..1_500 {
+            assert!(book.learn(&address(n), None));
+        }
+        assert_eq!(book.records().count(), MAX_KNOWN_ADDRESSES);
+        let kept: Vec<String> = book.records().map(|(text, _)| text.clone()).collect();
+        assert!(kept.contains(&seed.to_string()));
+        assert!(kept.contains(&address(1).to_string()));
+        assert!(kept.contains(&address(1_499).to_string()));
+    }
+
+    #[test]
+    fn a_stored_book_passes_the_same_checks() {
+        let stored: Vec<(String, AddressRecord)> = (1..=5)
+            .map(|port| {
+                (
+                    format!("/ip4/192.0.2.1/tcp/{port}"),
+                    AddressRecord::default(),
+                )
+            })
+            .chain([("/ip4/0.0.0.0/tcp/1".to_string(), AddressRecord::default())])
+            .collect();
+        let book = AddressBook::new(&[], &[], stored);
+        assert_eq!(book.records().count(), 2);
     }
 
     #[test]
@@ -761,8 +1072,8 @@ mod tests {
 
     #[test]
     fn a_failed_address_waits_longer_after_each_failure() {
-        let mut book = AddressBook::new(&[], Vec::new());
-        book.learn(&address(1));
+        let mut book = book_with(&[]);
+        book.learn(&address(1), None);
         book.failed(&address(1), 0);
         assert!(book.dialable(RETRY_TICKS_PER_FAILURE - 1).is_empty());
         assert_eq!(book.dialable(RETRY_TICKS_PER_FAILURE), vec![address(1)]);
@@ -777,8 +1088,8 @@ mod tests {
 
     #[test]
     fn an_address_that_keeps_failing_is_dropped_but_a_seed_is_kept() {
-        let mut book = AddressBook::new(&[address(1)], Vec::new());
-        book.learn(&address(2));
+        let mut book = book_with(&[address(1)]);
+        book.learn(&address(2), None);
         for _ in 0..MAX_DIAL_FAILURES {
             book.failed(&address(1), 0);
             book.failed(&address(2), 0);
@@ -789,18 +1100,18 @@ mod tests {
 
     #[test]
     fn the_book_holds_at_most_1000_addresses() {
-        let mut book = AddressBook::new(&[], Vec::new());
+        let mut book = book_with(&[]);
         for port in 0..1_100 {
-            book.learn(&address(port));
+            book.learn(&address(port), None);
         }
         assert_eq!(book.records().count(), MAX_KNOWN_ADDRESSES);
     }
 
     #[test]
     fn the_most_recently_connected_addresses_are_shared_first() {
-        let mut book = AddressBook::new(&[], Vec::new());
+        let mut book = book_with(&[]);
         for port in 1..=3 {
-            book.learn(&address(port));
+            book.learn(&address(port), None);
         }
         book.connected(&address(2), 50);
         book.connected(&address(3), 10);

@@ -3277,3 +3277,46 @@ Tested:
 
 On rc.4's code: in the first case the fresh node is still at genesis after
 45 s; in the second, after 20 s.
+
+### Q155. The peer list: what is learned, limits, room, and spread dials (2026-12-21)
+
+The audit of rc.4 (network F5) found that the peer list learned anything:
+any address a peer listed, up to 1,000, never dropping one but after 10
+failed dials. Nothing checked that an address could be dialed at all, or
+limited how many shared one IP. Outbound dials took the most recently
+connected addresses, with no rule on where they were. One host listening
+on many ports could fill the list, and over a few reconnects take every
+outbound slot. The list is stored, so this survived restarts. And every
+node could be made to dial third parties or a local network.
+
+- **What is learned:** only addresses some node could dial. A public
+  address always; a loopback address only by a node that listens on one or
+  has a seed on one; a local one (private, link-local, shared 100.64/10,
+  IPv6 unique local or link-local) likewise. Never an unspecified, "this
+  network" (0/8), multicast or broadcast address.
+- **Limits:** 2 addresses of one IP, 32 of one group, and 64 learned from
+  peers of one group. A group is a /16 for public IPv4, a /32 for public
+  IPv6, and the address itself on a local network or this machine, where
+  each machine stands alone.
+- **Room:** a full list of 1,000 makes room for a new address by dropping
+  one chosen with a key of this node's own (std's randomly keyed hasher),
+  from those never connected to if there are any. Seeds are never dropped.
+- **The stored list** passes the same checks when it is loaded.
+- **Outbound dials** go to at most one address of each group at a time.
+
+Not done here: the audit's last point, one outbound slot always kept for a
+seed or an earlier peer. Item 7 did not ask for it, and it would keep the
+seeds' inbound slots full; it can be a later decision.
+
+Tested:
+- A peer lists 64 ports of one IP: 2 are learned.
+- A peer lists 224 hosts, 32 at a time: 64 are learned.
+- A node on loopback is given private, link-local, shared, unspecified,
+  multicast and broadcast addresses, IPv4 and IPv6, and one loopback
+  address: it learns only the loopback one.
+- Unit tests of what each address is and its group, of a node on the
+  internet, of the limits, of a full list keeping its seeds and the peers it
+  connected to, and of a stored list.
+
+On rc.4's code: 64 of the one host and 224 from the one source are learned,
+and every address of the third test.

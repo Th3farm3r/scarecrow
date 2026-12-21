@@ -68,7 +68,7 @@ use crate::headers::{
     headers_after, locator,
 };
 use crate::peers::{
-    AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_OFFENCES, Peer, Slot,
+    AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_OFFENCES, Peer, Slot, book_group,
     inbound_allowed, ip_of, to_evict,
 };
 use crate::pool::{PoolError, TxPool};
@@ -593,6 +593,8 @@ pub struct Node {
     /// request but handshakes and peer lists without an answer.
     claimed: Option<(u64, u64)>,
     silent: bool,
+    /// For tests: what to answer a request for peers with.
+    peers_answer: Option<Vec<String>>,
     withheld: Vec<ResponseChannel<Response>>,
     /// For tests: what to answer a request for a share chain with, from
     /// the tip asked for.
@@ -705,7 +707,7 @@ impl Node {
                     .map(|record| (address, record))
             })
             .collect();
-        let book = AddressBook::new(&config.seeds, stored_peers);
+        let book = AddressBook::new(&config.seeds, &config.listen, stored_peers);
         let stored_bans = chain
             .storage()
             .bans()?
@@ -766,6 +768,7 @@ impl Node {
             held: Vec::new(),
             claimed: None,
             silent: false,
+            peers_answer: None,
             share_chain_answer: None,
             withheld: Vec::new(),
         })
@@ -988,7 +991,7 @@ impl Node {
 
     /// Dials an address now.
     pub fn dial(&mut self, address: Multiaddr) {
-        self.book.learn(&address);
+        self.book.learn(&address, None);
         let options = DialOpts::unknown_peer_id().address(address.clone()).build();
         let connection = options.connection_id();
         if self.swarm.dial(options).is_ok() {
@@ -1030,6 +1033,13 @@ impl Node {
     #[doc(hidden)]
     pub fn claim_heights(&mut self, block: u64, share: u64) {
         self.claimed = Some((block, share));
+    }
+
+    /// Answers every request for peers with `addresses`. For tests of peers
+    /// that fill peer lists.
+    #[doc(hidden)]
+    pub fn answer_peers_with(&mut self, addresses: Vec<String>) {
+        self.peers_answer = Some(addresses);
     }
 
     /// Keeps every request but handshakes and peer lists without an answer.
@@ -2050,6 +2060,9 @@ impl Node {
                         .collect(),
                 )
             }
+            Request::Peers if self.peers_answer.is_some() => {
+                Response::Peers(self.peers_answer.clone().unwrap_or_default())
+            }
             Request::Peers => Response::Peers(self.book.to_share(MAX_PEERS_PER_RESPONSE)),
         };
         let Some(kind) = kind.filter(|_| !matches!(response, Response::Refused)) else {
@@ -2124,7 +2137,8 @@ impl Node {
             && let Some(address) = with_port(&state.address, handshake.listen_port)
         {
             state.announced = Some(address.clone());
-            self.book.learn(&address);
+            let source = ip_of(&state.address);
+            self.book.learn(&address, source);
             self.peers_dirty = true;
         }
         state.handshake = Some(handshake);
@@ -2218,11 +2232,15 @@ impl Node {
                 }
             }
             (Pending::Peers, Response::Peers(addresses)) => {
+                let source = self
+                    .peers
+                    .get(&peer)
+                    .and_then(|state| ip_of(&state.address));
                 for address in addresses.iter().take(MAX_PEERS_PER_RESPONSE) {
                     if let Ok(address) = address.parse::<Multiaddr>()
                         && is_tcp_address(&address)
+                        && self.book.learn(&address, source)
                     {
-                        self.book.learn(&address);
                         self.peers_dirty = true;
                     }
                 }
@@ -2678,6 +2696,16 @@ impl Node {
             let (outbound, _) = self.connection_counts();
             let free =
                 (self.config.max_outbound as usize).saturating_sub(outbound + self.dialing.len());
+            // At most one outbound connection to each group (Q155).
+            let mut groups: BTreeSet<Vec<u8>> = self
+                .peers
+                .values()
+                .filter(|state| state.outbound)
+                .map(|state| &state.address)
+                .chain(self.dialing.values())
+                .filter_map(ip_of)
+                .map(book_group)
+                .collect();
             let candidates: Vec<Multiaddr> = self
                 .book
                 .dialable(self.ticks)
@@ -2686,6 +2714,7 @@ impl Node {
                 .filter(|address| {
                     ip_of(address).is_none_or(|ip| !self.bans.is_address_banned(ip, now))
                 })
+                .filter(|address| ip_of(address).is_none_or(|ip| groups.insert(book_group(ip))))
                 .take(free)
                 .collect();
             for address in candidates {
