@@ -52,7 +52,7 @@ export MSYS2_ARG_CONV_EXCL='*'
 target=x86_64-pc-windows-msvc
 cd "$root/source"
 cargo fetch --locked --target $target
-cargo build --frozen --release --target $target --package sc-node --package sc-wallet --bins
+cargo build --frozen --release --target $target --package sc-node --package sc-wallet --package sc-release --bins
 # Named in the log, because another version may give other bytes.
 cmake --version | head -n 1
 nasm --version
@@ -63,9 +63,11 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Car
 name=scarecrow-$version-windows-x86_64
 files=$root/files/$name
 mkdir -p "$files"
-cp "$root/target/$target/release/scarecrowd.exe" "$root/target/$target/release/scarecrow-cli.exe" \
-    README.md LICENSE-MIT LICENSE-APACHE "$files/"
-python -I release/third-party-licences.py $target sc-node sc-wallet > "$files/THIRD-PARTY-LICENCES.txt"
+for binary in scarecrowd scarecrow-cli scarecrow-release; do
+    cp "$root/target/$target/release/$binary.exe" "$files/"
+done
+cp README.md LICENSE-MIT LICENSE-APACHE "$files/"
+python -I release/third-party-licences.py $target sc-node sc-wallet sc-release > "$files/THIRD-PARTY-LICENCES.txt"
 python -I release/zip.py "$(windows "$root/files")" "$(windows "$out/$name.zip")" "$SOURCE_DATE_EPOCH"
 
 cd "$repository"

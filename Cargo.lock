@@ -3340,6 +3340,7 @@ version = "0.1.0-rc.2"
 dependencies = [
  "getrandom 0.4.4",
  "hex",
+ "sc-private-file",
  "sc-wallet",
  "serde_json",
  "slh-dsa",

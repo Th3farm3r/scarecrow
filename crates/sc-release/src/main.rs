@@ -66,8 +66,29 @@ fn sign(secret: &Path, file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The public key file's text. Windows PowerShell 5.1 writes `echo … > file`
+/// in UTF-16 with a byte order mark, and some editors put a mark before UTF-8:
+/// both are read too.
+fn key_text(bytes: Vec<u8>) -> Result<String, String> {
+    let not_text = || "the public key is not text".to_string();
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let (pairs, odd) = rest.as_chunks::<2>();
+        if !odd.is_empty() {
+            return Err(not_text());
+        }
+        let units: Vec<u16> = pairs.iter().map(|pair| unit(*pair)).collect();
+        String::from_utf16(&units).map_err(|_| not_text())
+    };
+    match bytes.as_slice() {
+        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8(rest.to_vec()).map_err(|_| not_text()),
+        _ => String::from_utf8(bytes).map_err(|_| not_text()),
+    }
+}
+
 fn check(public: &Path, file: &Path, signature: &Path) -> Result<(), String> {
-    let key = String::from_utf8(read(public)?).map_err(|_| "the public key is not text")?;
+    let key = key_text(read(public)?)?;
     verify(&key, &read(file)?, &read(signature)?).map_err(|error| error.to_string())?;
     println!("Good signature.");
     Ok(())
@@ -95,6 +116,8 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
+            // A double click shows the help in a window that stays open.
+            sc_private_file::hold_a_lone_console();
             ExitCode::FAILURE
         }
     }

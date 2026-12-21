@@ -2405,6 +2405,8 @@ release notes name the version of Visual Studio.
 
 `scarecrow-release` is not in the Windows archive, because the page names
 `scarecrowd` and `scarecrow-cli` only. It can be built from source there.
+(Changed by Q162: it is in the archive now, and the archive is in the signed
+list.)
 
 ### Q130. RandomX's compiler on Apple silicon (A1, 2026-12-16)
 
@@ -3592,3 +3594,43 @@ and so every address.
 Tested: `new-wallet` and `restore` with `straw1` are refused with the
 reason and leave no file; `restore` with 8 characters works. Seven
 two-byte letters are too few. On rc.4 `new-wallet` took `straw1`.
+
+### Q162. Windows users can check a release (2026-12-21)
+
+The audit (to-agent/0082, item 16): the download page tells Windows users to
+check the Farmer's signature, but `scarecrow-release` was only in the Linux
+archive, and the Windows archive was in no signed list. The decision, as
+asked: `scarecrow-release.exe` goes in the Windows archive, every file users
+download is in the signed list, and the pages say how.
+
+- `release/build-windows.sh` builds `sc-release` too. Like the other two
+  programs, `scarecrow-release.exe` started with a double click says that it
+  runs in a terminal and waits for Enter.
+- `release/list.sh` joins the lists of the builds (`SHA256SUMS` of the Linux
+  build, `SHA256SUMS-windows`, and any other list in the folder) into one
+  `SHA256SUMS` that names every file of the release, after each build's list
+  has checked out. The Farmer signs that one list.
+- `release/check-list.sh` checks a release folder as a user meets it: every
+  file is in `SHA256SUMS` with its checksum, and each archive holds the
+  verifier.
+- `scarecrow-release verify` reads a key file that Windows PowerShell 5.1
+  wrote with `echo … > file`, which is UTF-16 with a byte order mark, and
+  UTF-8 with a mark. Without this, the page's own command failed on Windows
+  with "the public key is not text".
+- Checking a release with the verifier inside it proves less than checking
+  it with one built or checked before. That was already so on Linux, and the
+  pages say so. Default: no separate verifier download; the first check can
+  use a verifier built from source.
+
+Tested:
+- `ci/check-release-list.sh`, in the whole check: a release passes only if
+  both archives are in the one list and hold the verifier.
+- rc.4's real files failed `release/check-list.sh`: the Windows archive is
+  not in `SHA256SUMS`, and holds no `scarecrow-release.exe`.
+- `a_key_written_in_windows_powershell_is_read`: UTF-16 in both byte orders,
+  UTF-8 with a mark, and CR LF are read; UTF-16 without its mark, or cut
+  short, is not. It failed on rc.4.
+- `ci/try-verify.ps1`, in the Windows release job: in Windows PowerShell 5.1,
+  with the release archive just built, it follows the page's steps 2 and 3
+  with a test key and must print `Good signature.`; a changed list must
+  fail. On rc.4 it failed: no `scarecrow-release.exe` in the archive.

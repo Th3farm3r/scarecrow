@@ -9,7 +9,7 @@ $work = Join-Path $env:RUNNER_TEMP "double-click"
 Expand-Archive -Force $Archive $work
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
-foreach ($name in "scarecrow-cli", "scarecrowd") {
+foreach ($name in "scarecrow-cli", "scarecrowd", "scarecrow-release") {
     $program = (Get-ChildItem -Recurse $work -Filter "$name.exe").FullName
     # A new console, as Explorer gives a program that is double-clicked. The
     # node gets a mistake to end with, as it would never end by itself.

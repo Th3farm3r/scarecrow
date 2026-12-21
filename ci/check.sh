@@ -38,6 +38,9 @@ ci/check-unsafe.sh
 step "The runtime boundary"
 ci/check-runtime.sh
 
+step "The release lists: one signed list, scarecrow-release in both archives"
+ci/check-release-list.sh
+
 step "Anonymity"
 ci/check-anonymity.sh
 

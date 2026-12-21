@@ -42,17 +42,18 @@ says how to report a problem.
 
 ## Getting a release
 
-Releases are for x86-64 Linux: `scarecrow-<version>-linux-x86_64.tar.gz`,
-`SHA256SUMS` and its signature, `SHA256SUMS.sig`. The archive holds
-`scarecrowd`, `scarecrow-cli` and `scarecrow-release`. On other systems,
-[build from source](#building).
+Releases are for x86-64 Linux and Windows:
+`scarecrow-<version>-linux-x86_64.tar.gz`,
+`scarecrow-<version>-windows-x86_64.zip`, `SHA256SUMS`, which names every file
+of the release, and its signature, `SHA256SUMS.sig`. Each archive holds
+`scarecrowd`, `scarecrow-cli` and `scarecrow-release`, with `.exe` on Windows.
+On other systems, [build from source](#building).
 
-The node and the wallet also build and pass their tests on x86-64 Windows.
-`release/build-windows.sh` makes `scarecrow-<version>-windows-x86_64.zip` with
-`scarecrowd.exe` and `scarecrow-cli.exe`, and GitHub Actions runs it for each
-commit. It builds in `C:\scarecrow-build`. No other folder on `C:` may begin with
-"scarec": Windows numbers such folders in their short names, which end up in the
-programs and change their bytes. Those files are not signed or published yet.
+`release/build-windows.sh` makes the Windows archive, and GitHub Actions runs
+it for each commit. It builds in `C:\scarecrow-build`. No other folder on `C:`
+may begin with "scarec": Windows numbers such folders in their short names,
+which end up in the programs and change their bytes. `release/list.sh` joins
+the lists of both builds into the one `SHA256SUMS` that is signed (Q162).
 
 ### Verifying it
 
@@ -67,8 +68,20 @@ It is also in `release/scarecrow-release.pub` and on
 
 ```
 scarecrow-release verify release/scarecrow-release.pub SHA256SUMS
-sha256sum --check SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
 ```
+
+On Windows, in PowerShell, in the folder of the downloads:
+
+```
+Expand-Archive scarecrow-<version>-windows-x86_64.zip .
+echo f963574d19af7a991b276ad858e82902ef9d4ecf49b90a7e2c1fb6ea086000a1 > scarecrow-release.pub
+.\scarecrow-<version>-windows-x86_64\scarecrow-release.exe verify scarecrow-release.pub SHA256SUMS
+Get-FileHash scarecrow-<version>-windows-x86_64.zip
+```
+
+The last line's checksum must be the one beside the file's name in
+`SHA256SUMS`. Large and small letters are the same.
 
 The first time, build the verifier from this repository rather than take it
 from the archive you are checking. It needs no RandomX and no CMake:
