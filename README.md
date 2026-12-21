@@ -140,8 +140,10 @@ mined without it are lost when the node meets the real chain:
   A node of another release or genesis connects, but is not such a peer.
 - With no peer for 2 minutes it pauses, and goes on by itself once a peer is
   back and the node has caught up again.
-- No single peer can hold it back: if a peer claims a higher block and
-  nothing new arrives for 10 minutes, the miner begins anyway, and says so.
+- No single peer can hold it back. A peer that claims a higher block
+  counts only until asking it brings nothing new. And if no new block
+  arrives for 10 minutes while the node catches up, the miner begins
+  anyway, and says so.
 - `--mine-alone` lets the miner, started by `--mine` or over the RPC, work
   without peers, for private networks and tests.
 
@@ -199,7 +201,7 @@ IP address.
 | `lift_ban` | a ban as `get_bans` names it | Lifts it. Local address only |
 | `disconnect_peer` | peer ID | Closes the connection; the peer may come back. Local address only |
 | `get_traffic` | | Bytes each way: a second now, since the start, and by quarter hour for two days, on the wire and by kind (shares, blocks, transfers, catching up). Also the upload limit. Local address only |
-| `set_upload_limit` | bytes a second, 0 for none | Limits only the answers to nodes that catch up. Local address only |
+| `set_upload_limit` | bytes a second, 0 for none | Limits the answers to other nodes' requests, shared fairly between them. Gossip and the node's own shares and blocks are not held back. Local address only |
 | `get_window_at` | share height | The payout window, summed by miner, as it was at that height of the best share chain. Local address only |
 | `get_block_list` | from, to | At most 1,000 blocks of the best chain: height, ID, time, share height, finder, number of transfers. Local address only |
 | `subscribe` | | Over WebSocket: new shares, new blocks and best-chain changes |

@@ -2620,7 +2620,8 @@ consensus or what nodes say to each other. Defaults:
   differs from UTC by a quarter hour's fraction is not a case.
 - A peer's **answer time** is that of its last handshake, which asks it for
   no work and comes every 5 seconds.
-- **The upload limit** holds back only answers to catch-up requests: headers,
+- **The upload limit** (Q158 changed this: every answer now keeps to it,
+  shared fairly between peers) holds back only answers to catch-up requests: headers,
   share chains, and batches of more than one block or share. A single block
   or share asked for is part of something new and goes at once, and so do
   the node's own shares and blocks and what gossip passes on. An answer that
@@ -3365,3 +3366,88 @@ outbound one to the same peer (both nodes dialed at once) now takes an
 inbound slot like any newcomer. Since Q152 raised libp2p's own limit, nothing
 counted it, and `a_node_keeps_to_its_connection_limits` failed 3 runs in 10
 with 3 or 4 inbound peers of 2. With the fix it passed 20 runs in 20.
+
+### Q157. A peer that claims more than it has cannot keep a node catching up (2026-12-21)
+
+The audit of rc.4 (network F7) found that `is_syncing` was true while any
+peer claimed a higher block in its handshake or its gossip, and resting
+the peer changed nothing. The miner's gate waits while the node catches up,
+and its way out, 10 minutes with nothing new, watched the best share. On a
+live network honest shares arrive every few seconds, so one liar kept a
+miner that had not begun, and the wallet (Q144), waiting for as long as it
+stayed connected.
+
+- **A peer counts toward "catching up" only while it has never failed to
+  bring something new since it last helped** (`Rest::is_clean`, Q148), and
+  does not rest. A liar counts until the node first asks it for headers and
+  gets nothing new.
+- **The gate's way out watches the best block,** not the best share: 10
+  minutes with no new block while the node catches up, and the miner
+  begins, and says so.
+
+Tested:
+- A fresh node meets an honest seed and a peer that claims a far higher
+  block than it has. Once it has the honest tip it no longer catches up,
+  within 30 s, and stays so with the liar connected. On rc.4 it caught up
+  for ever.
+- The gate: with the best block still and a new share every 10 s, the miner
+  begins after 10 minutes. On rc.4 it waited for ever.
+
+### Q158. What one peer can make a node send and check (2026-12-21)
+
+The audit of rc.4 found (network F8, F9):
+- the upload limit was one queue for all, first come first served, and only
+  for answers to catch-up requests. A peer that kept asking held the next
+  15 s of it, so every newcomer was refused; and a request for one block
+  was never held back, so asking for one in a loop filled the upload
+  whatever limit was set;
+- with no limit, which is how seeds run, nothing bounded what one peer
+  could make a node send, and an ID asked for 8 times in one request was
+  answered 8 times.
+
+The designer added (to-agent/0084): a limit for each peer on transactions
+passed on by gossip, since a sender with coins can make every node check a
+signature for each.
+
+- **Every answer keeps to a rate for its peer**, 256 KiB a second, with or
+  without an upload limit, single shares and blocks too. An answer that
+  would wait more than 15 s for it is refused, as is any request from a
+  peer with 32 answers waiting. A peer already that far behind is refused
+  before its answer is built. Handshakes and peer lists are not limited.
+- **The upload limit, if set, is shared by start-time fair queuing:** each
+  answer is tagged with the later of the tag of the answer sent last and
+  the end of its peer's previous answer, in bytes, and answers go in tag
+  order at the limit's rate. A peer that keeps asking pushes its own tags
+  ever later and waits behind everyone else; it is the one refused. A
+  newcomer's first answer waits for at most one answer of each other peer.
+  A peer gets about its share of the limit: a node that asks for more than
+  15 s of its share at once is refused for the rest, and asks elsewhere.
+- **An ID asked for twice in one request is answered once.**
+- **libp2p's bound on streams per connection** is 36, room for 16 requests
+  each way, instead of 100.
+- **Each peer may pass on 200 transactions by gossip at once, then 10 a
+  second.** The rest are dropped unchecked and not passed on, with no
+  offence: an honest peer can relay a burst of someone else's. The stat
+  `transactions_over_budget` counts them.
+
+The rate of 256 KiB a second lets a node fetch a month of the test
+network's chain from one peer in about a quarter of an hour. With 72 peers
+reading slowly, what waits in memory is bounded by the rate times the 30 s
+a request may take.
+
+Not done: the audit's note that each answer is encoded twice, once for its
+size and once to send it. It costs time, not bytes.
+
+Tested:
+- A hog asks node 0, which has an upload limit, for share chains and
+  headers without end; a newcomer then catches up from node 0 with none of
+  its requests refused. On rc.4 its first request was refused (it still
+  caught up, one share at a time, through the single-share requests the
+  limit did not count).
+- A hog asks for one block 20 times every 50 ms against a limit of
+  40,000 bytes a second: node 0 sends 40,700 a second. On rc.4, 118,000.
+- One block asked for 8 times in one request comes back once; a hog asking
+  as fast as it can gets 255,000 bytes a second from a node with no limit.
+  On rc.4 the block came back 8 times, with no bound on the rate.
+- A sender with coins gossips 1,000 valid transfers: the node takes 216 in
+  3 s. On rc.4 it took 422 in 7 s, as fast as they came.

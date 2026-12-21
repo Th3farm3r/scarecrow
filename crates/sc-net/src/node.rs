@@ -34,7 +34,7 @@
 //! When a reorganization undoes blocks, their transactions go back into the
 //! pool if they are still valid.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,6 +61,7 @@ use sc_primitives::{Block, Hash256, Network, Share, Transaction};
 use sc_sharechain::{ComputedPow, KnownBlocks, PowJob, ShareError};
 use tokio::sync::mpsc;
 
+use crate::answers::{Answers, Offer};
 use crate::clock::Clock;
 use crate::codec::Codec;
 use crate::headers::{
@@ -286,6 +287,8 @@ pub struct NodeStats {
     /// Answers that were not what their request asked for: refused whole,
     /// before anything in them is looked at (DECISIONS.md, Q151).
     pub unfit_answers: u64,
+    /// Transactions from peers past their budget, dropped unchecked (Q158).
+    pub transactions_over_budget: u64,
     /// Shares and blocks received in answers to requests.
     pub items_received: u64,
     /// Requests not sent because what they would ask for waits already in
@@ -588,7 +591,8 @@ pub struct Node {
     asked_at: BTreeMap<OutboundRequestId, Instant>,
     /// Answers to catch-up requests that the upload limit holds back, and
     /// when each may go.
-    held: Vec<(Instant, ResponseChannel<Response>, Response)>,
+    /// Answers waiting for their peer's rate or the upload limit (Q158).
+    answers: Answers<PeerId, (ResponseChannel<Response>, Response, Kind)>,
     /// For tests: heights to claim in handshakes, and whether to keep every
     /// request but handshakes and peer lists without an answer.
     claimed: Option<(u64, u64)>,
@@ -596,6 +600,8 @@ pub struct Node {
     /// For tests: what to answer a request for peers with.
     peers_answer: Option<Vec<String>>,
     withheld: Vec<ResponseChannel<Response>>,
+    /// Answers to requests sent with [`Node::ask_raw`], kept for tests.
+    raw_answers: Option<Vec<Response>>,
     /// For tests: what to answer a request for a share chain with, from
     /// the tip asked for.
     share_chain_answer: Option<ShareChainAnswer>,
@@ -637,7 +643,11 @@ impl Node {
         let sync = request_response::Behaviour::with_codec(
             Codec,
             [(protocol, ProtocolSupport::Full)],
-            request_response::Config::default().with_request_timeout(Duration::from_secs(30)),
+            request_response::Config::default()
+                .with_request_timeout(Duration::from_secs(30))
+                // Room for this node's requests and the peer's, 16 each,
+                // instead of libp2p's 100 (Q158).
+                .with_max_concurrent_streams(2 * MAX_REQUESTS_PER_PEER as usize + 4),
         );
         let limits = connection_limits::Behaviour::new(
             connection_limits::ConnectionLimits::default()
@@ -765,12 +775,13 @@ impl Node {
             peers_dirty: false,
             traffic: Traffic::new(meter, Instant::now()),
             asked_at: BTreeMap::new(),
-            held: Vec::new(),
+            answers: Answers::new(Instant::now()),
             claimed: None,
             silent: false,
             peers_answer: None,
             share_chain_answer: None,
             withheld: Vec::new(),
+            raw_answers: None,
         })
     }
 
@@ -837,14 +848,20 @@ impl Node {
     }
 
     /// Whether the node is catching up: it is fetching headers, or a peer
-    /// has a higher best block.
+    /// claims a higher best block and has not yet failed to bring anything
+    /// when asked. A peer that claims more than it has counts only until
+    /// it is asked (DECISIONS.md, Q157).
     pub fn is_syncing(&self) -> bool {
         let ours = self.chain.best_block().height();
+        let now = Instant::now();
         self.headers_from.is_some()
             || self.peers.values().any(|peer| {
-                peer.handshake
-                    .as_ref()
-                    .is_some_and(|handshake| handshake.best_block_height > ours)
+                peer.rest.is_clean()
+                    && !peer.rest.rests(now)
+                    && peer
+                        .handshake
+                        .as_ref()
+                        .is_some_and(|handshake| handshake.best_block_height > ours)
             })
     }
 
@@ -987,6 +1004,7 @@ impl Node {
     /// second. `None` or zero: no limit.
     pub fn set_upload_limit(&mut self, limit: Option<u64>) {
         self.traffic.set_limit(limit, Instant::now());
+        self.answers.set_limit(self.traffic.limit(), Instant::now());
     }
 
     /// Dials an address now.
@@ -1028,11 +1046,32 @@ impl Node {
         self.submit(Item::Block(block))
     }
 
+    /// The first 64 answers to requests sent with [`Node::ask_raw`].
+    #[doc(hidden)]
+    pub fn raw_answers(&self) -> Vec<Response> {
+        self.raw_answers.clone().unwrap_or_default()
+    }
+
     /// Claims these block and share heights in handshakes. For tests of
     /// peers that lie.
     #[doc(hidden)]
     pub fn claim_heights(&mut self, block: u64, share: u64) {
         self.claimed = Some((block, share));
+    }
+
+    /// Sends `request` to `peer` `count` times, outside the node's own
+    /// limits and bookkeeping: their answers are dropped. For tests of
+    /// peers that ask too much.
+    #[doc(hidden)]
+    pub fn ask_raw(&mut self, peer: PeerId, request: crate::protocol::Request, count: usize) {
+        self.raw_answers.get_or_insert_with(Vec::new);
+        for _ in 0..count {
+            let _ = self
+                .swarm
+                .behaviour_mut()
+                .sync
+                .send_request(&peer, request.clone());
+        }
     }
 
     /// Answers every request for peers with `addresses`. For tests of peers
@@ -1950,6 +1989,15 @@ impl Node {
     }
 
     fn on_gossip_transaction(&mut self, source: PeerId, data: &[u8]) -> MessageAcceptance {
+        let now = Instant::now();
+        if !self
+            .peers
+            .get_mut(&source)
+            .is_some_and(|peer| peer.transactions.take(now))
+        {
+            self.stats.transactions_over_budget += 1;
+            return MessageAcceptance::Ignore;
+        }
         let Ok(transaction) = sc_primitives::decode::<Transaction>(data) else {
             self.offence(source);
             return MessageAcceptance::Reject;
@@ -2013,6 +2061,15 @@ impl Node {
                 Response::Handshake(self.our_handshake())
             }
             _ if !handshaken => Response::Refused,
+            // Not even built for a peer that has asked for all it may (Q158).
+            Request::Blocks(_)
+            | Request::Shares(_)
+            | Request::Headers { .. }
+            | Request::ShareChain { .. }
+                if self.answers.over(&peer, Instant::now()) =>
+            {
+                Response::Refused
+            }
             Request::Blocks(_)
             | Request::Shares(_)
             | Request::Headers { .. }
@@ -2027,8 +2084,9 @@ impl Node {
                 &locator,
                 max.min(MAX_HEADERS_PER_REQUEST),
             )),
+            // An ID asked for twice is answered once (Q158).
             Request::Blocks(ids) => Response::Blocks(
-                ids.iter()
+                distinct(&ids)
                     .take(MAX_BLOCKS_PER_REQUEST)
                     .filter(|id| *id != self.chain.blocks().genesis_id())
                     .filter_map(|id| self.chain.blocks().get(id))
@@ -2036,7 +2094,7 @@ impl Node {
                     .collect(),
             ),
             Request::Shares(ids) => Response::Shares(
-                ids.iter()
+                distinct(&ids)
                     .take(usize::from(MAX_SHARES_PER_REQUEST))
                     .filter(|id| *id != self.chain.shares().genesis_id())
                     .filter_map(|id| self.chain.shares().get(id))
@@ -2073,25 +2131,14 @@ impl Node {
                 .send_response(channel, response);
             return;
         };
+        // Every answer keeps to its peer's rate, and to the upload limit
+        // if one is set, a single share or block too (Q158).
         let size = response.encoded_len();
-        // Only answers to a node that catches up wait for the upload limit.
-        // A single share or block asked for is part of something new.
-        let now = Instant::now();
-        let at = if kind == Kind::CatchUp {
-            self.traffic.when_to_answer(size, now)
-        } else {
-            Some(now)
-        };
-        match at {
-            None => {
-                let _ = self
-                    .swarm
-                    .behaviour_mut()
-                    .sync
-                    .send_response(channel, Response::Refused);
-            }
-            Some(at) if at > now => self.held.push((at, channel, response)),
-            Some(_) => {
+        match self
+            .answers
+            .offer(peer, size, (channel, response, kind), Instant::now())
+        {
+            Offer::Now((channel, response, kind)) => {
                 self.traffic.sent(kind, size);
                 let _ = self
                     .swarm
@@ -2099,18 +2146,21 @@ impl Node {
                     .sync
                     .send_response(channel, response);
             }
+            Offer::Later => {}
+            Offer::Refused((channel, _, _)) => {
+                let _ = self
+                    .swarm
+                    .behaviour_mut()
+                    .sync
+                    .send_response(channel, Response::Refused);
+            }
         }
     }
 
-    /// Sends the held-back answers whose time has come.
+    /// Sends the waiting answers whose time has come.
     fn send_held(&mut self) {
-        let now = Instant::now();
-        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
-            .into_iter()
-            .partition(|(at, _, _)| *at <= now);
-        self.held = later;
-        for (_, channel, response) in due {
-            self.traffic.sent(Kind::CatchUp, response.encoded_len());
+        for (channel, response, kind) in self.answers.due(Instant::now()) {
+            self.traffic.sent(kind, response.encoded_len());
             let _ = self
                 .swarm
                 .behaviour_mut()
@@ -2152,6 +2202,9 @@ impl Node {
     ) -> Result<(), NetError> {
         let asked_at = self.asked_at.remove(&request_id);
         let Some((_, pending)) = self.requests.remove(&request_id) else {
+            if let Some(raw) = self.raw_answers.as_mut().filter(|raw| raw.len() < 64) {
+                raw.push(response);
+            }
             return Ok(());
         };
         if let Some(state) = self.peers.get_mut(&peer) {
@@ -2627,6 +2680,7 @@ impl Node {
     }
 
     fn on_disconnected(&mut self, peer: PeerId) {
+        self.answers.forget(&peer);
         if let Some(state) = self.peers.remove(&peer) {
             if self.departed.len() >= MAX_DEPARTED {
                 self.departed.pop_front();
@@ -3025,7 +3079,7 @@ impl Node {
         let mut tick = tokio::time::interval(self.config.tick);
         let result = loop {
             let write_out_at = self.chain.storage().write_out_at();
-            let held_until = self.held.iter().map(|(at, _, _)| *at).min();
+            let held_until = self.answers.wake_at();
             tokio::select! {
                 event = self.swarm.select_next_some() => {
                     if let Err(error) = self.on_swarm_event(event) {
@@ -3190,6 +3244,12 @@ pub struct BanView {
     pub by_hand: bool,
     /// When it ends, by the node's clock.
     pub until: u64,
+}
+
+/// The IDs of a request, each once, in the order first asked.
+fn distinct(ids: &[Hash256]) -> impl Iterator<Item = &Hash256> {
+    let mut seen = HashSet::new();
+    ids.iter().filter(move |id| seen.insert(**id))
 }
 
 /// What a request asks for, for the traffic counts: `None` for the

@@ -9,9 +9,10 @@
 //!   connection; the peer may come back.
 //! - `get_traffic`: bytes each way now, since the node started, and by
 //!   quarter hour for two days, on the wire and by kind.
-//!   `set_upload_limit <bytes a second>` limits only the answers to nodes
-//!   that catch up; 0 lifts it. The node's own shares and blocks, and new
-//!   ones it passes on, are never held back.
+//!   `set_upload_limit <bytes a second>` limits the answers to other
+//!   nodes' requests, shared fairly between them; 0 lifts it. The node's
+//!   own shares and blocks, and new ones it passes on by gossip, are never
+//!   held back (Q158).
 //! - `get_window_at <share height>`: the payout window, summed by miner, as
 //!   it was when the share at that height on the best share chain was the
 //!   newest.
@@ -143,7 +144,7 @@ pub struct TrafficInfo {
     /// The quarter hours of the last two days, oldest first. A program sums
     /// those from its own midnight.
     pub slices: Vec<TrafficSlice>,
-    /// The upload limit for answers to nodes that catch up, in bytes a
+    /// The upload limit for answers to other nodes' requests, in bytes a
     /// second, or `null` for none.
     pub upload_limit: Option<u64>,
 }

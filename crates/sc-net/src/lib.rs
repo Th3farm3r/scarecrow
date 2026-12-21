@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod answers;
 pub mod clock;
 pub mod codec;
 pub mod headers;
@@ -34,6 +35,7 @@ pub use node::{
     BanView, CATCHING_UP_AFTER_SECS, Config, NetError, Node, NodeClient, NodeEvent, NodeHandle,
     NodeStats, PeerView, start,
 };
+pub use peers::{GOSSIP_TRANSACTION_BURST, GOSSIP_TRANSACTIONS_A_SECOND};
 pub use pool::{PoolError, TxPool};
 pub use verify::{PowFactory, catch_up_workers, default_workers};
 

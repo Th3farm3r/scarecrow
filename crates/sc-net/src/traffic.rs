@@ -32,9 +32,9 @@ use futures::{AsyncRead, AsyncWrite};
 pub const SLICE_SECONDS: u64 = 15 * 60;
 /// How many slices are kept: two days.
 pub const SLICES: usize = 2 * 24 * 4;
-/// The longest an answer to a catch-up request waits for the upload limit.
-/// Past that it is refused, and the peer asks another node: it waits 30
-/// seconds for an answer.
+/// The longest an answer waits for its peer's rate or the upload limit
+/// (Q158). Past that it is refused, and the peer asks another node: it waits
+/// 30 seconds for an answer.
 pub const MOST_HELD_BACK: Duration = Duration::from_secs(15);
 
 /// Bytes each way on some connections.
@@ -241,8 +241,6 @@ pub struct Traffic {
     /// Bytes a second each way over the last sample.
     rate: (u64, u64),
     limit: Option<u64>,
-    /// When the upload limit lets the next held-back answer go.
-    next_free: Instant,
 }
 
 impl Traffic {
@@ -256,7 +254,6 @@ impl Traffic {
             sampled: (Bytes::default(), now),
             rate: (0, 0),
             limit: None,
-            next_free: now,
         }
     }
 
@@ -336,35 +333,15 @@ impl Traffic {
         sum
     }
 
-    /// The upload limit for answers to catch-up requests, in bytes a
-    /// second, or `None` for no limit.
+    /// The upload limit for answers to peers' requests, in bytes a second,
+    /// or `None` for no limit. The node's answers keep to it (Q158).
     pub fn limit(&self) -> Option<u64> {
         self.limit
     }
 
     /// Sets the upload limit. Zero means no limit.
-    pub fn set_limit(&mut self, limit: Option<u64>, now: Instant) {
+    pub fn set_limit(&mut self, limit: Option<u64>, _now: Instant) {
         self.limit = limit.filter(|limit| *limit > 0);
-        self.next_free = now;
-    }
-
-    /// When an answer of `bytes` to a catch-up request may go: now, a
-    /// moment later, or `None` if it would wait longer than
-    /// [`MOST_HELD_BACK`] and is to be refused.
-    pub fn when_to_answer(&mut self, bytes: usize, now: Instant) -> Option<Instant> {
-        let Some(limit) = self.limit else {
-            return Some(now);
-        };
-        let start = self.next_free.max(now);
-        if start.saturating_duration_since(now) > MOST_HELD_BACK {
-            return None;
-        }
-        self.next_free = start
-            + Duration::from_nanos(
-                u64::try_from(bytes as u128 * 1_000_000_000 / u128::from(limit))
-                    .unwrap_or(u64::MAX),
-            );
-        Some(start)
     }
 }
 
@@ -423,21 +400,12 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_spaces_answers_and_refuses_what_would_wait_too_long() {
+    fn zero_means_no_limit() {
         let now = Instant::now();
         let mut traffic = Traffic::new(Meter::default(), now);
-        assert_eq!(traffic.when_to_answer(1_000_000, now), Some(now));
-        traffic.set_limit(Some(100_000), now);
-        assert_eq!(traffic.when_to_answer(500_000, now), Some(now));
-        assert_eq!(
-            traffic.when_to_answer(100, now),
-            Some(now + Duration::from_secs(5))
-        );
-        // Ten more seconds of answers are queued; the next would wait past 15.
-        assert!(traffic.when_to_answer(1_000_000, now).is_some());
-        assert_eq!(traffic.when_to_answer(1, now), None);
+        traffic.set_limit(Some(40_000), now);
+        assert_eq!(traffic.limit(), Some(40_000));
         traffic.set_limit(Some(0), now);
         assert_eq!(traffic.limit(), None);
-        assert_eq!(traffic.when_to_answer(1, now), Some(now));
     }
 }

@@ -209,7 +209,7 @@ fn see(node: &NodeClient) -> Result<Seen, MiningError> {
             look: Look {
                 peers: node.network_peers(),
                 syncing: node.is_syncing(),
-                best_share: chain.best_share().height(),
+                best_block: chain.best_block().height(),
             },
             height: chain.best_block().height(),
         }
@@ -245,7 +245,7 @@ impl Watch {
                 seen.height
             ),
             Change::BeginsStuck => tracing::warn!(
-                "mining begins although a peer claims a higher block: nothing new arrived for {} minutes",
+                "mining begins although a peer claims a higher block: no new block arrived for {} minutes",
                 crate::mining_gate::STUCK_AFTER_SECS / 60
             ),
             Change::Pauses => tracing::warn!(

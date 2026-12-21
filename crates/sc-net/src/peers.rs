@@ -591,6 +591,44 @@ pub fn to_evict<K: Copy>(inbound: &[Slot<K>]) -> Option<K> {
         .map(|slot| slot.key)
 }
 
+/// How many transactions a peer may pass on by gossip at once (Q158).
+pub const GOSSIP_TRANSACTION_BURST: usize = 200;
+/// And how many a second after that.
+pub const GOSSIP_TRANSACTIONS_A_SECOND: usize = 10;
+
+/// A peer's budget of transactions passed on by gossip: each costs this
+/// node a signature check, or a few map lookups if it fails sooner (Q158).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TransactionBudget {
+    left: usize,
+    since: Option<Instant>,
+}
+
+impl TransactionBudget {
+    /// Takes one transaction from the budget at `now`, if any is left.
+    pub fn take(&mut self, now: Instant) -> bool {
+        let since = *self.since.get_or_insert_with(|| {
+            self.left = GOSSIP_TRANSACTION_BURST;
+            now
+        });
+        let earned = now.saturating_duration_since(since).as_millis() as usize
+            * GOSSIP_TRANSACTIONS_A_SECOND
+            / 1000;
+        if earned > 0 {
+            self.left = (self.left + earned).min(GOSSIP_TRANSACTION_BURST);
+            self.since = Some(
+                since
+                    + Duration::from_millis((earned * 1000 / GOSSIP_TRANSACTIONS_A_SECOND) as u64),
+            );
+        }
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
 /// A peer's budget of proof-of-work checks for shares and blocks the node
 /// did not ask for.
 #[derive(Clone, Copy, Debug, Default)]
@@ -636,6 +674,8 @@ pub struct Peer {
     pub offences: u32,
     /// Its proof-of-work budget.
     pub budget: PowBudget,
+    /// Its budget of transactions passed on by gossip (Q158).
+    pub transactions: TransactionBudget,
     /// Requests to it that have not been answered.
     pub requests_in_flight: u32,
     /// The housekeeping tick at which it connected.
@@ -718,6 +758,7 @@ impl Peer {
             handshake: None,
             offences: 0,
             budget: PowBudget::default(),
+            transactions: TransactionBudget::default(),
             requests_in_flight: 0,
             connected_tick: 0,
             connected_at: 0,
