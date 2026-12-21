@@ -392,6 +392,71 @@ pub const BLOCK_GAP: u64 = 110;
 /// Rewards unlock at height 5,760, so a chain of 5,762 blocks gives the
 /// miner coins to spend.
 pub fn build_chain_in(dir: &std::path::Path, miner: Address, blocks: u64) -> u64 {
+    build_chain_spaced(dir, miner, blocks, None)
+}
+
+/// Builds, in `dir`, a chain as an honest network makes it: before each of
+/// `blocks` blocks, `shares` plain shares ten seconds apart, and the block
+/// ten seconds after the last. Returns the time of the last block.
+pub fn build_chain_with_shares(
+    dir: &std::path::Path,
+    miner: Address,
+    blocks: u64,
+    shares: u64,
+) -> u64 {
+    use sc_chain::{Chain, NativeRuntime};
+    let mut chain = Chain::open(Box::new(NativeRuntime), dir).expect("a data dir opens");
+    let mut pow = FakePow::new();
+    let mut now = GENESIS_TIMESTAMP;
+    for _ in 0..blocks {
+        for _ in 0..shares {
+            now += 10;
+            let parent = chain.best_block();
+            let mut header = share_header_on(&chain, chain.best_share(), miner, now).unwrap();
+            let candidate = BlockCandidate {
+                height: parent.height() + 1,
+                prev_block: *parent.id(),
+                tx_root: tx_root(&[]),
+                state_root: Hash256::ZERO,
+                block_difficulty: parent.next_block_difficulty().unwrap(),
+            };
+            header.block_commitment = block_candidate_id(&candidate);
+            header.nonce = u64::try_from(header.share_difficulty).unwrap();
+            chain
+                .add_share(&Share { header, candidate }, now, &mut pow)
+                .expect("a plain share on the best share is taken");
+        }
+        now += 10;
+        let parent = chain.best_block();
+        let mut share_header = share_header_on(&chain, chain.best_share(), miner, now).unwrap();
+        let candidate = candidate_on(&chain, parent, &share_header, &[]).unwrap();
+        share_header.block_commitment = block_candidate_id(&candidate);
+        share_header.nonce = u64::try_from(
+            candidate
+                .block_difficulty
+                .max(share_header.share_difficulty),
+        )
+        .unwrap();
+        let block = Block {
+            share_header,
+            candidate,
+            transactions: Vec::new(),
+        };
+        chain
+            .add_block(&block, now, &mut pow)
+            .expect("a block on the best block is taken");
+    }
+    now
+}
+
+/// Builds a chain as [`build_chain_in`] does, with the blocks `gap` seconds
+/// apart if it is given: 120 keeps the block difficulty where it starts.
+pub fn build_chain_spaced(
+    dir: &std::path::Path,
+    miner: Address,
+    blocks: u64,
+    gap: Option<u64>,
+) -> u64 {
     use sc_chain::{Chain, NativeRuntime};
     let mut chain = Chain::open(Box::new(NativeRuntime), dir).expect("a data dir opens");
     let mut pow = FakePow::new();
@@ -399,7 +464,8 @@ pub fn build_chain_in(dir: &std::path::Path, miner: Address, blocks: u64) -> u64
     for _ in 0..blocks {
         let parent_share = chain.best_share();
         let probe = share_header_on(&chain, parent_share, miner, 0).unwrap();
-        now += BLOCK_GAP + u64::try_from(probe.share_difficulty / HASH_RATE).unwrap();
+        now +=
+            gap.unwrap_or(BLOCK_GAP + u64::try_from(probe.share_difficulty / HASH_RATE).unwrap());
         let parent = chain.best_block();
         let mut share_header = share_header_on(&chain, chain.best_share(), miner, now).unwrap();
         let candidate = candidate_on(&chain, parent, &share_header, &[]).unwrap();

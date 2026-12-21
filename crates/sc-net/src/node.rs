@@ -65,8 +65,8 @@ use crate::answers::{Answers, Offer};
 use crate::clock::Clock;
 use crate::codec::Codec;
 use crate::headers::{
-    HeaderError, HeaderJob, check_headers_before_pow, header_pow_meets_block_difficulty,
-    headers_after, locator,
+    HeaderError, HeaderJob, MAX_SIDE_HEADERS, SideHeaders, check_headers_on,
+    header_pow_meets_block_difficulty, headers_after, is_deep_fork, locator,
 };
 use crate::peers::{
     AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_OFFENCES, Peer, Slot, book_group,
@@ -75,8 +75,9 @@ use crate::peers::{
 use crate::pool::{PoolError, TxPool};
 use crate::protocol::{
     AGENT, Handshake, MAX_AGENT_BYTES, MAX_BLOCKS_PER_REQUEST, MAX_GOSSIP_BYTES,
-    MAX_HEADERS_PER_REQUEST, MAX_PEERS_PER_RESPONSE, MAX_SHARES_PER_REQUEST, PROTOCOL_VERSION,
-    Request, Response, blocks_topic, shares_topic, sync_protocol, transactions_topic,
+    MAX_HEADERS_PER_REQUEST, MAX_LOCATOR_IDS, MAX_PEERS_PER_RESPONSE, MAX_SHARES_PER_REQUEST,
+    PROTOCOL_VERSION, Request, Response, blocks_topic, shares_topic, sync_protocol,
+    transactions_topic,
 };
 use crate::traffic::{Kind, Meter, Traffic};
 use crate::transport::{TcpFromListenAddress, socket_address};
@@ -298,6 +299,9 @@ pub struct NodeStats {
     /// headers with nothing new while it claimed more blocks, or let a
     /// request run out.
     pub no_help: u64,
+    /// Deep forks with less work dropped when they grew past the most
+    /// headers held (Q159).
+    pub side_forks_dropped: u64,
 }
 
 mod behaviour {
@@ -321,6 +325,10 @@ mod behaviour {
 }
 
 use behaviour::{Behaviour, BehaviourEvent};
+
+/// What a test peer answers to a request for headers, by its locator.
+#[doc(hidden)]
+pub type HeadersAnswer = Box<dyn Fn(&[Hash256]) -> Vec<Share> + Send>;
 
 /// A share or a block.
 #[derive(Clone, Debug)]
@@ -492,11 +500,31 @@ enum Check {
 struct HeaderBatch {
     peer: PeerId,
     jobs: Vec<HeaderJob>,
+    /// The new headers, one for each job.
+    headers: Vec<Share>,
+    /// Whether they build on the tip of the side headers (Q159).
+    on_side: bool,
     computed: Vec<Option<ComputedPow>>,
     remaining: usize,
     /// A hash could not be computed on this machine.
     unavailable: bool,
 }
+
+/// A deep fork with less work than the best chain, followed by its headers
+/// alone, from one peer (DECISIONS.md, Q159).
+#[derive(Debug)]
+struct SideFork {
+    peer: PeerId,
+    headers: SideHeaders,
+    /// How many of its blocks have been asked for, once it holds more work.
+    asked: usize,
+    /// Where the blocks asked for last begin.
+    asked_last: usize,
+}
+
+/// The most blocks of a side fork asked for at once, once it holds more
+/// work than the best chain (Q159).
+const SIDE_BLOCKS_AT_ONCE: usize = 64;
 
 /// The kind of an outstanding request.
 #[derive(Clone, Debug)]
@@ -575,6 +603,8 @@ pub struct Node {
     /// The blocks header sync asked for: the next headers wait for these,
     /// and for nothing else that was asked (DECISIONS.md, Q154).
     sync_blocks: BTreeSet<Hash256>,
+    /// The headers of a deep fork with less work (Q159).
+    side: Option<SideFork>,
     clock_samples: VecDeque<bool>,
     last_clock_warning: Option<u64>,
     last_best_block: Hash256,
@@ -595,11 +625,13 @@ pub struct Node {
     answers: Answers<PeerId, (ResponseChannel<Response>, Response, Kind)>,
     /// For tests: heights to claim in handshakes, and whether to keep every
     /// request but handshakes and peer lists without an answer.
-    claimed: Option<(u64, u64)>,
+    claimed: Option<(u64, u64, u128)>,
     silent: bool,
     /// For tests: what to answer a request for peers with.
     peers_answer: Option<Vec<String>>,
     withheld: Vec<ResponseChannel<Response>>,
+    /// Answers every request for headers with what this gives. For tests.
+    headers_answer: Option<HeadersAnswer>,
     /// Answers to requests sent with [`Node::ask_raw`], kept for tests.
     raw_answers: Option<Vec<Response>>,
     /// For tests: what to answer a request for a share chain with, from
@@ -763,6 +795,7 @@ impl Node {
             headers_from: None,
             share_chain_from: None,
             sync_blocks: BTreeSet::new(),
+            side: None,
             clock_samples: VecDeque::new(),
             last_clock_warning: None,
             last_best_block,
@@ -781,6 +814,7 @@ impl Node {
             peers_answer: None,
             share_chain_answer: None,
             withheld: Vec::new(),
+            headers_answer: None,
             raw_answers: None,
         })
     }
@@ -852,7 +886,7 @@ impl Node {
     /// when asked. A peer that claims more than it has counts only until
     /// it is asked (DECISIONS.md, Q157).
     pub fn is_syncing(&self) -> bool {
-        let ours = self.chain.best_block().height();
+        let ours = self.chain.best_block().cumulative_difficulty();
         let now = Instant::now();
         self.headers_from.is_some()
             || self.peers.values().any(|peer| {
@@ -861,7 +895,7 @@ impl Node {
                     && peer
                         .handshake
                         .as_ref()
-                        .is_some_and(|handshake| handshake.best_block_height > ours)
+                        .is_some_and(|handshake| handshake.best_block_work > ours)
             })
     }
 
@@ -1052,11 +1086,30 @@ impl Node {
         self.raw_answers.clone().unwrap_or_default()
     }
 
+    /// Answers every request for headers with what `answer` gives for its
+    /// locator. For tests of peers that send forks.
+    #[doc(hidden)]
+    pub fn answer_headers_with(&mut self, answer: HeadersAnswer) {
+        self.headers_answer = Some(answer);
+    }
+
     /// Claims these block and share heights in handshakes. For tests of
     /// peers that lie.
     #[doc(hidden)]
     pub fn claim_heights(&mut self, block: u64, share: u64) {
-        self.claimed = Some((block, share));
+        // The work claimed goes with the height: up to this node's own, the
+        // work of its own chain there; above, far more than any test chain
+        // holds.
+        let best = self.chain.best_block();
+        let work = if block <= best.height() {
+            self.chain
+                .blocks()
+                .ancestor_at_height(best.id(), block)
+                .map_or(0, |block| block.cumulative_difficulty())
+        } else {
+            u128::from(block) << 64
+        };
+        self.claimed = Some((block, share, work));
     }
 
     /// Sends `request` to `peer` `count` times, outside the node's own
@@ -1316,6 +1369,9 @@ impl Node {
             best_share_height: self
                 .claimed
                 .map_or(self.chain.best_share().height(), |c| c.1),
+            best_block_work: self
+                .claimed
+                .map_or(self.chain.best_block().cumulative_difficulty(), |c| c.2),
             listen_port: self.listen_port,
         }
     }
@@ -1967,6 +2023,21 @@ impl Node {
     ) -> Result<(), NetError> {
         let now = self.clock.now();
         self.sample_clock(item.timestamp(), now);
+        // The work the block shows its sender has: exact on a parent this
+        // node has, and on another at least this node's own, if it is
+        // higher (Q159).
+        let shown_work = match &item {
+            Item::Block(block) => {
+                let candidate = &block.candidate;
+                match self.chain.blocks().get(&candidate.prev_block) {
+                    Some(parent) => Some(parent.cumulative_difficulty()),
+                    None => (candidate.height > self.chain.best_block().height())
+                        .then(|| self.chain.best_block().cumulative_difficulty()),
+                }
+                .map(|below| below.saturating_add(candidate.block_difficulty))
+            }
+            _ => None,
+        };
         if let Some(peer) = self.peers.get_mut(&source)
             && let Some(handshake) = peer.handshake.as_mut()
         {
@@ -1974,6 +2045,9 @@ impl Node {
             if let Item::Block(block) = &item {
                 handshake.best_block_height =
                     handshake.best_block_height.max(block.candidate.height);
+            }
+            if let Some(work) = shown_work {
+                handshake.best_block_work = handshake.best_block_work.max(work);
             }
         }
         let from = Source::Gossip {
@@ -2078,6 +2152,14 @@ impl Node {
             {
                 self.withheld.push(channel);
                 return;
+            }
+            Request::Headers { locator, .. } if locator.len() > MAX_LOCATOR_IDS => {
+                self.offence(peer);
+                Response::Refused
+            }
+            Request::Headers { locator, .. } if self.headers_answer.is_some() => {
+                let answer = self.headers_answer.as_ref().expect("checked above");
+                Response::Headers(answer(&locator))
             }
             Request::Headers { locator, max } => Response::Headers(headers_after(
                 &self.chain,
@@ -2234,9 +2316,14 @@ impl Node {
         // (Q148).
         if is_catch_up(&pending) {
             let brings_new = match &response {
-                Response::Headers(headers) => headers
-                    .iter()
-                    .any(|share| self.chain.blocks().get(&share_id(&share.header)).is_none()),
+                Response::Headers(headers) => headers.iter().any(|share| {
+                    let id = share_id(&share.header);
+                    self.chain.blocks().get(&id).is_none()
+                        && !self
+                            .side
+                            .as_ref()
+                            .is_some_and(|side| side.headers.contains(&id))
+                }),
                 Response::Blocks(blocks) => blocks.iter().any(|block| {
                     self.chain
                         .blocks()
@@ -2377,9 +2464,16 @@ impl Node {
     }
 
     fn on_headers(&mut self, peer: PeerId, headers: Vec<Share>) {
-        match check_headers_before_pow(&self.chain, &headers) {
+        let side = self
+            .side
+            .as_ref()
+            .filter(|side| side.peer == peer)
+            .map(|side| &side.headers);
+        match check_headers_on(&self.chain, side, &headers) {
             Ok(jobs) if jobs.is_empty() => {}
             Ok(jobs) => {
+                let new = headers[headers.len() - jobs.len()..].to_vec();
+                let on_side = side.is_some_and(|side| side.tip() == new[0].candidate.prev_block);
                 // The hashes are computed on the workers. Sync with this
                 // peer goes on once they are all back.
                 let batch = self.next_ticket;
@@ -2392,6 +2486,8 @@ impl Node {
                     HeaderBatch {
                         peer,
                         jobs,
+                        headers: new,
+                        on_side,
                         computed: vec![None; count],
                         remaining: count,
                         unavailable: false,
@@ -2452,6 +2548,13 @@ impl Node {
                 wanted.push(job.id);
             }
         }
+        // A deep fork with less work is followed by its headers alone, and
+        // its blocks are fetched once it holds more (Q159).
+        let base = entry.headers[0].candidate.prev_block;
+        if entry.on_side || is_deep_fork(&self.chain, &base) {
+            self.follow_side(entry.peer, entry.on_side, base, entry.headers);
+            return;
+        }
         for chunk in wanted.chunks(MAX_BLOCKS_PER_REQUEST) {
             let chunk = chunk.to_vec();
             if self.send_request(entry.peer, Request::Blocks(chunk.clone())) {
@@ -2459,6 +2562,83 @@ impl Node {
                 self.requested.extend(chunk);
             }
         }
+    }
+
+    /// Adds checked headers of a deep fork to the side headers, or starts
+    /// them anew from `base`. A fork that grows past [`MAX_SIDE_HEADERS`]
+    /// with less work is dropped, and its peer has not helped (Q159).
+    fn follow_side(&mut self, peer: PeerId, on_side: bool, base: Hash256, headers: Vec<Share>) {
+        let mut side = match self.side.take() {
+            Some(side) if on_side && side.peer == peer && side.headers.tip() == base => side,
+            _ => {
+                let Some(start) = self.chain.blocks().get(&base) else {
+                    return;
+                };
+                SideFork {
+                    peer,
+                    headers: SideHeaders::new(&self.chain, start),
+                    asked: 0,
+                    asked_last: 0,
+                }
+            }
+        };
+        for header in headers {
+            side.headers.push(header);
+        }
+        let heavier = side.headers.work() > self.chain.best_block().cumulative_difficulty();
+        if side.headers.len() > MAX_SIDE_HEADERS && !heavier {
+            self.stats.side_forks_dropped += 1;
+            self.no_help(peer);
+            return;
+        }
+        self.side = Some(side);
+    }
+
+    /// Asks for the next blocks of the side fork, once it holds more work
+    /// than the best chain. Returns whether it asked, or the fork waits for
+    /// its peer to have room.
+    fn fetch_side_blocks(&mut self) -> bool {
+        let Some(mut side) = self.side.take() else {
+            return false;
+        };
+        if side.headers.work() <= self.chain.best_block().cumulative_difficulty() {
+            self.side = Some(side);
+            return false;
+        }
+        // A peer that sent none of the blocks asked for last has not
+        // helped, and the fork is dropped.
+        let last = &side.headers.ids()[side.asked_last..side.asked];
+        if !last.is_empty() && !last.iter().any(|id| self.chain.blocks().get(id).is_some()) {
+            self.no_help(side.peer);
+            return false;
+        }
+        side.asked_last = side.asked;
+        let ids: Vec<Hash256> = side.headers.ids()[side.asked..]
+            .iter()
+            .take(SIDE_BLOCKS_AT_ONCE)
+            .copied()
+            .collect();
+        let mut asked = false;
+        for chunk in ids.chunks(MAX_BLOCKS_PER_REQUEST) {
+            let wanted: Vec<Hash256> = chunk
+                .iter()
+                .filter(|id| self.chain.blocks().get(id).is_none() && !self.requested.contains(id))
+                .copied()
+                .collect();
+            if !wanted.is_empty() {
+                if !self.send_request(side.peer, Request::Blocks(wanted.clone())) {
+                    break;
+                }
+                self.sync_blocks.extend(wanted.iter().copied());
+                self.requested.extend(wanted);
+            }
+            side.asked += chunk.len();
+            asked = true;
+        }
+        if side.asked < side.headers.len() {
+            self.side = Some(side);
+        }
+        asked
     }
 
     /// Whether hashes from sync are still being checked. No new sync
@@ -2476,7 +2656,7 @@ impl Node {
         if self.sync_checks_pending() {
             return;
         }
-        let our_block = self.chain.best_block().height();
+        let our_work = self.chain.best_block().cumulative_difficulty();
         let our_share = self.chain.best_share().height();
         let now = Instant::now();
         // Only the blocks header sync asked for hold the next headers back:
@@ -2485,14 +2665,38 @@ impl Node {
         let requested = &self.requested;
         self.sync_blocks.retain(|id| requested.contains(id));
         if self.headers_from.is_none() && self.sync_blocks.is_empty() {
-            let ahead = self.sync_candidates(now, |handshake| {
-                (handshake.best_block_height > our_block).then_some(handshake.best_block_height)
+            // A side fork with more work has its blocks fetched before
+            // any more headers are asked for (Q159).
+            if self.fetch_side_blocks()
+                || self
+                    .side
+                    .as_ref()
+                    .is_some_and(|side| side.headers.work() > our_work)
+            {
+                return;
+            }
+            // By work, not height: a fork may be higher and lighter, or
+            // as high and heavier (Q159).
+            let mut ahead = self.sync_candidates(now, |handshake| {
+                (handshake.best_block_work > our_work).then_some(handshake.best_block_work)
             });
+            // The peer of the side headers is asked first, for the headers
+            // after their tip (Q159).
+            if let Some(side) = &self.side
+                && let Some(at) = ahead.iter().position(|peer| *peer == side.peer)
+            {
+                let peer = ahead.remove(at);
+                ahead.insert(0, peer);
+            }
             // A peer that cannot be asked now, its request slots full, is
             // passed by for the next (Q154).
             for peer in &ahead {
+                let mut ids = locator(&self.chain);
+                if let Some(side) = self.side.as_ref().filter(|side| side.peer == *peer) {
+                    ids.insert(0, side.headers.tip());
+                }
                 let request = Request::Headers {
-                    locator: locator(&self.chain),
+                    locator: ids,
                     max: MAX_HEADERS_PER_REQUEST,
                 };
                 if self.send_request(*peer, request) {
@@ -2506,9 +2710,8 @@ impl Node {
         }
         if self.headers_from.is_none() && self.share_chain_from.is_none() {
             let ahead = self.sync_candidates(now, |handshake| {
-                (handshake.best_block_height <= our_block
-                    && handshake.best_share_height > our_share)
-                    .then_some(handshake.best_share_height)
+                (handshake.best_block_work <= our_work && handshake.best_share_height > our_share)
+                    .then_some(u128::from(handshake.best_share_height))
             });
             for peer in ahead {
                 let request = Request::ShareChain {
@@ -2529,9 +2732,9 @@ impl Node {
     fn sync_candidates(
         &self,
         now: Instant,
-        height: impl Fn(&Handshake) -> Option<u64>,
+        height: impl Fn(&Handshake) -> Option<u128>,
     ) -> Vec<PeerId> {
-        let mut ahead: Vec<(bool, u64, PeerId)> = self
+        let mut ahead: Vec<(bool, u128, PeerId)> = self
             .peers
             .iter()
             .filter(|(_, state)| !state.rest.rests(now))
@@ -2555,14 +2758,14 @@ impl Node {
         {
             return;
         }
-        let our_block = self.chain.best_block().height();
+        let our_work = self.chain.best_block().cumulative_difficulty();
         let now = Instant::now();
         let peer = self
             .peers
             .iter()
             .filter(|(_, state)| !state.rest.rests(now))
             .filter_map(|(peer, state)| state.handshake.as_ref().map(|h| (*peer, h)))
-            .filter(|(_, handshake)| handshake.best_block_height <= our_block)
+            .filter(|(_, handshake)| handshake.best_block_work <= our_work)
             .max_by_key(|(_, handshake)| handshake.best_share_height)
             .map(|(peer, _)| peer);
         if let Some(peer) = peer {
@@ -2689,6 +2892,9 @@ impl Node {
         }
         if self.headers_from == Some(peer) {
             self.headers_from = None;
+        }
+        if self.side.as_ref().is_some_and(|side| side.peer == peer) {
+            self.side = None;
         }
         if self.share_chain_from == Some(peer) {
             self.share_chain_from = None;
@@ -2930,6 +3136,9 @@ impl Node {
 
     /// A peer didn't help with catching up: it rests (Q148).
     fn no_help(&mut self, peer: PeerId) {
+        if self.side.as_ref().is_some_and(|side| side.peer == peer) {
+            self.side = None;
+        }
         if let Some(state) = self.peers.get_mut(&peer) {
             self.stats.no_help += 1;
             state.rest.no_help(Instant::now());
@@ -2938,11 +3147,11 @@ impl Node {
 
     /// Whether a peer's handshake claims more blocks than this node has.
     fn claims_more_blocks(&self, peer: &PeerId) -> bool {
-        let ours = self.chain.best_block().height();
+        let ours = self.chain.best_block().cumulative_difficulty();
         self.peers
             .get(peer)
             .and_then(|state| state.handshake.as_ref())
-            .is_some_and(|handshake| handshake.best_block_height > ours)
+            .is_some_and(|handshake| handshake.best_block_work > ours)
     }
 
     /// Whether a peer's handshake claims a higher best share than this
@@ -3627,6 +3836,7 @@ mod tests {
                     agent: agent.to_owned(),
                     best_block_height: 0,
                     best_share_height: 0,
+                    best_block_work: 0,
                     listen_port: 0,
                 })
             };

@@ -140,6 +140,33 @@ impl BlockIndex {
         self.blocks.entry(id).or_insert(stored)
     }
 
+    /// Removes a block that pruning chose. The genesis block is never
+    /// removed; pruning removes a block's children before it (Q159).
+    pub(crate) fn remove(&mut self, id: &Hash256) {
+        if *id == self.genesis_id {
+            return;
+        }
+        if let Some(block) = self.blocks.remove(id)
+            && let Some(ids) = self.by_height.get_mut(&block.height())
+        {
+            ids.retain(|other| other != id);
+            if ids.is_empty() {
+                self.by_height.remove(&block.height());
+            }
+        }
+    }
+
+    /// The IDs of the blocks that build on `block`.
+    pub fn children<'a>(&'a self, block: &'a StoredBlock) -> impl Iterator<Item = &'a Hash256> {
+        self.ids_at_height(block.height() + 1)
+            .iter()
+            .filter(move |child| {
+                self.blocks
+                    .get(*child)
+                    .is_some_and(|child| child.block.candidate.prev_block == block.id)
+            })
+    }
+
     /// Every block, in order of ID.
     pub fn iter(&self) -> impl Iterator<Item = &StoredBlock> {
         self.blocks.values()

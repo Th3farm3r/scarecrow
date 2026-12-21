@@ -418,6 +418,12 @@ impl Batch<'_> {
         Ok(())
     }
 
+    /// Removes a pruned side block (Q159).
+    pub fn delete_block(&self, id: &Hash256) -> Result<(), StorageError> {
+        self.txn.open_table(BLOCKS)?.remove(id.0)?;
+        Ok(())
+    }
+
     /// Stores the change a block made to the state.
     pub fn save_diff(&self, id: &Hash256, diff: &StateDiff) -> Result<(), StorageError> {
         self.txn

@@ -476,8 +476,9 @@ fn shares_off_the_best_share_chain_are_pruned_after_7_days() {
     for id in kept.iter().chain([&uncle]) {
         assert!(sim.chain.shares().contains(id), "{id} is pruned");
     }
-    // The block whose share was pruned is still known.
-    assert!(sim.chain.blocks().get(&lost).is_some());
+    // The lost block, off the best chain, is pruned with its share
+    // (DECISIONS.md, Q159).
+    assert!(sim.chain.blocks().get(&lost).is_none());
 
     // The pruning was written: a reopened chain holds the same.
     let before = Snapshot::of(&sim.chain);

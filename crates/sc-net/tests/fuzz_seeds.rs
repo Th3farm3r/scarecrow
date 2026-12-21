@@ -78,6 +78,7 @@ fn write_the_fuzz_seeds() {
         agent: AGENT.to_string(),
         best_block_height: 5,
         best_share_height: 8,
+        best_block_work: 1 << 40,
         listen_port: 28280,
     };
     let requests = [

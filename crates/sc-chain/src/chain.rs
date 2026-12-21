@@ -12,6 +12,7 @@
 //! A block further back than that is reached by replaying the stored blocks
 //! from genesis, without proof-of-work checks.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
@@ -109,6 +110,22 @@ pub struct Chain {
     /// Blocks refused for good, so that one sent again costs nothing
     /// (DECISIONS.md, Q149).
     refused: RefusedBlocks,
+    /// (timestamp, ID) of each block that is neither kept for good, being
+    /// on the best chain, nor pruned yet (Q159).
+    undecided_blocks: BTreeSet<(u64, Hash256)>,
+}
+
+/// How long a block off the best chain is kept: until the best block is
+/// this much newer, as for side shares (DECISIONS.md, Q159).
+pub const SIDE_BLOCKS_KEPT_SECS: u64 = SHARE_PRUNE_AFTER_SECS;
+
+/// What one pass of block pruning decided.
+#[derive(Debug, Default)]
+struct BlockPrunePlan {
+    /// Side blocks to remove, children before parents.
+    remove: Vec<(u64, Hash256)>,
+    /// Blocks on the best chain, kept for good from now on.
+    keep: Vec<(u64, Hash256)>,
 }
 
 impl Chain {
@@ -145,8 +162,10 @@ impl Chain {
         let retention = Retention::new(&shares);
         let mut blocks = BlockIndex::new(genesis_id, genesis_block());
         let mut next_block_arrival = 1;
+        let mut undecided_blocks = BTreeSet::new();
         for record in loaded.blocks {
             let id = share_id(&record.block.share_header);
+            undecided_blocks.insert((record.block.share_header.timestamp, id));
             if blocks.get(&record.block.candidate.prev_block).is_none() {
                 return Err(corrupt(format!("block {id} is stored without its parent")));
             }
@@ -188,6 +207,7 @@ impl Chain {
             last_side_state: None,
             next_block_arrival,
             refused: RefusedBlocks::default(),
+            undecided_blocks,
         })
     }
 
@@ -625,6 +645,7 @@ impl Chain {
         // Fork choice for the main chain: the best chain is the one with the
         // most cumulative block difficulty. Between equals, the block this
         // node received first stays. Only the new block can be heavier.
+        self.undecided_blocks.insert((timestamp, id));
         let mut change = None;
         let mut side_state = None;
         if cumulative_difficulty <= self.best_block().cumulative_difficulty() {
@@ -638,15 +659,33 @@ impl Chain {
             for pruned in &plan.remove {
                 batch.delete_share(pruned)?;
             }
-            change = Some((new_state, plan));
+            let blocks = self.plan_block_pruning(&id);
+            for (_, pruned) in &blocks.remove {
+                batch.delete_block(pruned)?;
+                batch.delete_diff(pruned)?;
+            }
+            change = Some((new_state, plan, blocks));
         }
         commit(batch, timestamp, now)?;
 
         match change {
-            Some((new_state, plan)) => {
+            Some((new_state, plan, blocks)) => {
                 self.best_block = id;
                 self.best_state = new_state;
                 self.retention.apply(&mut self.shares, &plan);
+                for entry in blocks.keep.iter().chain(&blocks.remove) {
+                    self.undecided_blocks.remove(entry);
+                }
+                for (_, pruned) in &blocks.remove {
+                    self.blocks.remove(pruned);
+                    if self
+                        .last_side_state
+                        .as_ref()
+                        .is_some_and(|(side, _)| side == pruned)
+                    {
+                        self.last_side_state = None;
+                    }
+                }
             }
             None => self.last_side_state = side_state.map(|state| (id, state)),
         }
@@ -799,6 +838,51 @@ impl Chain {
             best_share.id(),
             timestamp.saturating_sub(SHARE_PRUNE_AFTER_SECS),
         )
+    }
+
+    /// Decides on every undecided block older than the side blocks kept
+    /// before `new_best`, the new best block: one on its chain is kept for
+    /// good, and one off it is removed, unless a block that stays builds on
+    /// it (Q159). Children go before their parents.
+    fn plan_block_pruning(&self, new_best: &Hash256) -> BlockPrunePlan {
+        let cutoff = self
+            .blocks
+            .get(new_best)
+            .expect("the new best block is known")
+            .timestamp()
+            .saturating_sub(SIDE_BLOCKS_KEPT_SECS);
+        let mut plan = BlockPrunePlan::default();
+        let mut off_best: Vec<(u64, u64, Hash256)> = Vec::new();
+        for &(timestamp, id) in self.undecided_blocks.range(..(cutoff, Hash256::ZERO)) {
+            let Some(block) = self.blocks.get(&id) else {
+                plan.keep.push((timestamp, id));
+                continue;
+            };
+            let on_best = self
+                .blocks
+                .ancestor_at_height(new_best, block.height())
+                .is_some_and(|on_best| *on_best.id() == id);
+            if on_best {
+                plan.keep.push((timestamp, id));
+            } else {
+                off_best.push((block.height(), timestamp, id));
+            }
+        }
+        off_best.sort_unstable_by(|a, b| b.cmp(a));
+        let mut removed = BTreeSet::new();
+        for (_, timestamp, id) in off_best {
+            let block = self.blocks.get(&id).expect("found above");
+            if self
+                .blocks
+                .children(block)
+                .any(|child| !removed.contains(child))
+            {
+                continue;
+            }
+            removed.insert(id);
+            plan.remove.push((timestamp, id));
+        }
+        plan
     }
 
     /// Fork choice for the share chain: the best share chain is the heaviest

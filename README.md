@@ -140,7 +140,7 @@ mined without it are lost when the node meets the real chain:
   A node of another release or genesis connects, but is not such a peer.
 - With no peer for 2 minutes it pauses, and goes on by itself once a peer is
   back and the node has caught up again.
-- No single peer can hold it back. A peer that claims a higher block
+- No single peer can hold it back. A peer that claims a heavier chain
   counts only until asking it brings nothing new. And if no new block
   arrives for 10 minutes while the node catches up, the miner begins
   anyway, and says so.

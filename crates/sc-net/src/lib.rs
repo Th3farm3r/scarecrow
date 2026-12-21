@@ -32,8 +32,8 @@ mod waiting;
 
 pub use clock::{Clock, SystemClock};
 pub use node::{
-    BanView, CATCHING_UP_AFTER_SECS, Config, NetError, Node, NodeClient, NodeEvent, NodeHandle,
-    NodeStats, PeerView, start,
+    BanView, CATCHING_UP_AFTER_SECS, Config, HeadersAnswer, NetError, Node, NodeClient, NodeEvent,
+    NodeHandle, NodeStats, PeerView, start,
 };
 pub use peers::{GOSSIP_TRANSACTION_BURST, GOSSIP_TRANSACTIONS_A_SECOND};
 pub use pool::{PoolError, TxPool};

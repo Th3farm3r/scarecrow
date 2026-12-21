@@ -169,11 +169,10 @@ fn a_made_up_chain_to_catch_up_from_is_banned_at_its_first_hash() {
     net.mine_blocks(0, *ALICE, 7, &[]);
     let rogue = net.add_node_with(local_config(Vec::new()));
     let now = net.clock.now();
-    let (base, best, block) = net.call(0, move |node| {
+    let (base, best) = net.call(0, move |node| {
         (
             make_share(node, *BOB, now),
             node.chain().best_share().height(),
-            node.chain().best_block().height(),
         )
     });
     // 1,280 made-up shares that link, newest first, with a difficulty
@@ -194,7 +193,8 @@ fn a_made_up_chain_to_catch_up_from_is_banned_at_its_first_hash() {
         .map(|(index, share)| (share_id(&share.header), index))
         .collect();
     net.call(rogue, move |node| {
-        node.claim_heights(block, best + 1_280);
+        // No more blocks than node 0, so no more work: more shares only.
+        node.claim_heights(0, best + 1_280);
         node.answer_share_chains_with(move |tip| {
             let start = tip.and_then(|tip| at.get(&tip).copied()).unwrap_or(0);
             chain.iter().skip(start).take(128).cloned().collect()

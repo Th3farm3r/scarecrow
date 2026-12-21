@@ -11,7 +11,7 @@ use sc_primitives::{Block, Hash256, Network, Share};
 
 /// The version of this protocol. A peer with another version is dropped,
 /// as an unknown version is rejected, not ignored.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// How the node names itself to peers: `scarecrowd/` and its version, and
 /// nothing else.
@@ -35,6 +35,12 @@ pub const MAX_RESPONSE_BYTES: usize =
 /// RandomX key of every header in a batch is a block the node already has:
 /// a key block lies at least 65 blocks below the blocks it keys.
 pub const MAX_HEADERS_PER_REQUEST: u16 = 64;
+
+/// The most block IDs a locator may hold. A node's own holds about 10 plus
+/// the base-2 logarithm of its height: 31 at a million blocks. Each ID costs
+/// the node that answers a walk along its chain, so a longer locator is
+/// refused, and is an offence (DECISIONS.md, Q159).
+pub const MAX_LOCATOR_IDS: usize = 64;
 
 /// The most blocks one request asks for.
 pub const MAX_BLOCKS_PER_REQUEST: usize = 8;
@@ -96,6 +102,10 @@ pub struct Handshake {
     pub best_block_height: u64,
     /// The height of the node's best share.
     pub best_share_height: u64,
+    /// The cumulative block difficulty of the node's best block: the work
+    /// fork choice weighs. A node catches up from peers with more of it,
+    /// not from peers with a higher block (DECISIONS.md, Q159).
+    pub best_block_work: u128,
     /// The TCP port the node accepts connections on, or 0 if it accepts
     /// none. A peer that receives a connection from this node joins the
     /// port to the address the connection came from, to share in its peer
@@ -208,6 +218,7 @@ mod tests {
             agent: AGENT.to_string(),
             best_block_height: 0,
             best_share_height: 0,
+            best_block_work: 0,
             listen_port: 28280,
         }
     }

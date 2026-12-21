@@ -1431,7 +1431,7 @@ best share height. Default: the handshake also carries `agent`, which is
 `scarecrowd/` and the version as revision 7 directs, and `listen_port`, so a
 node can share the address of a peer that dialed it: the port a connection
 comes from is not the one the peer listens on. A peer on another chain ID or
-protocol version is disconnected.
+protocol version is disconnected. (Q159 added a third: `best_block_work`.)
 
 ### Q70. Bans are by peer ID only (milestone 6, 2026-12-14)
 
@@ -3451,3 +3451,74 @@ Tested:
   On rc.4 the block came back 8 times, with no bound on the rate.
 - A sender with coins gossips 1,000 valid transfers: the node takes 216 in
   3 s. On rc.4 it took 422 in 7 s, as fast as they came.
+
+### Q159. Deep forks, side blocks and locators (2026-12-21)
+
+The audit of rc.4 found (network F11): header sync took any batch that built
+on a known block and met its proof of work, and fetched and kept every
+block of it, whatever its work. A peer that claimed more blocks and sent a
+cheap fork from genesis, 64 headers at a time whatever was asked, had all
+of it stored. Blocks off the best chain were never pruned, and a locator
+could hold as many IDs as 64 KiB of request carries, about 2,000, each one
+a walk along the chain.
+
+The designer's rulings (to-agent/0083): a locator of at most 64 IDs; side
+blocks pruned after 7 days; a fork deeper than 720 not followed until it is
+heavier; and the test that a fresh node that meets a cheap fork of 2,000
+blocks first ends on the honest chain.
+
+- **Sync goes by work, not height.** The handshake carries the cumulative
+  block difficulty of the node's best block (`best_block_work`), and a node
+  asks for headers from a peer that claims more work than it has: what
+  fork choice weighs. On rc.4 a peer whose chain was as high and far
+  heavier was never asked, and the designer's test failed in 4 runs of 8,
+  passing only when timing helped. A block a peer passes on by gossip raises the work it is taken
+  to have, as it raised the height before: exactly, on a parent the node
+  has, and on another, if the block is higher than the node's best, to the
+  node's own work and the block's difficulty. `PROTOCOL_VERSION` is 2:
+  rc.5 starts a new network anyway.
+- **A fork that leaves the best chain more than 720 blocks below the best
+  block** (`DEEP_FORK_BLOCKS`, a day) is followed by its headers alone while
+  it has less work. Each batch is checked as before, linkage, commitment,
+  LWMA difficulty and proof of work, against the headers held so far, and
+  kept in memory. The next request's locator begins with the newest one.
+  Once the headers hold more work than the best chain, their blocks are
+  fetched, 64 at a time, before any more headers are asked for; the chain
+  then switches as the blocks arrive. A fork within 720 blocks is fetched
+  as before.
+- **One such fork is held at a time,** from one peer, of at most 8,192
+  headers (`MAX_SIDE_HEADERS`, about 2 MB). One that grows past that with
+  less work is dropped, and its peer has not helped (Q148), as is one whose
+  peer leaves, stops answering or answers with nothing new, or, once the
+  fork has more work, sends none of the 64 blocks asked for last. A batch from
+  another peer that starts a deep fork replaces it. The stat
+  `side_forks_dropped` counts the first case.
+- **Blocks off the best chain are pruned 7 days after them,** by the best
+  block's time, as side shares are (`SIDE_BLOCKS_KEPT_SECS`). Each block
+  that arrives or is loaded waits, by time, to be decided. When the best
+  block changes, every block older than its time less 7 days is decided: on
+  the best chain it is kept for good; off it, it is removed with its state
+  change, children before parents. One with a child that stays waits.
+- **A locator of more than 64 IDs is refused,** and is an offence
+  (`MAX_LOCATOR_IDS`). A node's own holds about 10 plus the base-2
+  logarithm of its height, with one more for the tip of a deep fork: 31 at
+  a million blocks.
+
+What it still costs: a peer that claims more work and sends a deep cheap
+fork makes the node check the proof of work of up to 8,192 headers before
+it rests. The storage test that a lost block's share is pruned after 7 days
+now finds the block pruned too.
+
+Tested:
+- The designer's test: a fresh node follows a peer with a cheap fork of
+  2,000 blocks from genesis, at the starting difficulty, then meets an
+  honest node with 2,000 blocks and about 30 times the work. It ends on the
+  honest chain. On rc.4 it failed in 4 runs of 8, waiting 180 s.
+- A synced node with 2,000 blocks meets a peer that claims more and answers
+  every request for headers with the next 64 of a cheap fork of 2,100
+  blocks from genesis. The node takes the 2,100 headers and keeps its 2,001
+  blocks. On rc.4 it fetched and kept all of the fork: 4,101.
+- A locator of 65 IDs is refused, and counts as an offence. On rc.4 it was
+  answered.
+- A side block is pruned 7 days after it, and stays pruned after a restart,
+  while a block of the best chain as old stays. On rc.4 it was kept.

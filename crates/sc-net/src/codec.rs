@@ -181,6 +181,7 @@ mod tests {
             agent: "a".repeat(100_000),
             best_block_height: 0,
             best_share_height: 0,
+            best_block_work: 0,
             listen_port: 0,
         };
         let share = sc_primitives::Share {
@@ -228,6 +229,7 @@ mod tests {
             agent: String::new(),
             best_block_height: 0,
             best_share_height: 0,
+            best_block_work: 0,
             listen_port: 0,
         };
         let kinds = [

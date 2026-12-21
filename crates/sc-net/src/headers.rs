@@ -7,9 +7,10 @@
 //! LWMA-1 gives, and that each one's proof of work meets it. The full block
 //! rules run again on each block when it arrives.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
-use sc_chain::Chain;
+use sc_chain::{Chain, StoredBlock};
 use sc_crypto::share_id;
 use sc_pow::difficulty::{WindowEntry, next_block_difficulty};
 use sc_pow::{ProofOfWork, meets_difficulty, randomx_key_height};
@@ -133,23 +134,47 @@ pub fn check_headers_before_pow(
     chain: &Chain,
     headers: &[Share],
 ) -> Result<Vec<HeaderJob>, HeaderError> {
+    check_headers_on(chain, None, headers)
+}
+
+/// [`check_headers_before_pow`], where the batch may also build on the tip
+/// of `side`, a fork followed by its headers alone (Q159). A header `side`
+/// holds counts as one the node has.
+pub fn check_headers_on(
+    chain: &Chain,
+    side: Option<&SideHeaders>,
+    headers: &[Share],
+) -> Result<Vec<HeaderJob>, HeaderError> {
     let new: Vec<&Share> = headers
         .iter()
-        .skip_while(|header| chain.blocks().get(&share_id(&header.header)).is_some())
+        .skip_while(|header| {
+            let id = share_id(&header.header);
+            chain.blocks().get(&id).is_some() || side.is_some_and(|side| side.contains(&id))
+        })
         .collect();
     let Some(first) = new.first() else {
         return Ok(Vec::new());
     };
     let first_id = share_id(&first.header);
-    let start = chain
-        .blocks()
-        .get(&first.candidate.prev_block)
-        .ok_or(HeaderError::UnknownStart(first_id))?;
+    let on_side = side.filter(|side| side.tip() == first.candidate.prev_block);
+    let (mut window, start_id, start_height) = match on_side {
+        Some(side) => (side.window.clone(), side.tip(), side.tip_height()),
+        None => {
+            let start = chain
+                .blocks()
+                .get(&first.candidate.prev_block)
+                .ok_or(HeaderError::UnknownStart(first_id))?;
+            (
+                chain.blocks().difficulty_window(start),
+                *start.id(),
+                start.height(),
+            )
+        }
+    };
 
     let full = BLOCK_DIFFICULTY_WINDOW as usize + 1;
-    let mut window = chain.blocks().difficulty_window(start);
-    let mut previous_id = *start.id();
-    let mut previous_height = start.height();
+    let mut previous_id = start_id;
+    let mut previous_height = start_height;
     let mut jobs = Vec::new();
     for header in new {
         let id = share_id(&header.header);
@@ -167,14 +192,17 @@ pub fn check_headers_before_pow(
             return Err(HeaderError::WrongDifficulty(id));
         }
         let key_height = randomx_key_height(candidate.height);
-        if key_height > start.height() {
+        if key_height > start_height {
             return Err(HeaderError::KeyUnknown(id));
         }
-        let key = *chain
-            .blocks()
-            .ancestor_at_height(start.id(), key_height)
-            .ok_or(HeaderError::KeyUnknown(id))?
-            .id();
+        let key = match on_side {
+            Some(side) => side.id_at_height(chain, key_height),
+            None => chain
+                .blocks()
+                .ancestor_at_height(&start_id, key_height)
+                .map(|block| *block.id()),
+        }
+        .ok_or(HeaderError::KeyUnknown(id))?;
         jobs.push(HeaderJob {
             id,
             job: PowJob::for_header(&header.header, key),
@@ -192,6 +220,133 @@ pub fn check_headers_before_pow(
         previous_height = candidate.height;
     }
     Ok(jobs)
+}
+
+/// How far below the best block a fork may leave the best chain and still
+/// have its blocks fetched before it holds more work: a day of blocks, as
+/// far as a node keeps the state to step back through (DECISIONS.md, Q159).
+pub const DEEP_FORK_BLOCKS: u64 = sc_primitives::constants::BLOCKS_PER_DAY;
+
+/// The most headers of a deeper fork held while it has less work. A fork
+/// that grows past this is dropped (Q159).
+pub const MAX_SIDE_HEADERS: usize = 8192;
+
+/// The height at which a fork that builds on `base`, a block this node
+/// has, leaves its best chain.
+pub fn fork_height(chain: &Chain, base: &Hash256) -> Option<u64> {
+    chain
+        .blocks()
+        .common_ancestor(base, chain.best_block().id())
+        .map(StoredBlock::height)
+}
+
+/// Whether a fork that builds on `base` leaves the best chain more than
+/// [`DEEP_FORK_BLOCKS`] below the best block.
+pub fn is_deep_fork(chain: &Chain, base: &Hash256) -> bool {
+    fork_height(chain, base)
+        .is_some_and(|fork| chain.best_block().height().saturating_sub(fork) > DEEP_FORK_BLOCKS)
+}
+
+/// The checked headers of a deep fork with less work than the best chain:
+/// held in memory, without their blocks, until the fork holds more work or
+/// is dropped (DECISIONS.md, Q159). A node follows one such fork at a time.
+#[derive(Clone, Debug)]
+pub struct SideHeaders {
+    /// The block this node has that the first header builds on.
+    start: Hash256,
+    start_height: u64,
+    headers: Vec<Share>,
+    ids: Vec<Hash256>,
+    known: BTreeSet<Hash256>,
+    /// The difficulty window that ends at the tip.
+    window: Vec<WindowEntry>,
+    /// The cumulative block difficulty at the tip.
+    work: u128,
+}
+
+impl SideHeaders {
+    /// No headers yet, building on `start`.
+    pub fn new(chain: &Chain, start: &StoredBlock) -> SideHeaders {
+        SideHeaders {
+            start: *start.id(),
+            start_height: start.height(),
+            headers: Vec::new(),
+            ids: Vec::new(),
+            known: BTreeSet::new(),
+            window: chain.blocks().difficulty_window(start),
+            work: start.cumulative_difficulty(),
+        }
+    }
+
+    /// Adds a checked header that builds on the tip.
+    pub fn push(&mut self, header: Share) {
+        let id = share_id(&header.header);
+        debug_assert_eq!(header.candidate.prev_block, self.tip());
+        self.window.push(WindowEntry {
+            timestamp: header.header.timestamp,
+            difficulty: header.candidate.block_difficulty,
+        });
+        if self.window.len() > BLOCK_DIFFICULTY_WINDOW as usize + 1 {
+            self.window.remove(0);
+        }
+        self.work = self.work.saturating_add(header.candidate.block_difficulty);
+        self.headers.push(header);
+        self.ids.push(id);
+        self.known.insert(id);
+    }
+
+    /// The block the first header builds on.
+    pub fn start(&self) -> Hash256 {
+        self.start
+    }
+
+    /// The newest header's ID, or the start's while there is none.
+    pub fn tip(&self) -> Hash256 {
+        self.ids.last().copied().unwrap_or(self.start)
+    }
+
+    /// The newest header's height.
+    pub fn tip_height(&self) -> u64 {
+        self.start_height + self.ids.len() as u64
+    }
+
+    /// The cumulative block difficulty at the tip.
+    pub fn work(&self) -> u128 {
+        self.work
+    }
+
+    /// The IDs of the headers, oldest first.
+    pub fn ids(&self) -> &[Hash256] {
+        &self.ids
+    }
+
+    /// How many headers it holds.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Whether it holds no headers.
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// Whether it holds the header with this ID.
+    pub fn contains(&self, id: &Hash256) -> bool {
+        self.known.contains(id)
+    }
+
+    /// The ID of the block at `height` on this fork: a header it holds, or
+    /// below its start a block of the chain.
+    fn id_at_height(&self, chain: &Chain, height: u64) -> Option<Hash256> {
+        if height <= self.start_height {
+            return chain
+                .blocks()
+                .ancestor_at_height(&self.start, height)
+                .map(|block| *block.id());
+        }
+        let index = usize::try_from(height - self.start_height - 1).ok()?;
+        self.ids.get(index).copied()
+    }
 }
 
 /// The last check on a header: its proof-of-work hash meets the block

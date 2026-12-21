@@ -54,9 +54,9 @@ fn a_peer_that_claims_more_shares_does_not_flood_a_synced_node() {
     let mut net = Net::start(2);
     net.mine_blocks(0, *ALICE, 6, &[1]);
     net.wait_agree(&[0, 1], 30);
-    let height = net.best_height(0);
     let liar = net.add_node_with(local_config(Vec::new()));
-    net.call(liar, move |node| node.claim_heights(height, 1_000_000_000));
+    // No more blocks than the others, so no more work: more shares only.
+    net.call(liar, |node| node.claim_heights(0, 1_000_000_000));
     let address = net.address_of(liar);
     net.call(1, move |node| node.dial(address));
     std::thread::sleep(Duration::from_secs(1));
