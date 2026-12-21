@@ -503,8 +503,9 @@ pub fn ip_of(address: &Multiaddr) -> Option<IpAddr> {
     })
 }
 
-/// The most inbound connections from one IP address (Q152).
-pub const MAX_INBOUND_PER_IP: usize = 2;
+/// The most inbound connections from one IP address: a home with a few
+/// machines behind one address can join the seeds (Q152).
+pub const MAX_INBOUND_PER_IP: usize = 4;
 
 /// The most inbound connections from one address group: an IPv4 /24 or an
 /// IPv6 /48 (Q152).
@@ -995,13 +996,15 @@ mod tests {
 
     #[test]
     fn inbound_slots_are_limited_by_address_and_group() {
-        let two = [slot(1, "192.0.2.1", 0, 0), slot(2, "192.0.2.1", 0, 0)];
-        assert!(!inbound_allowed(Some("192.0.2.1".parse().unwrap()), &two));
+        let three: Vec<_> = (1..=3).map(|key| slot(key, "192.0.2.1", 0, 0)).collect();
+        assert!(inbound_allowed(Some("192.0.2.1".parse().unwrap()), &three));
+        let four: Vec<_> = (1..=4).map(|key| slot(key, "192.0.2.1", 0, 0)).collect();
+        assert!(!inbound_allowed(Some("192.0.2.1".parse().unwrap()), &four));
         assert!(!inbound_allowed(
             Some("::ffff:192.0.2.1".parse().unwrap()),
-            &two
+            &four
         ));
-        assert!(inbound_allowed(Some("192.0.2.2".parse().unwrap()), &two));
+        assert!(inbound_allowed(Some("192.0.2.2".parse().unwrap()), &four));
         let group: Vec<_> = (1..=8)
             .map(|host| slot(host, &format!("192.0.2.{host}"), 0, 0))
             .collect();

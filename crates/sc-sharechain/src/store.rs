@@ -201,9 +201,16 @@ impl ShareStore {
         if meets_difficulty(pow_hash, share.candidate.block_difficulty) {
             return *id;
         }
-        self.shares
-            .get(&share.header.prev_share)
-            .map_or(self.genesis_id, |parent| parent.newest_block)
+        let parent = self.shares.get(&share.header.prev_share);
+        // The fallback to genesis is right only because pruning never
+        // removes the parent of a kept share (Q150): a share is placed after
+        // its parent, when added and when loaded.
+        debug_assert!(
+            parent.is_some(),
+            "a share is placed before its parent {}",
+            share.header.prev_share
+        );
+        parent.map_or(self.genesis_id, |parent| parent.newest_block)
     }
 
     /// Removes a share that pruning chose. The genesis share is never

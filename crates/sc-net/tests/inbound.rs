@@ -51,7 +51,7 @@ fn a_fresh_node_joins_after_one_host_dials_with_64_identities() {
     wait_until(30, "the fresh node joins", || {
         is_connected(&net, 0, fresh_id)
     });
-    assert!(from_host <= 2, "{from_host} connections from one host");
+    assert!(from_host <= 4, "{from_host} connections from one host");
 }
 
 /// Sixteen machines in one /24 take at most 8 inbound slots.

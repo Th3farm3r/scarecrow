@@ -3151,8 +3151,10 @@ them for ever. Every fresh node, which knows only the seeds, was then
 refused, and never learned another address. At the start every node is
 fresh.
 
-- **At most 2 inbound connections from one IP address, and 8 from one
-  group:** an IPv4 /24 or an IPv6 /48. An IPv4 address written as IPv6
+- **At most 4 inbound connections from one IP address, and 8 from one
+  group:** an IPv4 /24 or an IPv6 /48. Four, not two, so that a home with
+  three or four machines behind one address can join the seeds on the
+  first day (the designer, to-agent/0084). An IPv4 address written as IPv6
   counts as IPv4. A newcomer over either limit is refused when it connects.
   Loopback addresses count like any other: only bans pass over them (Q90).
 - **When the 64 inbound slots are full, a newcomer evicts a peer:**
@@ -3306,7 +3308,8 @@ node could be made to dial third parties or a local network.
 
 Not done here: the audit's last point, one outbound slot always kept for a
 seed or an earlier peer. Item 7 did not ask for it, and it would keep the
-seeds' inbound slots full; it can be a later decision.
+seeds' inbound slots full. The designer put it on the list for after the
+start, as "one earlier peer, never a seed" (to-agent/0084).
 
 Tested:
 - A peer lists 64 ports of one IP: 2 are learned.
@@ -3345,10 +3348,9 @@ event loop.
 - After each new best block the pool still checks all it holds against one
   copy of the state: once a block, not once a transaction.
 
-Not done: a limit per peer on transactions sent by gossip, which the audit
-also suggested. What a transaction from nobody costs now is a few map
-lookups; one from an address with coins costs a signature check, and its
-sender pays for each one that enters a block.
+Not done here: a limit per peer on transactions sent by gossip, which the
+audit also suggested. The designer asked for it with F9's limits, in the
+next group (to-agent/0084).
 
 Tested, against a state of 100,000 accounts:
 - 100 transactions from addresses with nothing and no key, and 100 from a
