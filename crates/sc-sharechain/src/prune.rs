@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sc_primitives::Hash256;
+use sc_primitives::constants::MAX_UNCLE_DEPTH;
 
 use crate::store::{ShareStore, StoredShare};
 
@@ -60,8 +61,10 @@ impl Retention {
     ///
     /// Such a share is kept for good if it is on the share chain that ends
     /// at `best_share`, or is an uncle of a share on it. Otherwise it is
-    /// removed, unless it has a child that stays: then it waits for a later
-    /// pass.
+    /// removed, unless it has a child that stays, or a share that stays lists
+    /// it as an uncle: then it waits for a later pass. A share that stays
+    /// keeps its uncles, because a payout window that holds it counts them
+    /// (DECISIONS.md, Q150).
     pub fn plan(&self, store: &ShareStore, best_share: &Hash256, cutoff: u64) -> PrunePlan {
         let candidates: Vec<&StoredShare> = self
             .unsettled
@@ -101,7 +104,18 @@ impl Retention {
                     .children_of(share.id())
                     .iter()
                     .all(|child| removed.contains(child));
-                if every_child_goes {
+                // A share that lists it as an uncle is 1 to 3 higher, so it
+                // was decided first.
+                let every_lister_goes = (1..=MAX_UNCLE_DEPTH)
+                    .filter_map(|depth| share.height().checked_add(depth))
+                    .flat_map(|height| store.ids_at_height(height))
+                    .filter(|id| {
+                        store
+                            .get(id)
+                            .is_some_and(|other| other.header().uncles.ids().contains(share.id()))
+                    })
+                    .all(|lister| removed.contains(lister));
+                if every_child_goes && every_lister_goes {
                     removed.insert(*share.id());
                     plan.remove.push(*share.id());
                 }

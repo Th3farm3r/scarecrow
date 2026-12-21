@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::scratch::ScratchDir;
 use common::sim::Sim;
-use common::{alice, bob};
+use common::{alice, bob, carol};
 use disk::Disk;
 use proptest::prelude::*;
 use redb::{Database, TableDefinition};
@@ -24,7 +24,7 @@ use sc_chain::storage::{
 use sc_chain::{Chain, NativeRuntime, StorageError};
 use sc_crypto::block_id;
 use sc_primitives::constants::SHARE_PRUNE_AFTER_SECS;
-use sc_primitives::{Block, Hash256, Share};
+use sc_primitives::{Block, Hash256, Share, Uncles};
 
 fn open(dir: &ScratchDir) -> Result<Chain, StorageError> {
     Chain::open(Box::new(NativeRuntime), dir.path())
@@ -502,6 +502,59 @@ fn shares_younger_than_7_days_are_not_pruned() {
     sim.wait(3600);
     sim.mine_blocks(2, alice().address);
     assert!(!sim.chain.shares().contains(&orphan));
+}
+
+/// The audit's case (consensus F4): a share off the best share chain stays
+/// while it has a child that stays, and an uncle it lists must stay with it.
+/// Otherwise a block whose payout window holds that share can no longer be
+/// checked by this node, while a node that never pruned accepts it.
+#[test]
+fn an_uncle_listed_by_a_side_share_that_stays_is_not_pruned() {
+    let mut sim = Sim::new();
+    sim.mine_blocks(2, alice().address);
+    let fork = sim.best_share();
+    let block = sim.best_block();
+    let plain = |sim: &mut Sim, parent: &Hash256, miner| {
+        let mut share = sim.make_share(parent, &block, miner);
+        share.header.uncles = Default::default();
+        sim.add_share(&share).unwrap()
+    };
+
+    // A side branch: `side` and `uncle` on the fork, and `lister` on `side`
+    // with `uncle` as its uncle.
+    let side = plain(&mut sim, &fork, bob().address);
+    let uncle = plain(&mut sim, &fork, carol().address);
+    let mut lister = sim.make_share(&side, &block, bob().address);
+    lister.header.uncles = Uncles::new(vec![uncle]).unwrap();
+    let lister = sim.add_share(&lister).unwrap();
+
+    // The best share chain goes another way, and takes neither as an uncle
+    // while it could.
+    let mut tip = fork;
+    for _ in 0..6 {
+        tip = plain(&mut sim, &tip, alice().address);
+    }
+    assert_eq!(sim.best_share(), tip);
+
+    // A week later the side branch goes on, and a block is made on it. Its
+    // payout window holds `lister`, and so `uncle`.
+    sim.wait(SHARE_PRUNE_AFTER_SECS);
+    let child = plain(&mut sim, &lister, bob().address);
+    let side_block = sim.make_block(&child, &block, bob().address, Vec::new());
+
+    // The best chain moves on, and prunes what is older than 7 days.
+    sim.mine_blocks(2, alice().address);
+    for id in [side, lister, child] {
+        assert!(sim.chain.shares().contains(&id), "{id} is pruned");
+    }
+
+    // The side block can still be checked, as on a node that never pruned.
+    assert_eq!(sim.add_block(&side_block), Ok(id_of_block(&side_block)));
+    assert!(sim.chain.shares().contains(&uncle));
+}
+
+fn id_of_block(block: &Block) -> Hash256 {
+    sc_crypto::share_id(&block.share_header)
 }
 
 /// The environment variable that tells [`crash_child`] where to mine.

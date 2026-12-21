@@ -1259,6 +1259,8 @@ Default:
 - Pruning runs, and is written, with each new best block.
 - A share is removed only after all of its children are, so no stored share
   is left without its parent.
+- Since Q150, a share is also kept while a share that stays lists it as an
+  uncle.
 - A side block whose share is pruned stays stored. Blocks are never pruned.
 - A consequence: a fork of the share chain older than 7 days cannot be
   followed, because its shares are gone.
@@ -3030,3 +3032,41 @@ All six fail on rc.4's code:
 - The refused block's share and the bare block share become the best share,
   and are mined on.
 - No block over the budget is dropped.
+
+### Q150. A share that stays keeps its uncles (2026-12-21)
+
+The audit of rc.4 found a gap in pruning (Q63). A share off the best share
+chain stays while it has a child that stays. An uncle it listed was only
+protected by a child of its own, and an uncle is usually a leaf. So the uncle
+was pruned after 7 days, while the share that listed it stayed. After that,
+the payout window of any block that holds that share couldn't be counted
+(`ShareUnknown`).
+- A node that pruned refused such a block, and a node that never pruned
+  accepted it, so the chain split.
+- A replay that needed the window stopped the node as `Corrupt`, again at
+  every start.
+
+It takes a branch of more than 7 days that still has a recent share on it,
+such as a long partition or a miner who keeps a private chain.
+
+- **The fix:** a share is removed only when every child goes, and every share
+  that lists it as an uncle goes too. Such a share is 1 to 3 heights higher,
+  so pruning, which decides the highest first, has decided it already. An
+  uncle whose lister stays waits for a later pass, as a share with a child
+  that stays always did.
+- **Replay** stays as it was. Every stored share now has its parent and its
+  uncles, and pruning removes nothing else. So the payout window of a stored
+  block is complete whenever its share is stored. A block whose share was
+  pruned (Q63) can only be built on after its share chain comes back, and
+  that brings its uncles with it.
+
+Tested:
+- A side branch forks from the best share. It has a share that lists a
+  sibling of its parent as an uncle, and a child of that share a week later.
+  A block is made on that child. Once the best chain moves on and prunes,
+  the side shares and the uncle are still stored, and the side block is
+  accepted.
+
+On rc.4's code the uncle is pruned, and the side block is refused with
+`Weights(ShareUnknown)`.
+
