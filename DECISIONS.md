@@ -3634,3 +3634,29 @@ Tested:
   with the release archive just built, it follows the page's steps 2 and 3
   with a test key and must print `Good signature.`; a changed list must
   fail. On rc.4 it failed: no `scarecrow-release.exe` in the archive.
+
+### Q163. Release files only from passed runs; actions pinned by hash (2026-12-21)
+
+The audit (to-agent/0082, items 18 and 19): the Windows job kept its files
+with `if: always()`, before the builds were compared and the node started,
+and on pull requests too, whose commit was never merged. And the actions
+were pinned by tag, which can be moved.
+
+- The release files are kept by the last steps of their job, after the
+  comparison, the start, the double click and the signature check, and
+  never from a pull request. Pictures for finding a fault are kept from any
+  run, under a name that begins with `pictures-`.
+- Every action is pinned by the hash of a commit, with its version in a
+  comment: `actions/checkout` v4.4.0, `actions/upload-artifact` v4.6.2.
+- `ci/check-workflows.py`, in the whole check, holds both: an action not
+  pinned by hash, release files kept from a failed run or a pull request, or
+  kept before a later step, and Node.js from `actions/setup-node` in a job
+  that builds release files, each fail. On rc.4 it failed on every action
+  and on the Windows job's two uploads.
+- This repository fetches nothing else unchecked for its builds: NASM is
+  fixed by its SHA-256 (`ci/install-nasm.sh`), and the Linux build's image
+  by its digest. The apps' Q88 does the same for Node.js and NSIS.
+
+Before the Farmer signs, the run that made the files must be a push or a
+run started by hand, at the release's commit, and green: the agent's fetch
+script checks that.

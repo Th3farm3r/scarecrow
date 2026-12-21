@@ -41,6 +41,9 @@ ci/check-runtime.sh
 step "The release lists: one signed list, scarecrow-release in both archives"
 ci/check-release-list.sh
 
+step "Workflows: actions pinned by hash, release files only from passed runs"
+python3 -I ci/check-workflows.py
+
 step "Anonymity"
 ci/check-anonymity.sh
 

@@ -11,7 +11,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           submodules: recursive
@@ -31,7 +31,7 @@ jobs:
     steps:
       - name: Make the folder for temporary files
         run: New-Item -ItemType Directory -Force D:\temp
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
       - name: Install the pinned toolchain
@@ -56,7 +56,7 @@ jobs:
     # for local paths. release/build.sh runs the search.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
       - name: Build the release files twice
@@ -67,14 +67,14 @@ jobs:
         run: diff --recursive "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
 
   release-windows:
-    # Builds the Windows release files twice and compares them. They are kept
-    # with the run, for the Farmer to sign.
+    # Builds the Windows release files twice and compares them. Once every
+    # check has passed, they are kept with the run, for the Farmer to sign.
     runs-on: windows-2025
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
       - name: Install the pinned toolchain
@@ -85,18 +85,6 @@ jobs:
         run: |
           release/build-windows.sh "$RUNNER_TEMP/first"
           release/build-windows.sh "$RUNNER_TEMP/second"
-      - name: Name the files after their version and commit
-        id: name
-        if: always()
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          echo "files=scarecrow-${version}-windows-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
-      - name: Keep the files
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.name.outputs.files }}
-          path: ${{ runner.temp }}/first
       - name: Compare the two builds
         run: diff --recursive "$RUNNER_TEMP/first" "$RUNNER_TEMP/second"
       - name: Start the node that was built
@@ -109,7 +97,21 @@ jobs:
         run: ci/try-verify.ps1 (Get-Item "$env:RUNNER_TEMP\first\*.zip").FullName
       - name: Keep the pictures
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: double-click-${{ github.sha }}
+          name: pictures-double-click-${{ github.sha }}
           path: ${{ runner.temp }}/pictures
+      # The files are kept only once every check above has passed, and never
+      # from a pull request, whose commit was not merged (Q163).
+      - name: Name the files after their version and commit
+        id: name
+        if: github.event_name != 'pull_request'
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          echo "files=scarecrow-${version}-windows-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - name: Keep the files
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.name.outputs.files }}
+          path: ${{ runner.temp }}/first
