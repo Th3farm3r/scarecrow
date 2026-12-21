@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use sc_crypto::share_id;
+use sc_pow::meets_difficulty;
 use sc_primitives::{Hash256, Hashes, Share, ShareHeader};
 
 use crate::check::CheckedShare;
@@ -27,6 +28,10 @@ pub struct StoredShare {
     pow_hash: Option<Hash256>,
     cumulative_difficulty: u128,
     arrival: u64,
+    /// The newest block on this share's chain, by work: this share if its
+    /// hash meets its candidate's block difficulty, otherwise its parent's
+    /// newest block (DECISIONS.md, Q149).
+    newest_block: Hash256,
 }
 
 impl StoredShare {
@@ -65,6 +70,22 @@ impl StoredShare {
     /// It breaks ties in fork choice and is not part of consensus.
     pub fn arrival(&self) -> u64 {
         self.arrival
+    }
+
+    /// The newest block on this share's chain, by work: the ID of this share
+    /// or of its nearest ancestor whose hash meets its candidate's block
+    /// difficulty. Whether that block's body is known or valid does not
+    /// matter, so every node gets the same answer. The candidate of a child
+    /// of this share must name it (Q149).
+    pub fn newest_block(&self) -> &Hash256 {
+        &self.newest_block
+    }
+
+    /// Whether this share is a block by work: its hash meets its
+    /// candidate's block difficulty. The genesis share is the genesis
+    /// block.
+    pub fn is_block_by_work(&self) -> bool {
+        self.newest_block == self.id
     }
 
     /// What this node stores of the share, to load it again after a
@@ -125,6 +146,7 @@ impl ShareStore {
             pow_hash: None,
             cumulative_difficulty: 0,
             arrival: 0,
+            newest_block: genesis_id,
         });
         store
     }
@@ -136,12 +158,14 @@ impl ShareStore {
         if !self.shares.contains_key(&id) {
             let arrival = self.next_arrival;
             self.next_arrival += 1;
+            let newest_block = self.newest_block_of(&id, &share, &pow_hash);
             self.place(StoredShare {
                 id,
                 share,
                 pow_hash: Some(pow_hash),
                 cumulative_difficulty,
                 arrival,
+                newest_block,
             });
         }
         &self.shares[&id]
@@ -150,20 +174,36 @@ impl ShareStore {
     /// A store that holds the genesis share and the shares this node stored
     /// earlier, as [`StoredShare::record`] gave them. They were checked when
     /// they arrived and are not checked again.
-    pub fn load(genesis: Share, records: Vec<ShareRecord>) -> ShareStore {
+    pub fn load(genesis: Share, mut records: Vec<ShareRecord>) -> ShareStore {
         let mut store = ShareStore::new(genesis);
+        // Parents first, so that each share finds its parent's newest block.
+        records.sort_by_key(|record| record.share.header.share_height);
         for record in records {
             let id = share_id(&record.share.header);
             store.next_arrival = store.next_arrival.max(record.arrival.saturating_add(1));
+            let newest_block = store.newest_block_of(&id, &record.share, &record.pow_hash);
             store.place(StoredShare {
                 id,
                 share: record.share,
                 pow_hash: Some(record.pow_hash),
                 cumulative_difficulty: record.cumulative_difficulty,
                 arrival: record.arrival,
+                newest_block,
             });
         }
         store
+    }
+
+    /// The newest block on the chain of a share that is about to be placed:
+    /// the share itself if its hash meets its candidate's block difficulty,
+    /// otherwise its parent's newest block.
+    fn newest_block_of(&self, id: &Hash256, share: &Share, pow_hash: &Hash256) -> Hash256 {
+        if meets_difficulty(pow_hash, share.candidate.block_difficulty) {
+            return *id;
+        }
+        self.shares
+            .get(&share.header.prev_share)
+            .map_or(self.genesis_id, |parent| parent.newest_block)
     }
 
     /// Removes a share that pruning chose. The genesis share is never
@@ -283,14 +323,23 @@ impl ShareStore {
         self.by_height.get(&height).map_or(&[], Hashes::as_slice)
     }
 
-    /// The end of the heaviest share chain that contains the share `id`: the
-    /// share with the most cumulative difficulty among `id` and its
-    /// descendants. Between equals, the one this node received first wins.
+    /// The end of the heaviest share chain that contains the share `id` and
+    /// can be mined on: the share with the most cumulative difficulty among
+    /// `id` and its descendants whose newest block is the one `id` has.
+    /// Between equals, the one this node received first wins.
+    ///
+    /// `id` is the share of the best block. A descendant that is a block by
+    /// work, and not the best block, is a block whose body this node lacks
+    /// or refused. A child of it would have to name that block (Q149), so
+    /// the walk stops there.
     pub fn heaviest_chain_through(&self, id: &Hash256) -> Option<&StoredShare> {
         let mut best = self.shares.get(id)?;
         let mut to_visit = vec![best.id];
         while let Some(current) = to_visit.pop() {
             let share = &self.shares[&current];
+            if current != *id && share.is_block_by_work() {
+                continue;
+            }
             let heavier = share.cumulative_difficulty > best.cumulative_difficulty;
             let equal_and_earlier = share.cumulative_difficulty == best.cumulative_difficulty
                 && share.arrival < best.arrival;

@@ -31,6 +31,16 @@ pub enum ShareError {
     CommitmentDoesNotMatchCandidate,
     /// The candidate's `prev_block` is not a known valid block.
     PrevBlockUnknown(Hash256),
+    /// The candidate does not name the newest block on the share's own
+    /// chain (DECISIONS.md, Q149).
+    PrevBlockNotNewest {
+        /// The newest block on the parent share's chain.
+        expected: Hash256,
+        /// The block the candidate names.
+        actual: Hash256,
+    },
+    /// The candidate names a block this node refused (Q149).
+    PrevBlockRefused(Hash256),
     /// The candidate's height is not its parent block's height plus one.
     CandidateHeightDoesNotFollow {
         /// The parent block's height.
@@ -95,9 +105,6 @@ pub enum ShareError {
     UncleAlreadyIncluded(Hash256),
     /// The chain's cumulative difficulty would pass the 128-bit limit.
     CumulativeDifficultyOverflows,
-    /// The candidate names a block whose share is not an ancestor of this
-    /// share.
-    PrevBlockNotOnShareChain(Hash256),
     /// A proof-of-work hash computed beforehand was for another share, or
     /// under another key.
     ProofOfWorkForAnotherShare,
@@ -123,6 +130,13 @@ impl fmt::Display for ShareError {
             }
             ShareError::PrevBlockUnknown(id) => {
                 write!(f, "candidate builds on block {id}, which is not known")
+            }
+            ShareError::PrevBlockNotNewest { expected, actual } => write!(
+                f,
+                "candidate builds on block {actual}, not on {expected}, the newest block on its chain"
+            ),
+            ShareError::PrevBlockRefused(id) => {
+                write!(f, "candidate builds on block {id}, which was refused")
             }
             ShareError::CandidateHeightDoesNotFollow {
                 prev_height,
@@ -169,9 +183,6 @@ impl fmt::Display for ShareError {
             }
             ShareError::CumulativeDifficultyOverflows => {
                 write!(f, "cumulative difficulty passes the 128-bit limit")
-            }
-            ShareError::PrevBlockNotOnShareChain(id) => {
-                write!(f, "the candidate's block {id} is not on this share's chain")
             }
             ShareError::ProofOfWorkForAnotherShare => {
                 write!(

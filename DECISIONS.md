@@ -353,7 +353,8 @@ and R12.
 ### R8. Shares, uncles and the payout window
 
 - A share's `prev_block` may be any known valid block. It need not be the tip
-  or on the best chain.
+  or on the best chain. (Narrowed by R26, then by Q149: the newest block on
+  the share's own chain.)
 - An uncle of a share at height n has height n-1, n-2 or n-3.
 - The payout window is 2,160 direct ancestors. Their uncles are paid on top.
 - The genesis share has share height 0, no proof of work and the treasury
@@ -988,6 +989,9 @@ hashed.
 The other reading, that a failed block is dropped entirely, would make share
 validity depend on the transactions, which the share rules avoid on purpose.
 
+Narrowed by Q149: the share of a block refused for its body is kept and keeps
+its weight, but nothing can be built on it. It is a dead end.
+
 ### Q51. The miner address is not checked (milestone 4)
 
 No share rule looks at the `miner` field. A share may name an address with an
@@ -1332,6 +1336,9 @@ block.
 - One share must not force a walk of the whole share chain before its proof
   of work is known: the check runs after the proof-of-work check, or costs a
   few lookups.
+
+Replaced by Q149: the candidate names the newest block on the share's chain,
+not any block on it.
 
 ### R27. Four defaults of milestone 6 change
 
@@ -2938,3 +2945,88 @@ Tested:
 Without the rest, the refusing seed holds the node, the only peer gets about
 19,000 refusals in 5 seconds, the empty answers cost about 6,000 requests,
 and the silent peer holds the node for good.
+
+### Q149. A share builds on the newest block on its own chain (2026-12-21)
+
+The audit of rc.4 found what it called a replay bomb. Under R26 a share's
+candidate could name any block on its share chain, back to genesis. A share
+at the tip could name a block 10,000 blocks back. Its hash only had to meet
+that old block's difficulty for it to be a block. Every node then worked out
+the state after the old block before any other check. That block was far
+more than the 720 blocks a node can undo, so the node replayed the chain from
+genesis. If the state root was wrong, the block was refused, and nothing
+remembered that. The share was held by then, so the same block sent again
+cost no proof-of-work budget, and every node replayed again. The same freedom
+let shares be hashed under any old RandomX key. It also made R26's walk along
+the chain run once for every share.
+
+- **The rule.** A share's candidate names the newest block on the share's own
+  chain. Each share stores one pointer to it: the share itself if its hash
+  meets its candidate's block difficulty, otherwise its parent's pointer. The
+  genesis share points to itself. A child's candidate must name its parent's
+  pointer. The rule depends only on headers, so every node gets the same
+  answer, and it runs in the precheck, before any hash. Block rule 6 checks
+  the same pointer and needs no walk.
+- **A block by work whose body is unknown or refused.** The pointer counts a
+  share as a block by its work alone, whether or not its body is known or
+  valid. So a child of such a share must name that block:
+  - If the body has not come, the child waits for it, as a share on an
+    unknown block always did. An item sent by gossip waits 60 ticks for a
+    body, then is dropped.
+  - If the block was refused for its body, the child is refused as well
+    (`PrevBlockRefused`). The refused block's share keeps its weight and can
+    be an uncle (Q50), but nothing can be built on it. A dead end costs a
+    block's worth of work to make, so an attacker pays for each one.
+  - Fork choice for the share chain doesn't go into a share that is a block
+    by work and isn't the best block. A valid block on the best block has
+    more work and would be the best block itself, so such a share lacks its
+    body or was refused. Miners mine on from its parent. They lose only what
+    they built on it before they knew. This changes only which tip a node
+    mines on: payouts and state follow the blocks, as before.
+- **Refused blocks are remembered.** Some refusals depend only on what the
+  block's ID commits to:
+  - the proof of work, the block difficulty and rule 6;
+  - the transactions, the fees and the lock;
+  - the state root.
+
+  A block refused for one of these is kept in a list of 4,096 IDs, held in
+  memory only. Sent again, it is refused before anything is checked. Some
+  refusals aren't remembered, because the right body may still come or
+  another node may hold the share:
+  - transactions that don't match the `tx_root`;
+  - a block that is too large;
+  - a share that is refused;
+  - a payout window that lacks a share.
+- **A block whose share is held** needs no hash, but it still costs a check.
+  Sent unasked, it takes from its sender's budget like any other item.
+- **Old RandomX keys.** A share in the 64-height window can only name a block
+  whose share is near the tip. Its key is the current key, or the one just
+  before a change.
+
+Tested:
+- A share at the tip of 800 blocks names the block at height 10, as a block
+  with a wrong state root, and is sent 3 times. It is refused each time
+  before its hash, with no state worked out. As a bare share it is refused
+  the same way.
+- A block with a wrong state root, sent 100 times: the first is checked, and
+  the other 99 are refused at once.
+- A block refused for its body:
+  - its share stays;
+  - fork choice stops before it;
+  - a child naming it is refused;
+  - a child naming the block before it breaks the rule;
+  - mining goes on from the parent.
+- A block share without its body: the node mines on from the parent. When the
+  body comes late, the block becomes the best block.
+- Over the network, a block share whose body never comes, and a child that
+  needs it. The node mines on from the parent, and the child stops waiting.
+- 40 blocks whose shares a node holds, sent unasked: 30 are checked, and 10
+  are dropped over the budget.
+
+All six fail on rc.4's code:
+- The share at the tip is taken. Its block is checked against the state root,
+  after a replay, each time.
+- The other 99 blocks are checked again.
+- The refused block's share and the bare block share become the best share,
+  and are mined on.
+- No block over the budget is dropped.

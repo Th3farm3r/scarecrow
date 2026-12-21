@@ -18,7 +18,7 @@ use sc_crypto::{block_candidate_id, tx_root};
 use sc_primitives::constants::MAX_BLOCK_SIZE;
 use sc_primitives::{Block, Hash256, Share, Transaction, Uncles, encode};
 use sc_sharechain::ShareError;
-use sc_sharechain::rules::candidate_block_is_on_the_share_chain;
+use sc_sharechain::rules::candidate_names_the_newest_block;
 
 /// A simulation in which Alice and Bob have mined shares and Alice has found
 /// `blocks` blocks.
@@ -422,13 +422,15 @@ fn a_block_on_a_private_share_chain_is_rejected() {
     let private_2 = sim.add_share(&private_2).unwrap();
 
     // A share of hers that names the public block is refused as a share:
-    // the public block's share is not on her chain. Under the earlier rule
-    // it was a valid share, and only the block rules stopped it.
+    // the newest block on her chain is the genesis block (Q149). Under the
+    // earliest rule it was a valid share, and only the block rules stopped
+    // it.
     let named_public = sim.make_share(&private_2, &public_block, carol().address);
-    assert_eq!(
-        sim.add_share(&named_public),
-        Err(ShareError::PrevBlockNotOnShareChain(public_block))
-    );
+    let not_newest = ShareError::PrevBlockNotNewest {
+        expected: genesis,
+        actual: public_block,
+    };
+    assert_eq!(sim.add_share(&named_public), Err(not_newest.clone()));
 
     // So is a block on the public block. Its payout window would hold only
     // her shares, and it would pay her the whole miner pool.
@@ -449,12 +451,7 @@ fn a_block_on_a_private_share_chain_is_rejected() {
         block_rewards(height, 0).miner_pool
     );
     assert_eq!(state_root(&claimed), block.candidate.state_root);
-    assert_eq!(
-        sim.add_block(&block),
-        Err(BlockError::Share(ShareError::PrevBlockNotOnShareChain(
-            public_block
-        )))
-    );
+    assert_eq!(sim.add_block(&block), Err(BlockError::Share(not_newest)));
     assert_eq!(sim.best_block(), public_block);
 
     // Block rule 6 stays as a safeguard behind the share rule, and refuses
@@ -499,9 +496,10 @@ fn a_block_whose_share_forks_just_before_the_parent_blocks_share_is_rejected() {
     let block = sim.make_block(&beside, &parent_block, carol().address, Vec::new());
     assert_eq!(
         sim.add_block(&block),
-        Err(BlockError::Share(ShareError::PrevBlockNotOnShareChain(
-            parent_block
-        )))
+        Err(BlockError::Share(ShareError::PrevBlockNotNewest {
+            expected: genesis_id(),
+            actual: parent_block,
+        }))
     );
     assert_eq!(
         share_descends_from_parent_block_share(
@@ -518,9 +516,9 @@ fn a_block_whose_share_forks_just_before_the_parent_blocks_share_is_rejected() {
 }
 
 #[test]
-fn a_share_may_name_an_older_block_on_its_own_chain() {
-    // The named block need not be the most recent one among the share's
-    // ancestors. Here a share on the public chain names an old block.
+fn a_share_may_not_name_an_older_block_on_its_own_chain() {
+    // The named block must be the newest one among the share's ancestors
+    // (Q149). Before, a share on the public chain could name an old block.
     let mut sim = sim_with_blocks(3);
     let best = sim.best_block();
     let old_block = *sim
@@ -531,6 +529,14 @@ fn a_share_may_name_an_older_block_on_its_own_chain() {
         .id();
     let share = sim.make_share(&sim.best_share(), &old_block, carol().address);
     assert_eq!(share.candidate.height, 2);
+    assert_eq!(
+        sim.add_share(&share),
+        Err(ShareError::PrevBlockNotNewest {
+            expected: best,
+            actual: old_block,
+        })
+    );
+    let share = sim.make_share(&sim.best_share(), &best, carol().address);
     assert!(sim.add_share(&share).is_ok());
 }
 
@@ -545,21 +551,21 @@ fn a_share_whose_candidate_names_a_block_not_on_its_own_share_chain_is_rejected(
     let second = sim.add_block(&second).unwrap();
     assert_ne!(first, second);
 
+    let not_newest = ShareError::PrevBlockNotNewest {
+        expected: first,
+        actual: second,
+    };
     let on_first = sim.make_share(&first, &second, carol().address);
-    assert_eq!(
-        sim.add_share(&on_first),
-        Err(ShareError::PrevBlockNotOnShareChain(second))
-    );
+    assert_eq!(sim.add_share(&on_first), Err(not_newest.clone()));
     let on_first = sim.make_share(&first, &first, carol().address);
     assert!(sim.add_share(&on_first).is_ok());
     let refused = sim.make_share(&first, &second, carol().address);
     assert_eq!(
-        candidate_block_is_on_the_share_chain(
-            sim.chain.shares(),
-            &refused.header,
+        candidate_names_the_newest_block(
+            sim.chain.shares().get(&first).unwrap(),
             &refused.candidate
         ),
-        Err(ShareError::PrevBlockNotOnShareChain(second))
+        Err(not_newest)
     );
 }
 
@@ -567,15 +573,25 @@ fn a_share_whose_candidate_names_a_block_not_on_its_own_share_chain_is_rejected(
 
 #[test]
 fn a_block_on_an_unknown_block_is_rejected() {
+    // The share of a block whose body this node has not seen. A block on it
+    // must name that block (Q149), which is unknown.
     let mut sim = sim_with_blocks(1);
+    let unseen = next_block(&mut sim, Vec::new());
+    let unseen = sim
+        .add_share(&Share {
+            header: unseen.share_header,
+            candidate: unseen.candidate,
+        })
+        .unwrap();
     let mut block = next_block(&mut sim, Vec::new());
-    block.candidate.prev_block = Hash256([7; 32]);
+    block.share_header.prev_share = unseen;
+    block.share_header.share_height += 1;
+    block.candidate.prev_block = unseen;
+    block.candidate.height += 1;
     seal(&mut block);
     assert_eq!(
         sim.add_block(&block),
-        Err(BlockError::Share(ShareError::PrevBlockUnknown(Hash256(
-            [7; 32]
-        ))))
+        Err(BlockError::Share(ShareError::PrevBlockUnknown(unseen)))
     );
 }
 

@@ -106,6 +106,9 @@ const RATE_TICKS: u64 = 5;
 
 /// How many housekeeping ticks a new peer has to send its handshake.
 const HANDSHAKE_DEADLINE_TICKS: u64 = 30;
+/// How many ticks an item sent by gossip waits for a block's body before it
+/// is dropped (DECISIONS.md, Q149).
+const BLOCK_WAIT_TICKS: u64 = 60;
 
 /// How many of a peer's newest shares the node asks for to check that it
 /// has them.
@@ -1272,6 +1275,19 @@ impl Node {
 
     // ---- Shares and blocks ----
 
+    /// Takes one check from the budget of the peer that sent an unsolicited
+    /// item. Returns whether there was one; an item without one is dropped.
+    fn take_budget(&mut self, source: &Source, now: u64) -> bool {
+        let Some(peer) = source.peer().and_then(|peer| self.peers.get_mut(&peer)) else {
+            return false;
+        };
+        if !peer.budget.try_take(now) {
+            self.stats.dropped_over_budget += 1;
+            return false;
+        }
+        true
+    }
+
     /// Runs the checks on an item that need no hash, and sends it for its
     /// proof-of-work check if they pass.
     fn process(&mut self, item: &Item, source: &Source) -> Result<Outcome, NetError> {
@@ -1306,7 +1322,12 @@ impl Node {
             Ok(job) => job,
         };
         let Some(job) = job else {
-            // A block whose share is held: its hash is known.
+            // A block whose share is held: its hash is known, but its body
+            // still costs a check. Sent unasked, it takes from the budget
+            // like any other item (DECISIONS.md, Q149).
+            if source.unsolicited() && !self.take_budget(source, now) {
+                return Ok(Outcome::Dropped);
+            }
             return Ok(self.finish_item(item, None)?);
         };
         // A hash computed ahead, from its header or from a share this node
@@ -1319,14 +1340,8 @@ impl Node {
             return Ok(Outcome::Wait);
         }
 
-        if source.unsolicited() {
-            let Some(peer) = source.peer().and_then(|peer| self.peers.get_mut(&peer)) else {
-                return Ok(Outcome::Dropped);
-            };
-            if !peer.budget.try_take(now) {
-                self.stats.dropped_over_budget += 1;
-                return Ok(Outcome::Dropped);
-            }
+        if source.unsolicited() && !self.take_budget(source, now) {
+            return Ok(Outcome::Dropped);
         }
         self.check_pow(
             job,
@@ -2474,6 +2489,17 @@ impl Node {
         for peer in silent {
             let _ = self.swarm.disconnect_peer_id(peer);
         }
+
+        // An item sent by gossip that waits for a block's body waits a
+        // while, not for ever: the share of that block may have come
+        // without its body, which may never come (Q149). What it lacks is
+        // a block, not a share, when this node holds the share of that ID.
+        self.waiting.set_clock(self.ticks);
+        let shares = self.chain.shares();
+        self.waiting.remove_stale(BLOCK_WAIT_TICKS, |entry| {
+            !matches!(entry.source, Source::Sync { .. } | Source::Local)
+                && shares.contains(entry.lacks())
+        });
 
         // Ask again for whatever waiting items still lack. Only the ends of
         // chains of waiting items ask: `fetch` skips what waits itself.

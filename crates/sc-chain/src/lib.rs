@@ -29,6 +29,7 @@ pub mod emission;
 pub mod genesis;
 pub mod lock_schedule;
 pub mod payout;
+pub mod refused;
 pub mod runtime;
 pub mod state;
 pub mod state_diff;

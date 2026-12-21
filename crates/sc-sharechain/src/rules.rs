@@ -65,9 +65,31 @@ pub fn commitment_matches_candidate(
     Ok(())
 }
 
-/// Share rule 5: the candidate names a known valid block as `prev_block`,
-/// with the next height and the correct `block_difficulty`. That block need
-/// not be the tip or on the best chain.
+/// Share rule 5, first part: the candidate names the newest block on the
+/// share's own chain: the newest block by work of the parent share
+/// (DECISIONS.md, Q149). It needs no walk, so it runs before the proof of
+/// work.
+///
+/// So a share at the tip can only build on a block near the tip. Before
+/// Q149 a candidate could name any block on its chain, back to genesis, and
+/// a block on a very old one made every node replay the chain before any
+/// other check.
+pub fn candidate_names_the_newest_block(
+    parent: &StoredShare,
+    candidate: &BlockCandidate,
+) -> Result<(), ShareError> {
+    if candidate.prev_block != *parent.newest_block() {
+        return Err(ShareError::PrevBlockNotNewest {
+            expected: *parent.newest_block(),
+            actual: candidate.prev_block,
+        });
+    }
+    Ok(())
+}
+
+/// Share rule 5, second part: the block the candidate names is a known
+/// valid block, and the candidate has the next height and the correct
+/// `block_difficulty`.
 ///
 /// `prev_block` is what the node knows about the block the candidate names,
 /// or `None` if it does not know that block.
@@ -89,27 +111,6 @@ pub fn candidate_extends_a_known_block(
         });
     }
     Ok(())
-}
-
-/// Share rule 5, last part: the block the candidate names has its share on
-/// this share's own chain. A block's ID is its share's ID, so the named
-/// block's share must be the parent share or one of its ancestors.
-///
-/// Then any block a best-chain share can name lies on the best share chain,
-/// which is never pruned, and a new node can always check it.
-///
-/// The ancestor lookup walks back from the parent, so [`crate::check_share`]
-/// runs this rule after the proof of work.
-pub fn candidate_block_is_on_the_share_chain(
-    store: &ShareStore,
-    header: &ShareHeader,
-    candidate: &BlockCandidate,
-) -> Result<(), ShareError> {
-    if store.is_on_chain_of(&candidate.prev_block, &header.prev_share) {
-        Ok(())
-    } else {
-        Err(ShareError::PrevBlockNotOnShareChain(candidate.prev_block))
-    }
 }
 
 /// Share rule 2, second half: `share_difficulty` equals the LWMA-1 result

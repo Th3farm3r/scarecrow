@@ -5,9 +5,11 @@
 
 mod common;
 
-use common::{BLOCK_DIFFICULTY, KEY, KNOWN_BLOCK_HEIGHT, START, World, id_of, miner, seal};
+use common::{
+    BLOCK_DIFFICULTY, KEY, KNOWN_BLOCK_HEIGHT, START, World, id_of, known_block, miner, seal,
+};
 use sc_primitives::constants::{CHAIN_ID_MAINNET, CHAIN_ID_TESTNET};
-use sc_primitives::{Hash256, Uncles};
+use sc_primitives::{Hash256, Share, Uncles};
 use sc_sharechain::ShareError;
 
 /// A world with a main chain of `length` shares on the genesis share, ten
@@ -107,13 +109,16 @@ fn a_commitment_to_another_candidate_is_rejected() {
 
 #[test]
 fn a_candidate_on_an_unknown_block_is_rejected() {
+    // Share 2 is a block by work whose block this node does not know. A
+    // child must name it (Q149), and waits for it.
     let (mut world, ids) = world_with_chain(1);
-    let mut share = world.child_of(&ids[1], miner(2), START + 20);
-    share.candidate.prev_block = Hash256([8; 32]);
+    let block = world.add(&block_share(&world, &ids[1], START + 20));
+    let mut share = world.child_of(&block, miner(2), START + 30);
+    share.candidate.prev_block = block;
     seal(&mut share);
     assert_eq!(
         world.check(&share),
-        Err(ShareError::PrevBlockUnknown(Hash256([8; 32])))
+        Err(ShareError::PrevBlockUnknown(block))
     );
 }
 
@@ -151,58 +156,86 @@ fn a_wrong_block_difficulty_is_rejected() {
     }
 }
 
+/// A share whose hash meets the block difficulty, as a child of `parent`.
+fn block_share(world: &World, parent: &Hash256, timestamp: u64) -> Share {
+    let mut share = world.child_of(parent, miner(4), timestamp);
+    share.header.nonce = u64::try_from(BLOCK_DIFFICULTY).unwrap();
+    share
+}
+
 #[test]
-fn the_candidate_may_build_on_any_known_block_on_its_share_chain() {
-    // A second known block, whose share is the parent: lower than the
-    // first block's height here, and not the tip of anything.
+fn the_candidate_must_name_the_newest_block_on_its_share_chain() {
+    // Share 2 is a block by work. Its block is known, with a key of its own.
     let (mut world, ids) = world_with_chain(1);
-    let other = ids[1];
+    let block = world.add(&block_share(&world, &ids[1], START + 20));
+    assert_eq!(world.store.get(&block).unwrap().newest_block(), &block);
     world.blocks.0.insert(
-        other,
+        block,
         sc_sharechain::PrevBlock {
-            height: 2,
-            next_block_difficulty: 777,
+            height: KNOWN_BLOCK_HEIGHT + 1,
+            next_block_difficulty: 70_000,
             randomx_key: Hash256([0x4c; 32]),
         },
     );
-    let mut share = world.child_of(&ids[1], miner(2), START + 20);
-    share.candidate.prev_block = other;
-    share.candidate.height = 3;
-    share.candidate.block_difficulty = 777;
-    seal(&mut share);
-    assert!(world.check(&share).is_ok());
-    // The hash is computed under the key of the block the candidate names.
+    let on_block = |world: &World, parent: &Hash256, timestamp: u64| {
+        let mut share = world.child_of(parent, miner(2), timestamp);
+        share.candidate.prev_block = block;
+        share.candidate.height = KNOWN_BLOCK_HEIGHT + 2;
+        share.candidate.block_difficulty = 70_000;
+        seal(&mut share);
+        share
+    };
+    let plain = world.add(&on_block(&world, &block, START + 30));
+    assert_eq!(world.store.get(&plain).unwrap().newest_block(), &block);
+
+    // A child of the plain share that names the block before is refused
+    // before its hash (Q149).
+    let older = world.child_of(&plain, miner(2), START + 40);
+    let hashes = world.pow.hashes;
+    assert_eq!(
+        world.check(&older).map(|_| ()),
+        Err(ShareError::PrevBlockNotNewest {
+            expected: block,
+            actual: known_block(),
+        })
+    );
+    assert_eq!(world.pow.hashes, hashes);
+
+    // One that names the newest block passes, and is hashed under that
+    // block's key.
+    let newest = on_block(&world, &plain, START + 40);
+    assert!(world.check(&newest).is_ok());
     assert_eq!(world.pow.last_key, Some(Hash256([0x4c; 32])));
 }
 
 #[test]
-fn a_candidate_on_a_known_block_off_the_share_chain_is_rejected_after_the_hash() {
+fn a_candidate_on_a_known_block_off_the_share_chain_is_refused_before_the_hash() {
     // A known block whose share is not an ancestor of the new share.
     let (mut world, ids) = world_with_chain(2);
-    let side = world.child_of(&ids[1], miner(3), START + 15);
-    let checked = world.check(&side).unwrap();
-    let side = *checked.id();
-    world.store.insert(checked);
+    let side = world.add(&block_share(&world, &ids[1], START + 15));
     world.blocks.0.insert(
         side,
         sc_sharechain::PrevBlock {
-            height: 2,
-            next_block_difficulty: 777,
+            height: KNOWN_BLOCK_HEIGHT + 1,
+            next_block_difficulty: 70_000,
             randomx_key: Hash256([0x4c; 32]),
         },
     );
     let mut share = world.child_of(&ids[2], miner(2), START + 30);
     share.candidate.prev_block = side;
-    share.candidate.height = 3;
-    share.candidate.block_difficulty = 777;
+    share.candidate.height = KNOWN_BLOCK_HEIGHT + 2;
+    share.candidate.block_difficulty = 70_000;
     seal(&mut share);
     let hashes = world.pow.hashes;
     assert_eq!(
         world.check(&share).map(|_| ()),
-        Err(ShareError::PrevBlockNotOnShareChain(side))
+        Err(ShareError::PrevBlockNotNewest {
+            expected: known_block(),
+            actual: side,
+        })
     );
-    // The rule walks the chain, so it ran only after the proof of work.
-    assert_eq!(world.pow.hashes, hashes + 1);
+    // The rule needs no walk, so it runs before the proof of work.
+    assert_eq!(world.pow.hashes, hashes);
 }
 
 #[test]

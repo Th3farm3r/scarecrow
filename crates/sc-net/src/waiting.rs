@@ -21,6 +21,15 @@ pub(crate) struct Entry<I, S> {
     id: Hash256,
     lacks: Hash256,
     rank: u8,
+    /// The list's clock when the item began to wait.
+    since: u64,
+}
+
+impl<I, S> Entry<I, S> {
+    /// The ID of what the item lacks.
+    pub(crate) fn lacks(&self) -> &Hash256 {
+        &self.lacks
+    }
 }
 
 /// What came of [`WaitingList::push`].
@@ -38,6 +47,11 @@ pub(crate) enum Kept {
 pub(crate) struct WaitingList<I, S> {
     capacity: usize,
     next: u64,
+    /// The time, in the caller's units, that new items are stamped with.
+    clock: u64,
+    /// When the items taken out since the clock was last set began to
+    /// wait, so that one tried again and put back keeps its age.
+    taken: HashMap<Hash256, u64>,
     by_age: BTreeMap<u64, Entry<I, S>>,
     by_lack: HashMap<Hash256, Vec<u64>>,
     by_id: HashMap<Hash256, u64>,
@@ -48,6 +62,8 @@ impl<I, S> WaitingList<I, S> {
         WaitingList {
             capacity: capacity.max(1),
             next: 0,
+            clock: 0,
+            taken: HashMap::new(),
             by_age: BTreeMap::new(),
             by_lack: HashMap::new(),
             by_id: HashMap::new(),
@@ -57,6 +73,31 @@ impl<I, S> WaitingList<I, S> {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.by_age.len()
+    }
+
+    /// Sets the time that items pushed from now on began to wait.
+    pub(crate) fn set_clock(&mut self, now: u64) {
+        self.clock = now;
+        self.taken.clear();
+    }
+
+    /// Takes out every item that `matches` and has waited longer than
+    /// `max_age` by the list's clock. Returns how many.
+    pub(crate) fn remove_stale(
+        &mut self,
+        max_age: u64,
+        matches: impl Fn(&Entry<I, S>) -> bool,
+    ) -> usize {
+        let ages: Vec<u64> = self
+            .by_age
+            .iter()
+            .filter(|(_, entry)| self.clock.saturating_sub(entry.since) > max_age && matches(entry))
+            .map(|(&age, _)| age)
+            .collect();
+        for &age in &ages {
+            self.remove(age);
+        }
+        ages.len()
     }
 
     pub(crate) fn contains(&self, id: &Hash256) -> bool {
@@ -81,11 +122,15 @@ impl<I, S> WaitingList<I, S> {
         item: I,
         source: S,
     ) -> Kept {
+        // An item tried again and put back keeps the time it began to wait.
+        let mut since = self.taken.remove(&id).unwrap_or(self.clock);
         if let Some(&age) = self.by_id.get(&id) {
             if self.by_age.get(&age).is_some_and(|other| other.rank > rank) {
                 return Kept::No;
             }
-            self.remove(age);
+            if let Some(old) = self.remove(age) {
+                since = old.since;
+            }
         }
         let mut dropped = false;
         if self.by_age.len() >= self.capacity
@@ -106,6 +151,7 @@ impl<I, S> WaitingList<I, S> {
                 id,
                 lacks,
                 rank,
+                since,
             },
         );
         if dropped {
@@ -125,6 +171,7 @@ impl<I, S> WaitingList<I, S> {
             .filter_map(|age| {
                 let entry = self.by_age.remove(&age)?;
                 self.by_id.remove(&entry.id);
+                self.taken.insert(entry.id, entry.since);
                 Some(entry)
             })
             .collect()
@@ -133,7 +180,9 @@ impl<I, S> WaitingList<I, S> {
     /// Takes out the item with this ID.
     pub(crate) fn take(&mut self, id: &Hash256) -> Option<Entry<I, S>> {
         let age = *self.by_id.get(id)?;
-        self.remove(age)
+        let entry = self.remove(age)?;
+        self.taken.insert(entry.id, entry.since);
+        Some(entry)
     }
 
     /// Takes out every item whose source matches.
@@ -238,6 +287,25 @@ mod tests {
             .collect();
         assert_eq!(freed, ["its block"]);
         assert_eq!(list.len(), 0);
+    }
+
+    #[test]
+    fn items_that_waited_too_long_can_be_taken_out() {
+        let mut list = WaitingList::new(10);
+        list.set_clock(5);
+        list.push(h(2), h(1), 0, "old", 'a');
+        list.push(h(3), h(1), 0, "old, kept", 'b');
+        list.set_clock(9);
+        list.push(h(4), h(1), 0, "new", 'a');
+        // Taken out to be tried again and put back, it keeps its age.
+        let tried = list.take(&h(2)).unwrap();
+        list.push(h(2), h(1), 0, tried.item, 'a');
+        list.set_clock(16);
+        assert_eq!(list.remove_stale(10, |entry| entry.source == 'a'), 1);
+        assert_eq!(list.ids(), [h(3), h(4)]);
+        list.set_clock(20);
+        assert_eq!(list.remove_stale(10, |_| true), 2);
+        assert!(list.take_lacking(&h(1)).is_empty());
     }
 
     #[test]

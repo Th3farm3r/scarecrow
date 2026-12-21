@@ -173,6 +173,7 @@ pub fn precheck_share(
     rules::height_follows_parent(header, parent.header())?;
 
     // Rule 5: the candidate.
+    rules::candidate_names_the_newest_block(parent, candidate)?;
     rules::commitment_matches_candidate(header, candidate)?;
     let prev_block = blocks.prev_block(&candidate.prev_block);
     rules::candidate_extends_a_known_block(candidate, prev_block.as_ref())?;
@@ -221,9 +222,7 @@ pub fn precheck_share(
 /// The rules that only look things up run first, in [`precheck_share`]. The
 /// proof-of-work hash, which costs far more than all of them together, is
 /// computed next and at most once, so a share that breaks a cheap rule costs
-/// this node almost nothing. The rule that the candidate's block lies on the
-/// share's own chain may walk back along the chain, so it runs last, once the
-/// proof of work is known to be good.
+/// this node almost nothing.
 ///
 /// `now` is the node's clock in seconds since the Unix epoch. Only the rule
 /// on timestamps ahead of the clock reads it.
@@ -240,7 +239,7 @@ pub fn check_share(
         .job
         .run(pow)
         .map_err(ShareError::ProofOfWorkUnavailable)?;
-    finish_check(store, share, prechecked, &computed)
+    finish_check(share, prechecked, &computed)
 }
 
 /// Checks a share against every share rule, as [`check_share`] does, with a
@@ -258,12 +257,11 @@ pub fn check_share_with_pow(
     computed: &ComputedPow,
 ) -> Result<CheckedShare, ShareError> {
     let prechecked = precheck_share(store, blocks, network, share, now)?;
-    finish_check(store, share, prechecked, computed)
+    finish_check(share, prechecked, computed)
 }
 
 /// The rules that need the proof-of-work hash.
 fn finish_check(
-    store: &ShareStore,
     share: &Share,
     prechecked: PrecheckedShare,
     computed: &ComputedPow,
@@ -276,9 +274,6 @@ fn finish_check(
 
     // Rule 2, first half: the proof of work.
     rules::proof_of_work_meets_share_difficulty(&computed.hash, header)?;
-
-    // Rule 5, last part: the candidate's block lies on this share's chain.
-    rules::candidate_block_is_on_the_share_chain(store, header, &share.candidate)?;
 
     Ok(CheckedShare {
         id: job.share_id,

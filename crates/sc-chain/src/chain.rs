@@ -27,6 +27,7 @@ use sc_sharechain::{
 use crate::block_index::{BlockIndex, StoredBlock};
 use crate::block_rules::{self, BlockError, apply_block};
 use crate::genesis::{NETWORK, genesis_block, genesis_share};
+use crate::refused::RefusedBlocks;
 use crate::runtime::Runtime;
 use crate::state::State;
 use crate::state_diff::{StateChange, StateDiff};
@@ -105,6 +106,9 @@ pub struct Chain {
     /// state again for each block.
     last_side_state: Option<(Hash256, State)>,
     next_block_arrival: u64,
+    /// Blocks refused for good, so that one sent again costs nothing
+    /// (DECISIONS.md, Q149).
+    refused: RefusedBlocks,
 }
 
 impl Chain {
@@ -183,6 +187,7 @@ impl Chain {
             best_state,
             last_side_state: None,
             next_block_arrival,
+            refused: RefusedBlocks::default(),
         })
     }
 
@@ -337,6 +342,24 @@ impl Chain {
         }
         precheck_share(&self.shares, &self.blocks, self.network, share, now)
             .map(|prechecked| Some(prechecked.into_job()))
+            .map_err(|error| self.naming_refused(error))
+    }
+
+    /// A share whose candidate names a block this node refused is refused
+    /// itself, not kept waiting for that block (Q149).
+    fn naming_refused(&self, error: ShareError) -> ShareError {
+        match error {
+            ShareError::PrevBlockUnknown(id) if self.refused.contains(&id) => {
+                ShareError::PrevBlockRefused(id)
+            }
+            other => other,
+        }
+    }
+
+    /// Whether this node refused the block with this ID for good and
+    /// remembers it (Q149).
+    pub fn refused(&self, id: &Hash256) -> bool {
+        self.refused.contains(id)
     }
 
     /// Runs the checks of [`Chain::precheck_share`] on a block's share, and
@@ -347,6 +370,9 @@ impl Chain {
         let id = share_id(&block.share_header);
         if self.blocks.get(&id).is_some() {
             return Ok(None);
+        }
+        if self.refused.contains(&id) {
+            return Err(BlockError::Refused);
         }
         block_rules::block_is_within_the_size_limit(block)?;
         let share = Share {
@@ -411,7 +437,7 @@ impl Chain {
             // A share not held has no hash to reuse.
             PowSource::AlreadyHeld => Err(ShareError::ProofOfWorkForAnotherShare),
         }
-        .map_err(ChainError::Share)?;
+        .map_err(|error| ChainError::Share(self.naming_refused(error)))?;
         let stored = self.shares.insert(checked);
         self.retention.note(stored);
         let record = stored
@@ -470,6 +496,9 @@ impl Chain {
         if self.blocks.get(&id).is_some() {
             return Ok(id);
         }
+        if self.refused.contains(&id) {
+            return Err(ChainError::Block(BlockError::Refused));
+        }
         let header = &block.share_header;
         let candidate = &block.candidate;
         let invalid = ChainError::Block;
@@ -495,7 +524,30 @@ impl Chain {
             ChainError::Share(error) => invalid(BlockError::Share(error)),
             other => other,
         })?;
-        let stored_share = self.shares.get(&id).expect("the share was just added");
+        let (cumulative_difficulty, state, diff) = match self.block_rules_after_share(block, &id) {
+            Ok(checked) => checked,
+            Err(ChainError::Block(error)) => {
+                self.refused.note(id, &error);
+                return Err(ChainError::Block(error));
+            }
+            Err(error) => return Err(error),
+        };
+        self.accept_block(id, block.clone(), cumulative_difficulty, state, diff, now)?;
+        Ok(id)
+    }
+
+    /// The block rules that follow the share rules, for a block whose share
+    /// is held. Returns the block's cumulative difficulty, the state after
+    /// it and the change it makes.
+    fn block_rules_after_share(
+        &mut self,
+        block: &Block,
+        id: &Hash256,
+    ) -> Result<(u128, State, StateDiff), ChainError> {
+        let header = &block.share_header;
+        let candidate = &block.candidate;
+        let invalid = ChainError::Block;
+        let stored_share = self.shares.get(id).expect("the share was just added");
         let pow_hash = stored_share
             .pow_hash()
             .expect("only the genesis share has no proof-of-work hash, and it is a known block");
@@ -544,8 +596,7 @@ impl Chain {
         block_rules::state_root_matches(candidate, &state).map_err(invalid)?;
 
         let diff = StateDiff::between(&parent_state, &state);
-        self.accept_block(id, block.clone(), cumulative_difficulty, state, diff, now)?;
-        Ok(id)
+        Ok((cumulative_difficulty, state, diff))
     }
 
     /// Adds a valid block, chooses the best chains again and writes all of

@@ -75,6 +75,9 @@ pub enum BlockError {
         /// The root in the candidate.
         actual: Hash256,
     },
+    /// This node refused the block before, and remembers it (DECISIONS.md,
+    /// Q149).
+    Refused,
 }
 
 impl fmt::Display for BlockError {
@@ -109,6 +112,7 @@ impl fmt::Display for BlockError {
             BlockError::WrongStateRoot { expected, actual } => {
                 write!(f, "state root is {actual}, expected {expected}")
             }
+            BlockError::Refused => write!(f, "the block was refused before"),
         }
     }
 }
@@ -183,12 +187,19 @@ pub fn state_root_matches(candidate: &BlockCandidate, state: &State) -> Result<(
 /// parent block and that block's share. Without this rule a miner could keep
 /// a private share chain, and each of that miner's blocks would pay its whole
 /// reward to that miner.
+///
+/// Since Q149 the share rules already require more: the parent block is the
+/// newest block on the share's chain. This rule checks the same stored
+/// pointer, so it needs no walk along the chain.
 pub fn share_descends_from_parent_block_share(
     shares: &ShareStore,
     share_header: &ShareHeader,
     parent_block: &Hash256,
 ) -> Result<(), BlockError> {
-    if !shares.is_on_chain_of(parent_block, &share_header.prev_share) {
+    let newest = shares
+        .get(&share_header.prev_share)
+        .map(|parent| parent.newest_block());
+    if newest != Some(parent_block) {
         return Err(BlockError::ShareNotOnParentBlockShareChain);
     }
     Ok(())
