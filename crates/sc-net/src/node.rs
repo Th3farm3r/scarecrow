@@ -569,6 +569,9 @@ pub struct Node {
     departed: VecDeque<(PeerId, Multiaddr)>,
     headers_from: Option<PeerId>,
     share_chain_from: Option<PeerId>,
+    /// The blocks header sync asked for: the next headers wait for these,
+    /// and for nothing else that was asked (DECISIONS.md, Q154).
+    sync_blocks: BTreeSet<Hash256>,
     clock_samples: VecDeque<bool>,
     last_clock_warning: Option<u64>,
     last_best_block: Hash256,
@@ -747,6 +750,7 @@ impl Node {
             departed: VecDeque::new(),
             headers_from: None,
             share_chain_from: None,
+            sync_blocks: BTreeSet::new(),
             clock_samples: VecDeque::new(),
             last_clock_warning: None,
             last_best_block,
@@ -2278,10 +2282,12 @@ impl Node {
                 state.requests_in_flight = state.requests_in_flight.saturating_sub(1);
             }
             // A peer that claims more and lets a request to help with
-            // catching up run out rests (Q148).
+            // catching up run out rests (Q148), and so does one that lets a
+            // request for shares or blocks by ID run out (Q154).
             if matches!(error, OutboundFailure::Timeout)
-                && is_catch_up(&pending)
-                && (self.claims_more_blocks(&peer) || self.claims_more_shares(&peer))
+                && ((is_catch_up(&pending)
+                    && (self.claims_more_blocks(&peer) || self.claims_more_shares(&peer)))
+                    || matches!(pending, Pending::Shares(_) | Pending::Blocks(_)))
             {
                 self.no_help(peer);
             }
@@ -2378,6 +2384,7 @@ impl Node {
         for chunk in wanted.chunks(MAX_BLOCKS_PER_REQUEST) {
             let chunk = chunk.to_vec();
             if self.send_request(entry.peer, Request::Blocks(chunk.clone())) {
+                self.sync_blocks.extend(chunk.iter().copied());
                 self.requested.extend(chunk);
             }
         }
@@ -2401,58 +2408,69 @@ impl Node {
         let our_block = self.chain.best_block().height();
         let our_share = self.chain.best_share().height();
         let now = Instant::now();
-        if self.headers_from.is_none() && self.requested.is_empty() {
-            let ahead = self
-                .peers
-                .iter()
-                .filter(|(_, state)| !state.rest.rests(now))
-                .filter_map(|(peer, state)| {
-                    state
-                        .handshake
-                        .as_ref()
-                        .map(|h| (*peer, h, state.rest.is_clean()))
-                })
-                .filter(|(_, handshake, _)| handshake.best_block_height > our_block)
-                .max_by_key(|(_, handshake, clean)| (*clean, handshake.best_block_height))
-                .map(|(peer, _, _)| peer);
-            if let Some(peer) = ahead {
+        // Only the blocks header sync asked for hold the next headers back:
+        // a request for anything else, which a peer may leave unanswered,
+        // does not (Q154).
+        let requested = &self.requested;
+        self.sync_blocks.retain(|id| requested.contains(id));
+        if self.headers_from.is_none() && self.sync_blocks.is_empty() {
+            let ahead = self.sync_candidates(now, |handshake| {
+                (handshake.best_block_height > our_block).then_some(handshake.best_block_height)
+            });
+            // A peer that cannot be asked now, its request slots full, is
+            // passed by for the next (Q154).
+            for peer in &ahead {
                 let request = Request::Headers {
                     locator: locator(&self.chain),
                     max: MAX_HEADERS_PER_REQUEST,
                 };
-                if self.send_request(peer, request) {
-                    self.headers_from = Some(peer);
+                if self.send_request(*peer, request) {
+                    self.headers_from = Some(*peer);
+                    return;
                 }
+            }
+            if !ahead.is_empty() {
                 return;
             }
         }
         if self.headers_from.is_none() && self.share_chain_from.is_none() {
-            let ahead = self
-                .peers
-                .iter()
-                .filter(|(_, state)| !state.rest.rests(now))
-                .filter_map(|(peer, state)| {
-                    state
-                        .handshake
-                        .as_ref()
-                        .map(|h| (*peer, h, state.rest.is_clean()))
-                })
-                .filter(|(_, handshake, _)| {
-                    handshake.best_block_height <= our_block
-                        && handshake.best_share_height > our_share
-                })
-                .max_by_key(|(_, handshake, clean)| (*clean, handshake.best_share_height))
-                .map(|(peer, _, _)| peer);
-            if let Some(peer) = ahead {
+            let ahead = self.sync_candidates(now, |handshake| {
+                (handshake.best_block_height <= our_block
+                    && handshake.best_share_height > our_share)
+                    .then_some(handshake.best_share_height)
+            });
+            for peer in ahead {
                 let request = Request::ShareChain {
                     tip: None,
                     max: MAX_SHARES_PER_REQUEST,
                 };
                 if self.send_request(peer, request) {
                     self.share_chain_from = Some(peer);
+                    return;
                 }
             }
         }
+    }
+
+    /// The peers to catch up from, best first: those that do not rest and
+    /// for whose handshake `height` gives a height, the clean ones first
+    /// (Q148), then by that height.
+    fn sync_candidates(
+        &self,
+        now: Instant,
+        height: impl Fn(&Handshake) -> Option<u64>,
+    ) -> Vec<PeerId> {
+        let mut ahead: Vec<(bool, u64, PeerId)> = self
+            .peers
+            .iter()
+            .filter(|(_, state)| !state.rest.rests(now))
+            .filter_map(|(peer, state)| {
+                let height = height(state.handshake.as_ref()?)?;
+                Some((state.rest.is_clean(), height, *peer))
+            })
+            .collect();
+        ahead.sort_unstable_by(|a, b| b.cmp(a));
+        ahead.into_iter().map(|(_, _, peer)| peer).collect()
     }
 
     /// Asks the peer with the highest best share for its newest shares, if

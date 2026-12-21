@@ -3245,3 +3245,35 @@ takes 9.5 ms with 60 blocks waiting, which grows with the list: about
 `a_pass_over_the_waiting_list_does_not_ask_for_a_parent_that_waits_further_on`
 now checks that nothing is asked for and the item still waits, since items
 whose lack did not change are no longer tried again.
+
+### Q154. Header sync goes on past a peer that never answers (2026-12-21)
+
+The audit of rc.4 (network F4) found two ways for one peer to stop a fresh
+node from ever asking for headers:
+- (a) Header sync started only while nothing at all was asked and
+  unanswered. The peer sends by gossip a few shares that lack an uncle, so
+  the node asks it for them, and never answers. Each request ran out after
+  30 s and was sent again at the next tick, before sync looked.
+- (b) A peer that claims the highest block, and has never failed to help, is
+  chosen for headers. When 16 requests for uncles filled its request slots,
+  the request for headers could not be sent, and sync tried no other peer.
+
+- **Header sync waits only for the blocks it asked for itself**
+  (`sync_blocks`), not for anything else that was asked.
+- **A peer whose request slots are full is passed by:** the node tries the
+  next peer, best first as before (clean first, Q148, then the highest).
+  The same holds for the request for a peer's newest shares.
+- **A peer that lets a request for shares or blocks by ID run out rests**,
+  as one that lets a request to catch up run out did (Q148).
+- Items sent by gossip that wait go after 5 minutes (Q153).
+
+Tested:
+- A fresh node meets a silent peer first, which sends it 3 shares that each
+  lack an uncle; then it meets an honest seed. It reaches the seed's tip.
+- The same with 16 such shares, after which the silent peer claims the
+  highest block. The fresh node reaches the seed's tip within 20 s, before
+  the requests to the silent peer run out. With the next peer not tried,
+  the test fails.
+
+On rc.4's code: in the first case the fresh node is still at genesis after
+45 s; in the second, after 20 s.
