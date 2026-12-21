@@ -28,6 +28,34 @@ fn two_chains(name: &str, cheap: u64) -> (PathBuf, u64) {
     (base, cheap_end.max(honest_end))
 }
 
+/// Makes `rogue` answer every request for headers with the next 64 of its
+/// own chain from genesis, whatever is asked, so that it never serves the
+/// chain it learns from the node.
+fn answer_with_own_fork(net: &Net, rogue: usize) {
+    let tip = net.best_block(rogue);
+    let fork: Vec<Share> = net.call(rogue, move |node| {
+        let mut fork: Vec<Share> = node
+            .chain()
+            .blocks()
+            .chain_from(&tip)
+            .take_while(|block| block.height() > 0)
+            .map(|block| Share {
+                header: block.block().share_header.clone(),
+                candidate: block.block().candidate.clone(),
+            })
+            .collect();
+        fork.reverse();
+        fork
+    });
+    let next = Arc::new(AtomicUsize::new(0));
+    net.call(rogue, move |node| {
+        node.answer_headers_with(Box::new(move |_locator: &[Hash256]| {
+            let batch = next.fetch_add(1, Ordering::Relaxed);
+            fork.iter().skip(batch * 64).take(64).cloned().collect()
+        }));
+    });
+}
+
 /// A node on a copy of the chain built in `base/built`.
 fn node_on(net: &mut Net, base: &Path, built: &str, name: &str, seeds: Vec<Multiaddr>) -> usize {
     let dir = base.join(name);
@@ -69,6 +97,90 @@ fn a_fresh_node_that_meets_a_cheap_fork_first_ends_on_the_honest_chain() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// The designer's case (to-agent/0086): a cheap chain from genesis is
+/// about as long as the honest one, for its timestamps cannot run ahead,
+/// but holds less work; an honest chain whose difficulty rose slowly passes
+/// its work only after many headers. A fresh node that met the cheap chain
+/// first followed the honest one by headers up to 8,192, then dropped it
+/// and started again, and never switched. Now a fork may grow to the
+/// length of the node's own chain from the fork point and 1,024 more, in
+/// at most 64 MiB (DECISIONS.md, Q159).
+#[test]
+fn a_fresh_node_switches_to_an_honest_chain_that_passes_only_after_8192_headers() {
+    let base =
+        std::env::temp_dir().join(format!("scarecrow-test-long-fork-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for chain in ["cheap", "honest"] {
+        std::fs::create_dir_all(base.join(chain)).unwrap();
+    }
+    let blocks = 20_000;
+    // The cheap chain holds the starting difficulty; the honest one holds
+    // it for 5,000 blocks, then twice it. Blocks come a little early while
+    // the difficulty is below what is held, and a little late above it:
+    // with every block exactly 120 s apart, LWMA-1's factor of 99/100 would
+    // lower it slowly.
+    let held = |target: u128, difficulty: u128| if difficulty < target { 100 } else { 125 };
+    let mut start = None;
+    let cheap_end =
+        common::build_chain_timed(&base.join("cheap"), *BOB, blocks, |_, difficulty, _| {
+            held(*start.get_or_insert(difficulty), difficulty)
+        });
+    let mut start = None;
+    let honest_end = common::build_chain_timed(
+        &base.join("honest"),
+        *ALICE,
+        blocks,
+        |index, difficulty, _| {
+            let start = *start.get_or_insert(difficulty);
+            held(if index < 5_000 { start } else { 2 * start }, difficulty)
+        },
+    );
+    let mut net = Net::start_at(0, common::TestClock::at(cheap_end.max(honest_end)));
+    let cheat = node_on(&mut net, &base, "cheap", "cheat", Vec::new());
+    let honest = node_on(&mut net, &base, "honest", "seed", Vec::new());
+    let (cheap_tip, honest_tip) = (net.best_block(cheat), net.best_block(honest));
+    let cheap_work = work(&net, cheat);
+    // How many of the honest chain's headers hold more work than the cheap
+    // chain: more than 8,192.
+    let passes_after = net.call(honest, move |node| {
+        let blocks = node.chain().blocks();
+        let mut chain: Vec<u128> = blocks
+            .chain_from(node.chain().best_block().id())
+            .map(|block| block.cumulative_difficulty())
+            .collect();
+        chain.reverse();
+        chain.iter().position(|work| *work > cheap_work)
+    });
+    let passes_after = passes_after.expect("the honest chain holds more work");
+    assert!(
+        passes_after > 8_192,
+        "it passes after {passes_after} headers"
+    );
+
+    let fresh = net.add_node_with(local_config(vec![net.address_of(cheat)]));
+    wait_until(600, "the fresh node follows the cheap fork", || {
+        net.best_block(fresh) == cheap_tip
+    });
+    let seed = net.address_of(honest);
+    net.call(fresh, move |node| node.dial(seed));
+    // Where the fresh node is, once a minute, for a run that fails.
+    let mut said = std::time::Instant::now();
+    wait_until(900, "the fresh node ends on the honest chain", || {
+        if said.elapsed().as_secs() >= 60 {
+            said = std::time::Instant::now();
+            let (height, dropped) = net.call(fresh, |node| {
+                (
+                    node.chain().best_block().height(),
+                    node.stats().side_forks_dropped,
+                )
+            });
+            eprintln!("the fresh node: height {height}, side forks dropped {dropped}");
+        }
+        net.best_block(fresh) == honest_tip
+    });
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// The audit's case (network F11): header sync took any batch that built
 /// on a known block with valid proof of work, and never compared the
 /// fork's work with the best chain's. A peer that claims more blocks, and
@@ -86,29 +198,7 @@ fn a_lighter_fork_from_genesis_is_not_fetched() {
     assert!(work(&net, node) > work(&net, rogue));
     let held = net.call(node, |node| node.chain().blocks().len());
 
-    // The rogue's fork, oldest first, sent 64 at a time whatever is asked.
-    let tip = net.best_block(rogue);
-    let fork: Vec<Share> = net.call(rogue, move |node| {
-        let mut fork: Vec<Share> = node
-            .chain()
-            .blocks()
-            .chain_from(&tip)
-            .take_while(|block| block.height() > 0)
-            .map(|block| Share {
-                header: block.block().share_header.clone(),
-                candidate: block.block().candidate.clone(),
-            })
-            .collect();
-        fork.reverse();
-        fork
-    });
-    let next = Arc::new(AtomicUsize::new(0));
-    net.call(rogue, move |node| {
-        node.answer_headers_with(Box::new(move |_locator: &[Hash256]| {
-            let batch = next.fetch_add(1, Ordering::Relaxed);
-            fork.iter().skip(batch * 64).take(64).cloned().collect()
-        }));
-    });
+    answer_with_own_fork(&net, rogue);
     // It claims a far higher block, and with it more work than the node
     // has.
     net.call(rogue, |node| {
@@ -129,6 +219,31 @@ fn a_lighter_fork_from_genesis_is_not_fetched() {
     assert!(received > 2_100 * 200, "{received} bytes received");
     let now_held = net.call(node, |node| node.chain().blocks().len());
     assert_eq!(now_held, held, "blocks of the fork fetched and kept");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A fork with less work may run past the node's own chain, from where
+/// they part, by 1,024 headers and no more: one that does is dropped, and
+/// its peer rests (DECISIONS.md, Q159).
+#[test]
+fn a_lighter_fork_far_longer_than_the_node_s_own_chain_is_dropped() {
+    let (base, end) = two_chains("cheap-fork-long", 3_200);
+    let mut net = Net::start_at(0, common::TestClock::at(end));
+    let node = node_on(&mut net, &base, "honest", "node", Vec::new());
+    let seeds = vec![net.address_of(node)];
+    let rogue = node_on(&mut net, &base, "cheap", "rogue", seeds);
+    assert!(work(&net, node) > work(&net, rogue));
+    let held = net.call(node, |node| node.chain().blocks().len());
+    answer_with_own_fork(&net, rogue);
+    net.call(rogue, |node| {
+        let share = node.chain().best_share().height();
+        node.claim_heights(5_000, share);
+    });
+    net.wait_fully_connected(&[node, rogue]);
+    wait_until(120, "the fork is dropped", || {
+        net.call(node, |node| node.stats().side_forks_dropped) >= 1
+    });
+    assert_eq!(net.call(node, |node| node.chain().blocks().len()), held);
     let _ = std::fs::remove_dir_all(&base);
 }
 

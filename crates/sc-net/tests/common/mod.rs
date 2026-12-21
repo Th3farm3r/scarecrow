@@ -457,15 +457,31 @@ pub fn build_chain_spaced(
     blocks: u64,
     gap: Option<u64>,
 ) -> u64 {
+    build_chain_timed(dir, miner, blocks, |_, _, natural| gap.unwrap_or(natural))
+}
+
+/// [`build_chain_spaced`], with the seconds before each block from `gap`,
+/// given the block's index, its block difficulty and the gap the helper
+/// would take by itself. Returns the last block's time.
+pub fn build_chain_timed(
+    dir: &std::path::Path,
+    miner: Address,
+    blocks: u64,
+    mut gap: impl FnMut(u64, u128, u64) -> u64,
+) -> u64 {
     use sc_chain::{Chain, NativeRuntime};
     let mut chain = Chain::open(Box::new(NativeRuntime), dir).expect("a data dir opens");
     let mut pow = FakePow::new();
     let mut now = GENESIS_TIMESTAMP;
-    for _ in 0..blocks {
+    for index in 0..blocks {
         let parent_share = chain.best_share();
         let probe = share_header_on(&chain, parent_share, miner, 0).unwrap();
-        now +=
-            gap.unwrap_or(BLOCK_GAP + u64::try_from(probe.share_difficulty / HASH_RATE).unwrap());
+        let natural = BLOCK_GAP + u64::try_from(probe.share_difficulty / HASH_RATE).unwrap();
+        let difficulty = chain
+            .best_block()
+            .next_block_difficulty()
+            .expect("the next block has a difficulty");
+        now += gap(index, difficulty, natural);
         let parent = chain.best_block();
         let mut share_header = share_header_on(&chain, chain.best_share(), miner, now).unwrap();
         let candidate = candidate_on(&chain, parent, &share_header, &[]).unwrap();

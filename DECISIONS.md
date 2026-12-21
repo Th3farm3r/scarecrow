@@ -3486,13 +3486,20 @@ blocks first ends on the honest chain.
   fetched, 64 at a time, before any more headers are asked for; the chain
   then switches as the blocks arrive. A fork within 720 blocks is fetched
   as before.
-- **One such fork is held at a time,** from one peer, of at most 8,192
-  headers (`MAX_SIDE_HEADERS`, about 2 MB). One that grows past that with
-  less work is dropped, and its peer has not helped (Q148), as is one whose
-  peer leaves, stops answering or answers with nothing new, or, once the
-  fork has more work, sends none of the 64 blocks asked for last. A batch from
-  another peer that starts a deep fork replaces it. The stat
-  `side_forks_dropped` counts the first case.
+- **One such fork is held at a time,** from one peer. It may grow to the
+  length of the node's own chain from the fork point and 1,024 more
+  (`SIDE_HEADERS_BEYOND`), in at most 64 MiB (`MAX_SIDE_HEADER_BYTES`, more
+  than 100,000 headers). The designer's reason (to-agent/0086): a cheap
+  chain from genesis is about as long as the honest one, for its
+  timestamps cannot run ahead of the clock, and an honest chain whose
+  difficulty rose slowly passes its work only after many headers, some
+  15,000 at six weeks; a fixed 8,192 left such a newcomer on the cheap
+  chain for good. A fork that grows past that with less work is dropped,
+  and its peer has not helped (Q148), as is one whose peer leaves, stops
+  answering or answers with nothing new, or, once the fork has more work,
+  sends none of the 64 blocks asked for last. A batch from another peer
+  that starts a deep fork replaces it. The stat `side_forks_dropped`
+  counts the first case.
 - **Blocks off the best chain are pruned 7 days after them,** by the best
   block's time, as side shares are (`SIDE_BLOCKS_KEPT_SECS`). Each block
   that arrives or is loaded waits, by time, to be decided. When the best
@@ -3505,9 +3512,11 @@ blocks first ends on the honest chain.
   a million blocks.
 
 What it still costs: a peer that claims more work and sends a deep cheap
-fork makes the node check the proof of work of up to 8,192 headers before
-it rests. The storage test that a lost block's share is pruned after 7 days
-now finds the block pruned too.
+fork makes the node check the proof of work of up to one chain's length of
+headers before it rests. Each carries real work at its LWMA difficulty, so
+a liar can make the node check only headers that were really mined. The
+storage test that a lost block's share is pruned after 7 days now finds the
+block pruned too.
 
 Tested:
 - The designer's test: a fresh node follows a peer with a cheap fork of
@@ -3518,6 +3527,14 @@ Tested:
   every request for headers with the next 64 of a cheap fork of 2,100
   blocks from genesis. The node takes the 2,100 headers and keeps its 2,001
   blocks. On rc.4 it fetched and kept all of the fork: 4,101.
+- The designer's longer case: a cheap fork of 20,000 blocks held at the
+  starting difficulty, and an honest chain of 20,000 that holds it for
+  5,000 blocks and twice it after, so that it passes the cheap fork's work
+  only after more than 8,192 headers. A fresh node that meets the cheap
+  fork first ends on the honest chain. With the cap of 8,192 it stayed on
+  the cheap chain, and dropped the honest fork 80 times in 900 s.
+- A peer that claims more and sends a lighter fork of 3,200 blocks to a
+  node with 2,000 has it dropped once it runs 1,024 past the node's chain.
 - A locator of 65 IDs is refused, and counts as an offence. On rc.4 it was
   answered.
 - A side block is pruned 7 days after it, and stays pruned after a restart,

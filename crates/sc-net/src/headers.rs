@@ -227,9 +227,17 @@ pub fn check_headers_on(
 /// far as a node keeps the state to step back through (DECISIONS.md, Q159).
 pub const DEEP_FORK_BLOCKS: u64 = sc_primitives::constants::BLOCKS_PER_DAY;
 
-/// The most headers of a deeper fork held while it has less work. A fork
-/// that grows past this is dropped (Q159).
-pub const MAX_SIDE_HEADERS: usize = 8192;
+/// How many headers a deeper fork with less work may run past this node's
+/// own chain, from the point where they part. A fork longer than that is
+/// dropped (Q159). A cheap chain cannot be much longer than the honest one,
+/// for its timestamps cannot run ahead of the clock; a fork that is honest
+/// passes the cheap chain's work within the length of the cheap chain
+/// (to-agent/0086).
+pub const SIDE_HEADERS_BEYOND: u64 = 1024;
+
+/// The most memory the headers of a deeper fork may take, in bytes, as
+/// [`SideHeaders::bytes`] counts it: more than 100,000 headers.
+pub const MAX_SIDE_HEADER_BYTES: usize = 64 << 20;
 
 /// The height at which a fork that builds on `base`, a block this node
 /// has, leaves its best chain.
@@ -255,6 +263,10 @@ pub struct SideHeaders {
     /// The block this node has that the first header builds on.
     start: Hash256,
     start_height: u64,
+    /// Where the fork leaves this node's best chain, when it began.
+    fork_height: u64,
+    /// What its headers take in memory, roughly.
+    bytes: usize,
     headers: Vec<Share>,
     ids: Vec<Hash256>,
     known: BTreeSet<Hash256>,
@@ -270,6 +282,8 @@ impl SideHeaders {
         SideHeaders {
             start: *start.id(),
             start_height: start.height(),
+            fork_height: fork_height(chain, start.id()).unwrap_or(0),
+            bytes: 0,
             headers: Vec::new(),
             ids: Vec::new(),
             known: BTreeSet::new(),
@@ -290,6 +304,10 @@ impl SideHeaders {
             self.window.remove(0);
         }
         self.work = self.work.saturating_add(header.candidate.block_difficulty);
+        // The header as it is held, its ID twice, and the window's share.
+        self.bytes += std::mem::size_of::<Share>()
+            + std::mem::size_of_val(header.header.uncles.ids())
+            + 3 * std::mem::size_of::<Hash256>();
         self.headers.push(header);
         self.ids.push(id);
         self.known.insert(id);
@@ -318,6 +336,20 @@ impl SideHeaders {
     /// The IDs of the headers, oldest first.
     pub fn ids(&self) -> &[Hash256] {
         &self.ids
+    }
+
+    /// Whether it has grown past what is held: longer than `best_height`,
+    /// the height of this node's best block, from the fork point, and
+    /// [`SIDE_HEADERS_BEYOND`] more, or more than [`MAX_SIDE_HEADER_BYTES`].
+    pub fn too_long(&self, best_height: u64) -> bool {
+        let length = self.tip_height().saturating_sub(self.fork_height);
+        let ours = best_height.saturating_sub(self.fork_height);
+        length > ours.saturating_add(SIDE_HEADERS_BEYOND) || self.bytes > MAX_SIDE_HEADER_BYTES
+    }
+
+    /// What its headers take in memory, roughly, in bytes.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     /// How many headers it holds.

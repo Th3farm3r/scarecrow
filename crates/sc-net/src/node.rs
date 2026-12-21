@@ -65,8 +65,8 @@ use crate::answers::{Answers, Offer};
 use crate::clock::Clock;
 use crate::codec::Codec;
 use crate::headers::{
-    HeaderError, HeaderJob, MAX_SIDE_HEADERS, SideHeaders, check_headers_on,
-    header_pow_meets_block_difficulty, headers_after, is_deep_fork, locator,
+    HeaderError, HeaderJob, SideHeaders, check_headers_on, header_pow_meets_block_difficulty,
+    headers_after, is_deep_fork, locator,
 };
 use crate::peers::{
     AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_OFFENCES, Peer, Slot, book_group,
@@ -299,8 +299,7 @@ pub struct NodeStats {
     /// headers with nothing new while it claimed more blocks, or let a
     /// request run out.
     pub no_help: u64,
-    /// Deep forks with less work dropped when they grew past the most
-    /// headers held (Q159).
+    /// Deep forks with less work dropped when they grew too long (Q159).
     pub side_forks_dropped: u64,
 }
 
@@ -2565,8 +2564,9 @@ impl Node {
     }
 
     /// Adds checked headers of a deep fork to the side headers, or starts
-    /// them anew from `base`. A fork that grows past [`MAX_SIDE_HEADERS`]
-    /// with less work is dropped, and its peer has not helped (Q159).
+    /// them anew from `base`. A fork that grows too long with less work
+    /// ([`SideHeaders::too_long`]) is dropped, and its peer has not helped
+    /// (Q159).
     fn follow_side(&mut self, peer: PeerId, on_side: bool, base: Hash256, headers: Vec<Share>) {
         let mut side = match self.side.take() {
             Some(side) if on_side && side.peer == peer && side.headers.tip() == base => side,
@@ -2585,8 +2585,9 @@ impl Node {
         for header in headers {
             side.headers.push(header);
         }
-        let heavier = side.headers.work() > self.chain.best_block().cumulative_difficulty();
-        if side.headers.len() > MAX_SIDE_HEADERS && !heavier {
+        let best = self.chain.best_block();
+        let heavier = side.headers.work() > best.cumulative_difficulty();
+        if side.headers.too_long(best.height()) && !heavier {
             self.stats.side_forks_dropped += 1;
             self.no_help(peer);
             return;
