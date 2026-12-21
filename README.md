@@ -228,7 +228,8 @@ never stored, and it is the only way to restore the wallet. `restore` asks
 for it; on a terminal the words do not show as they are typed, as a
 passphrase does not. The wallet file,
 `.scarecrow/testnet-wallet.dat` in the home directory unless `--wallet`
-names another, is encrypted under a passphrase. The wallet talks to the node
+names another, is encrypted under a passphrase of at least 8 characters.
+The wallet talks to the node
 at `http://127.0.0.1:28281` unless `--rpc` names another loopback address,
 and reads the node's token from its data directory: give `--data-dir` if the
 node has its own.

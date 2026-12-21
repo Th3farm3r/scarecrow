@@ -3571,3 +3571,24 @@ Tested:
 - `restore` on a pseudo-terminal made by util-linux's `script`, with echo
   on: the screen shows the prompt and not the words, and the wallet is
   restored. On rc.4 the screen showed all 24 words. Linux only.
+
+### Q161. A new passphrase has at least 8 characters (2026-12-21)
+
+The audit of rc.4 found (wallet F3) that any passphrase of one character
+was taken. A copy of the wallet file can be tried offline, and Argon2id at
+64 MiB and 3 passes does not save one like `straw1`: it gives the entropy,
+and so every address.
+
+- **`new_passphrase` refuses one shorter than 8 characters**
+  (`MIN_PASSPHRASE_CHARS`), counted as characters, not bytes, with the
+  reason: anyone with a copy of the file can try short ones until one
+  fits. It is asked for before anything is made or shown.
+- It is used by `scarecrow-cli new-wallet` and `restore`, and by
+  `scarecrow-release create-key`, so a new release key needs one too. A
+  key or wallet file with a shorter one, from before, still opens with
+  it: the release key already made is not touched.
+- The wallet with a window asks the same, in the apps' Q86.
+
+Tested: `new-wallet` and `restore` with `straw1` are refused with the
+reason and leave no file; `restore` with 8 characters works. Seven
+two-byte letters are too few. On rc.4 `new-wallet` took `straw1`.

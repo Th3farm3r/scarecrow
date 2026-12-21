@@ -33,7 +33,7 @@ fn fails(output: &Output, reason: &str) {
 fn a_signed_file_verifies_and_anything_else_does_not() {
     let dir = temp("sign");
     let ok = |args: &[&str]| {
-        let output = run(&dir, "one", args);
+        let output = run(&dir, "the release passphrase", args);
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -53,7 +53,11 @@ fn a_signed_file_verifies_and_anything_else_does_not() {
     );
 
     // A key is never replaced, and opens with its passphrase only.
-    let again = run(&dir, "one", &["create-key", "secret.key", "new.pub"]);
+    let again = run(
+        &dir,
+        "the release passphrase",
+        &["create-key", "secret.key", "new.pub"],
+    );
     fails(&again, "not replaced");
     fails(
         &run(&dir, "two", &["sign", "secret.key", "SHA256SUMS"]),

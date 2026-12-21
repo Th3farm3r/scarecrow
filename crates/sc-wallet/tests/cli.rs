@@ -411,3 +411,48 @@ fn a_reorganization_across_an_unlock_undoes_the_wallet_s_transfer_on_every_node(
     drop(net);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The audit's case (wallet F3): any passphrase of one character or more
+/// was taken, and a copy of the wallet file can be tried offline. A new one
+/// needs 8 characters (DECISIONS.md, Q161).
+#[test]
+fn a_new_passphrase_needs_8_characters() {
+    let dir = temp("short");
+    let wallet = dir.join("wallet.dat");
+    let run = |passphrase: &str, args: &[&str], stdin: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_scarecrow-cli"))
+            .arg("--wallet")
+            .arg(&wallet)
+            .args(["--rpc", "http://127.0.0.1:1"])
+            .arg("--data-dir")
+            .arg(&dir)
+            .args(args)
+            .env("SCARECROW_PASSPHRASE", passphrase)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for args in [&["new-wallet"][..], &["restore"][..]] {
+        let refused = run("straw1", args, &format!("{PHRASE}\n"));
+        let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(!refused.status.success(), "{args:?} was taken");
+        assert!(said.contains("at least 8 characters"), "{args:?}: {said}");
+        assert!(!wallet.exists());
+    }
+    let made = run("12345678", &["restore"], &format!("{PHRASE}\n"));
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
