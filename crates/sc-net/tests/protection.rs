@@ -9,6 +9,7 @@ use std::time::Duration;
 use common::{ALICE, BOB, Net, local_config, make_share, wait_until};
 use sc_net::Clock;
 use sc_net::peers::POW_BUDGET_PER_MINUTE;
+use sc_primitives::constants::GENESIS_TIMESTAMP;
 use sc_primitives::{Network, Share};
 
 /// A share on the node's best share whose proof of work fails under the
@@ -301,6 +302,27 @@ fn the_node_warns_when_most_shares_from_peers_are_far_ahead_of_its_clock() {
     });
     assert!(receiver.call(|node| node.clock_seems_slow()).unwrap());
     assert!(!net.call(0, |node| node.clock_seems_slow()));
+}
+
+#[test]
+fn the_first_minute_of_a_network_says_nothing_about_a_nodes_clock() {
+    // Miners begin 59 seconds before the genesis time with shares stamped
+    // just after it (DECISIONS.md, Q145), so every right clock reads the
+    // first shares as far ahead. Both nodes' clocks are right here.
+    let net = Net::start_at(2, common::TestClock::at(GENESIS_TIMESTAMP - 59));
+    let (miner, receiver) = (0, 1);
+    net.wait_fully_connected(&[miner, receiver]);
+    std::thread::sleep(Duration::from_millis(600));
+    for second in 1..=25 {
+        net.clock.advance(1);
+        let id = net.call(miner, move |node| {
+            let share = make_share(node, *ALICE, GENESIS_TIMESTAMP + second);
+            node.submit_share(share).unwrap()
+        });
+        net.wait_for_share(&[miner, receiver], id);
+    }
+    assert!(!net.call(receiver, |node| node.clock_seems_slow()));
+    assert_eq!(net.call(receiver, |node| node.stats().clock_warnings), 0);
 }
 
 #[test]

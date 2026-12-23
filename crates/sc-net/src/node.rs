@@ -56,7 +56,7 @@ use libp2p::{
 };
 use sc_chain::{BlockError, Chain, ChainError, NativeRuntime, StorageError};
 use sc_crypto::{sha3_256, share_id};
-use sc_primitives::constants::DEFAULT_P2P_PORT;
+use sc_primitives::constants::{DEFAULT_P2P_PORT, GENESIS_TIMESTAMP, TIMESTAMP_FUTURE_LIMIT_SECS};
 use sc_primitives::{Block, Hash256, Network, Share, Transaction};
 use sc_sharechain::{ComputedPow, KnownBlocks, PowJob, ShareError};
 use tokio::sync::mpsc;
@@ -2101,7 +2101,14 @@ impl Node {
 
     /// Notes whether a share from a peer is well ahead of this node's
     /// clock, and warns when most recent ones are.
+    ///
+    /// Shares of a network's first minute don't count. Miners begin before
+    /// the genesis time with shares stamped after it, so those are ahead of
+    /// every right clock (DECISIONS.md, Q168).
     fn sample_clock(&mut self, timestamp: u64, now: u64) {
+        if timestamp <= GENESIS_TIMESTAMP + TIMESTAMP_FUTURE_LIMIT_SECS {
+            return;
+        }
         self.clock_samples
             .push_back(timestamp > now.saturating_add(CLOCK_WARNING_SECONDS));
         if self.clock_samples.len() > CLOCK_SAMPLES {

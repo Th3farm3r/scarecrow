@@ -3744,3 +3744,13 @@ candidate is, failed the check, and Q163 keeps files only from green runs.
 Now, if the node says it waits, the check holds it to the genesis time it was
 built with, 59 s before, stops it and passes. After the start it must compute
 hashes, as before. The checks of RandomX's JIT and of memory are unchanged.
+
+### Q168. A network's first minute says nothing about a node's clock (2026-12-23)
+
+Miners begin 59 s before the genesis time, with shares stamped just after it
+(Q145). To a right clock those shares are up to a minute ahead, so at rc.5's
+start seed 1, whose clock was right, warned at 01:59:51 that its clock was
+probably slow. The wallet shows the same warning to everybody who mines.
+Now a share stamped up to `TIMESTAMP_FUTURE_LIMIT_SECS` after the genesis
+time isn't counted. Later shares are, as before, so a clock that is slow is
+still named within the first minutes. No rule about shares changes.
