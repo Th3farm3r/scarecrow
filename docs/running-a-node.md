@@ -115,3 +115,7 @@ Install the new binary over the old one and run
 `sudo systemctl restart scarecrowd`. If the release notes say the test
 network was reset, stop the service and delete `/var/lib/scarecrowd/testnet`
 before starting it again.
+
+If the log says "The network has moved on to rules this version doesn't know.
+Get the newest release.", do this at once. The node can't follow the chain any
+more, and its miner waits, because what it mined would be lost.

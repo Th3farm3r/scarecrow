@@ -13,6 +13,8 @@
 //!   block arrives for [`STUCK_AFTER_SECS`] while the node catches up, the
 //!   miner begins anyway, and says so. Shares do not count: honest ones
 //!   arrive every few seconds while a liar is connected.
+//! - While the node is outdated, it waits: what it mined would be on a
+//!   chain the network has left (DECISIONS.md, Q170).
 //!
 //! A node started with `--mine-alone` mines without peers, for private
 //! networks and tests.
@@ -34,6 +36,8 @@ pub struct Look {
     pub syncing: bool,
     /// The height of its best block, which rises as it catches up (Q157).
     pub best_block: u64,
+    /// Whether the network has moved on to rules it does not know (Q170).
+    pub outdated: bool,
 }
 
 /// Why the miner waits.
@@ -43,6 +47,9 @@ pub enum Waits {
     Peers,
     /// For the node to catch up with its peers.
     CatchingUp,
+    /// For a newer release: the network has moved on to rules this version
+    /// does not know.
+    Outdated,
 }
 
 impl Waits {
@@ -51,6 +58,7 @@ impl Waits {
         match self {
             Waits::Peers => "peers",
             Waits::CatchingUp => "catching_up",
+            Waits::Outdated => "outdated",
         }
     }
 
@@ -59,6 +67,7 @@ impl Waits {
         match self {
             Waits::Peers => "no peer on this network",
             Waits::CatchingUp => "the node catches up with the network",
+            Waits::Outdated => "this version doesn't know the network's rules any more",
         }
     }
 }
@@ -74,6 +83,8 @@ pub enum Change {
     BeginsStuck,
     /// It pauses: no peer for [`PAUSE_AFTER_SECS`].
     Pauses,
+    /// It pauses: the node is outdated.
+    PausesOutdated,
 }
 
 /// Decides, look by look, whether the miner may work.
@@ -120,6 +131,16 @@ impl Gate {
             return (Err(Waits::Peers), change);
         }
         self.no_peer_since = None;
+        if look.outdated {
+            let change = if self.working {
+                Change::PausesOutdated
+            } else {
+                Change::None
+            };
+            self.working = false;
+            self.progress = None;
+            return (Err(Waits::Outdated), change);
+        }
         if self.working {
             return (Ok(()), Change::None);
         }
@@ -157,7 +178,38 @@ mod tests {
             peers,
             syncing,
             best_block,
+            outdated: false,
         }
+    }
+
+    #[test]
+    fn an_outdated_node_does_not_mine_until_its_chain_is_the_heavier_again() {
+        let outdated = Look {
+            outdated: true,
+            ..look(2, false, 9)
+        };
+        let mut gate = Gate::new(false);
+        assert_eq!(gate.look(0, look(2, false, 9)), (Ok(()), Change::Begins));
+        assert_eq!(
+            gate.look(10, outdated),
+            (Err(Waits::Outdated), Change::PausesOutdated)
+        );
+        // However long it lasts.
+        for now in [20, 700, 100_000] {
+            assert_eq!(
+                gate.look(now, outdated),
+                (Err(Waits::Outdated), Change::None)
+            );
+        }
+        assert_eq!(
+            gate.look(100_010, look(2, false, 15)),
+            (Ok(()), Change::Begins)
+        );
+        // One that starts outdated does not begin at all.
+        assert_eq!(
+            Gate::new(false).look(0, outdated),
+            (Err(Waits::Outdated), Change::None)
+        );
     }
 
     #[test]

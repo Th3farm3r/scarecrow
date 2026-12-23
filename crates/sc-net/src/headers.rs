@@ -14,7 +14,9 @@ use sc_chain::{Chain, StoredBlock};
 use sc_crypto::share_id;
 use sc_pow::difficulty::{WindowEntry, next_block_difficulty};
 use sc_pow::{ProofOfWork, meets_difficulty, randomx_key_height};
-use sc_primitives::constants::BLOCK_DIFFICULTY_WINDOW;
+use sc_primitives::constants::{
+    BLOCK_DIFFICULTY_WINDOW, SHARE_VERSION, TIMESTAMP_FUTURE_LIMIT_SECS,
+};
 use sc_primitives::{Hash256, Share};
 use sc_sharechain::rules::commitment_matches_candidate;
 use sc_sharechain::{ComputedPow, PowJob};
@@ -38,6 +40,9 @@ pub enum HeaderError {
     /// The proof of work could not be computed on this machine. This says
     /// nothing about the headers.
     ProofOfWorkUnavailable,
+    /// A header of rules this node does not know is stamped ahead of its
+    /// clock.
+    TooFarAhead(Hash256),
 }
 
 impl fmt::Display for HeaderError {
@@ -54,6 +59,7 @@ impl fmt::Display for HeaderError {
             }
             HeaderError::KeyUnknown(id) => write!(f, "the RandomX key of header {id} is unknown"),
             HeaderError::ProofOfWorkUnavailable => write!(f, "proof of work could not be computed"),
+            HeaderError::TooFarAhead(id) => write!(f, "header {id} is ahead of this node's clock"),
         }
     }
 }
@@ -145,6 +151,48 @@ pub fn check_headers_on(
     side: Option<&SideHeaders>,
     headers: &[Share],
 ) -> Result<Vec<HeaderJob>, HeaderError> {
+    check_linked(chain, side, headers, |stated, expected| stated == expected)
+}
+
+/// How many blocks in a row, of rules this node does not know, tell it that
+/// the network has moved on (DECISIONS.md, Q170).
+pub const OUTDATED_AFTER_BLOCKS: usize = 6;
+
+/// Whether a header comes from rules newer than this node's: every change
+/// of the rules at a height raises the share version (Q170).
+pub fn is_newer(header: &sc_primitives::ShareHeader) -> bool {
+    header.version > SHARE_VERSION
+}
+
+/// [`check_headers_on`] for headers of rules this node does not know, which
+/// may build on the tip of `newer`, those it holds already (Q170).
+///
+/// It cannot say what block difficulty the new rules give. It takes the one
+/// each header states, if that is at least half of what LWMA-1 gives here:
+/// otherwise headers that state next to nothing would cost nothing to make.
+pub fn check_newer_headers(
+    chain: &Chain,
+    newer: Option<&SideHeaders>,
+    headers: &[Share],
+    now: u64,
+) -> Result<Vec<HeaderJob>, HeaderError> {
+    let latest = now.saturating_add(TIMESTAMP_FUTURE_LIMIT_SECS);
+    if let Some(ahead) = headers.iter().find(|share| share.header.timestamp > latest) {
+        return Err(HeaderError::TooFarAhead(share_id(&ahead.header)));
+    }
+    check_linked(chain, newer, headers, |stated, expected| {
+        stated >= expected.div_ceil(2)
+    })
+}
+
+/// Checks that headers link, commit to their candidates and state a block
+/// difficulty that `fits` the one LWMA-1 gives.
+fn check_linked(
+    chain: &Chain,
+    side: Option<&SideHeaders>,
+    headers: &[Share],
+    fits: impl Fn(u128, u128) -> bool,
+) -> Result<Vec<HeaderJob>, HeaderError> {
     let new: Vec<&Share> = headers
         .iter()
         .skip_while(|header| {
@@ -188,7 +236,7 @@ pub fn check_headers_on(
             .map_err(|_| HeaderError::CommitmentDoesNotMatch(id))?;
         let expected =
             next_block_difficulty(&window).map_err(|_| HeaderError::WrongDifficulty(id))?;
-        if candidate.block_difficulty != expected {
+        if !fits(candidate.block_difficulty, expected) {
             return Err(HeaderError::WrongDifficulty(id));
         }
         let key_height = randomx_key_height(candidate.height);

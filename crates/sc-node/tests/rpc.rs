@@ -571,6 +571,38 @@ fn a_miner_without_a_peer_waits_for_one() {
     assert!(switched.elapsed() < Duration::from_secs(2));
 }
 
+/// Once the network has moved on to rules it does not know, the node says so
+/// and its miner waits: what it mined would be lost (DECISIONS.md, Q170).
+#[test]
+fn an_outdated_node_says_so_and_its_miner_waits() {
+    let net = Net::start(2);
+    net.wait_fully_connected(&[0, 1]);
+    net.mine_blocks(0, *ALICE, 3, &[0, 1]);
+    net.wait_agree(&[0, 1], 30);
+    // Apart until the miner is on, so that it never begins.
+    net.call(1, |node| node.pause());
+    wait_until(30, "they part", || {
+        net.call(0, |node| node.connected_peers().is_empty())
+    });
+    let mining = MiningControl::new(net.node(0).client(), net.clock.clone(), false);
+    let served = Served::with_miner(&net, 0, cookie("outdated"), mining.clone());
+    assert_eq!(served.ok("get_info", vec![])["outdated"], false);
+    served.ok("start_mining", vec![text(&net, &ALICE).into(), 2.into()]);
+    wait_until(10, "it waits for a peer", || {
+        served.ok("get_mining_status", vec![])["waits_for"] == "peers"
+    });
+    let headers = net.newer_headers(0, 3, 6);
+    net.serve_newer(1, headers);
+    net.call(1, |node| node.resume());
+    wait_until(60, "it says so", || {
+        served.ok("get_info", vec![])["outdated"] == true
+            && served.ok("get_mining_status", vec![])["waits_for"] == "outdated"
+    });
+    let stats = mining.state().running.unwrap().stats;
+    assert_eq!(stats.hashes.load(Ordering::Relaxed), 0);
+    mining.stop();
+}
+
 /// A waiting miner begins by itself once a peer on its network connects
 /// and the node has caught up.
 #[test]

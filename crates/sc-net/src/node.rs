@@ -56,8 +56,10 @@ use libp2p::{
 };
 use sc_chain::{BlockError, Chain, ChainError, NativeRuntime, StorageError};
 use sc_crypto::{sha3_256, share_id};
-use sc_primitives::constants::{DEFAULT_P2P_PORT, GENESIS_TIMESTAMP, TIMESTAMP_FUTURE_LIMIT_SECS};
-use sc_primitives::{Block, Hash256, Network, Share, Transaction};
+use sc_primitives::constants::{
+    DEFAULT_P2P_PORT, GENESIS_TIMESTAMP, TIMESTAMP_FUTURE_LIMIT_SECS, TRANSACTION_VERSION,
+};
+use sc_primitives::{Block, Hash256, Network, Share, ShareHeader, Transaction};
 use sc_sharechain::{ComputedPow, KnownBlocks, PowJob, ShareError};
 use tokio::sync::mpsc;
 
@@ -65,8 +67,9 @@ use crate::answers::{Answers, Offer};
 use crate::clock::Clock;
 use crate::codec::Codec;
 use crate::headers::{
-    HeaderError, HeaderJob, SideHeaders, check_headers_on, header_pow_meets_block_difficulty,
-    headers_after, is_deep_fork, locator,
+    HeaderError, HeaderJob, OUTDATED_AFTER_BLOCKS, SideHeaders, check_headers_on,
+    check_newer_headers, header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer,
+    locator,
 };
 use crate::peers::{
     AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_OFFENCES, Peer, Slot, book_group,
@@ -94,6 +97,14 @@ pub const CLOCK_WARNING_SECONDS: u64 = 30;
 
 /// How many recent shares from peers the clock warning looks at.
 const CLOCK_SAMPLES: usize = 20;
+
+/// What an outdated node says (DECISIONS.md, Q170). The wallet shows the same
+/// words.
+pub const OUTDATED: &str = "The network has moved on to rules this version doesn't know. \
+                            Get the newest release.";
+
+/// How long between two warnings that the node is outdated, in seconds.
+const OUTDATED_WARNING_EVERY: u64 = 600;
 
 /// How long between two clock warnings, in seconds.
 const CLOCK_WARNING_EVERY: u64 = 600;
@@ -353,6 +364,13 @@ impl Item {
         }
     }
 
+    fn header(&self) -> &ShareHeader {
+        match self {
+            Item::Share(share) => &share.header,
+            Item::Block(block) => &block.share_header,
+        }
+    }
+
     fn share_height(&self) -> u64 {
         match self {
             Item::Share(share) => share.header.share_height,
@@ -503,6 +521,8 @@ struct HeaderBatch {
     headers: Vec<Share>,
     /// Whether they build on the tip of the side headers (Q159).
     on_side: bool,
+    /// Whether their rules are newer than this node's (Q170).
+    newer: bool,
     computed: Vec<Option<ComputedPow>>,
     remaining: usize,
     /// A hash could not be computed on this machine.
@@ -604,6 +624,11 @@ pub struct Node {
     sync_blocks: BTreeSet<Hash256>,
     /// The headers of a deep fork with less work (Q159).
     side: Option<SideFork>,
+    /// The checked headers of blocks whose rules this node does not know
+    /// (Q170).
+    newer: Option<SideHeaders>,
+    /// Whether this node said it is outdated, and when last.
+    said_outdated: Option<u64>,
     clock_samples: VecDeque<bool>,
     last_clock_warning: Option<u64>,
     last_best_block: Hash256,
@@ -795,6 +820,8 @@ impl Node {
             share_chain_from: None,
             sync_blocks: BTreeSet::new(),
             side: None,
+            newer: None,
+            said_outdated: None,
             clock_samples: VecDeque::new(),
             last_clock_warning: None,
             last_best_block,
@@ -888,7 +915,8 @@ impl Node {
         let ours = self.chain.best_block().cumulative_difficulty();
         let now = Instant::now();
         self.headers_from.is_some()
-            || self.peers.values().any(|peer| {
+            // What an outdated node lacks, it could not take (Q170).
+            || !self.is_outdated() && self.peers.values().any(|peer| {
                 peer.rest.is_clean()
                     && !peer.rest.rests(now)
                     && peer
@@ -896,6 +924,18 @@ impl Node {
                         .as_ref()
                         .is_some_and(|handshake| handshake.best_block_work > ours)
             })
+    }
+
+    /// Whether the network has moved on to rules this version does not know:
+    /// a chain with more work than this node's own ends in at least
+    /// [`OUTDATED_AFTER_BLOCKS`] blocks of a higher share version, each with
+    /// its proof of work checked. It ends by itself once this node's own
+    /// chain is the heavier again (DECISIONS.md, Q170).
+    pub fn is_outdated(&self) -> bool {
+        self.newer.as_ref().is_some_and(|newer| {
+            newer.len() >= OUTDATED_AFTER_BLOCKS
+                && newer.work() > self.chain.best_block().cumulative_difficulty()
+        })
     }
 
     /// Whether a share or block waits for something this node lacks.
@@ -1502,6 +1542,11 @@ impl Node {
         if known || self.in_check.contains(&id) {
             return Ok(Outcome::Known);
         }
+        // Rules this node does not know: it can neither take the item nor
+        // blame its sender (Q170).
+        if is_newer(item.header()) {
+            return Ok(Outcome::Ignored);
+        }
         if source.unsolicited() {
             let best = self.chain.best_share().height();
             if item.share_height().abs_diff(best) > UNSOLICITED_HEIGHT_WINDOW {
@@ -1989,6 +2034,11 @@ impl Node {
                 return Ok(());
             };
             match item {
+                // A block of rules this node does not know may hold what it
+                // cannot read. Its header says so (Q170).
+                Err(_) if starts_with_a_newer_header(&message.data, self.network) => {
+                    Some(MessageAcceptance::Ignore)
+                }
                 Err(_) => {
                     self.offence(source);
                     Some(MessageAcceptance::Reject)
@@ -2069,6 +2119,14 @@ impl Node {
             .is_some_and(|peer| peer.transactions.take(now))
         {
             self.stats.transactions_over_budget += 1;
+            return MessageAcceptance::Ignore;
+        }
+        // A kind of transaction this node does not know. Its version comes
+        // first, whatever follows (Q170).
+        if data
+            .first()
+            .is_some_and(|version| *version > TRANSACTION_VERSION)
+        {
             return MessageAcceptance::Ignore;
         }
         let Ok(transaction) = sc_primitives::decode::<Transaction>(data) else {
@@ -2325,6 +2383,11 @@ impl Node {
                 Response::Headers(headers) => headers.iter().any(|share| {
                     let id = share_id(&share.header);
                     self.chain.blocks().get(&id).is_none()
+                        // Of newer rules, only what is still needed to know
+                        // that this node is outdated (Q170).
+                        && !(is_newer(&share.header)
+                            && (self.is_outdated()
+                                || self.newer.as_ref().is_some_and(|newer| newer.contains(&id))))
                         && !self
                             .side
                             .as_ref()
@@ -2336,9 +2399,12 @@ impl Node {
                         .get(&share_id(&block.share_header))
                         .is_none()
                 }),
-                Response::Shares(shares) | Response::ShareChain(shares) => shares
-                    .iter()
-                    .any(|share| !self.chain.shares().contains(&share_id(&share.header))),
+                Response::Shares(shares) | Response::ShareChain(shares) => {
+                    shares.iter().any(|share| {
+                        !is_newer(&share.header)
+                            && !self.chain.shares().contains(&share_id(&share.header))
+                    })
+                }
                 _ => false,
             };
             let no_help = matches!(response, Response::Refused)
@@ -2469,7 +2535,19 @@ impl Node {
         }
     }
 
-    fn on_headers(&mut self, peer: PeerId, headers: Vec<Share>) {
+    fn on_headers(&mut self, peer: PeerId, mut headers: Vec<Share>) {
+        // Headers of newer rules are looked at once this node has every
+        // block before them (Q170).
+        if let Some(at) = headers.iter().position(|share| is_newer(&share.header)) {
+            let newer = headers.split_off(at);
+            if headers
+                .iter()
+                .all(|share| self.chain.blocks().get(&share_id(&share.header)).is_some())
+            {
+                self.on_newer_headers(peer, newer);
+                return;
+            }
+        }
         let side = self
             .side
             .as_ref()
@@ -2494,6 +2572,7 @@ impl Node {
                         jobs,
                         headers: new,
                         on_side,
+                        newer: false,
                         computed: vec![None; count],
                         remaining: count,
                         unavailable: false,
@@ -2502,6 +2581,112 @@ impl Node {
                 self.headers_from = Some(peer);
             }
             Err(_) => self.offence(peer),
+        }
+    }
+
+    /// Headers of blocks whose rules this node does not know. It checks what
+    /// it can, to learn whether the network has moved on. Nothing in them is
+    /// held against the peer: they may be right in ways this node cannot see
+    /// (DECISIONS.md, Q170).
+    fn on_newer_headers(&mut self, peer: PeerId, mut headers: Vec<Share>) {
+        if self.is_outdated() {
+            return;
+        }
+        let run = headers
+            .iter()
+            .take_while(|share| is_newer(&share.header))
+            .count();
+        headers.truncate(run);
+        let now = self.clock.now();
+        match check_newer_headers(&self.chain, self.newer.as_ref(), &headers, now) {
+            Ok(jobs) if jobs.is_empty() => {}
+            Ok(jobs) => {
+                let batch = self.next_ticket;
+                let count = jobs.len();
+                for (index, job) in jobs.iter().enumerate() {
+                    self.check_pow(job.job.clone(), Check::Header { batch, index });
+                }
+                self.header_batches.insert(
+                    batch,
+                    HeaderBatch {
+                        peer,
+                        jobs,
+                        headers: headers.split_off(run - count),
+                        on_side: false,
+                        newer: true,
+                        computed: vec![None; count],
+                        remaining: count,
+                        unavailable: false,
+                    },
+                );
+                self.headers_from = Some(peer);
+            }
+            // The peer is left alone for a while, and no more.
+            Err(_) => self.no_help(peer),
+        }
+    }
+
+    /// Every hash of a batch of newer headers is back. They count only if
+    /// each meets the difficulty it states. Of two such chains the heavier
+    /// is kept, and one that does not yet say anything makes room.
+    fn take_newer(&mut self, entry: HeaderBatch) {
+        let worked = entry
+            .jobs
+            .iter()
+            .zip(&entry.computed)
+            .all(|(job, computed)| {
+                computed.as_ref().is_some_and(|computed| {
+                    header_pow_meets_block_difficulty(job, computed).is_ok()
+                })
+            });
+        if !worked {
+            self.no_help(entry.peer);
+            return;
+        }
+        let base = entry.headers[0].candidate.prev_block;
+        let (mut newer, extends) = match self.newer.take_if(|newer| newer.tip() == base) {
+            Some(newer) => (newer, true),
+            None => match self.chain.blocks().get(&base) {
+                Some(start) => (SideHeaders::new(&self.chain, start), false),
+                None => return,
+            },
+        };
+        for header in entry.headers {
+            newer.push(header);
+        }
+        if newer.too_long(self.chain.best_block().height()) {
+            self.no_help(entry.peer);
+            return;
+        }
+        if extends
+            || self
+                .newer
+                .as_ref()
+                .is_none_or(|held| newer.work() > held.work() || !self.is_outdated())
+        {
+            self.newer = Some(newer);
+        } else {
+            self.no_help(entry.peer);
+        }
+        self.say_if_outdated();
+    }
+
+    /// Says that this node is outdated, again every
+    /// [`OUTDATED_WARNING_EVERY`] seconds, and when it no longer is.
+    fn say_if_outdated(&mut self) {
+        let now = self.clock.now();
+        match (self.is_outdated(), self.said_outdated) {
+            (true, said)
+                if said.is_none_or(|at| now >= at.saturating_add(OUTDATED_WARNING_EVERY)) =>
+            {
+                self.said_outdated = Some(now);
+                tracing::warn!("{OUTDATED}");
+            }
+            (false, Some(_)) => {
+                self.said_outdated = None;
+                tracing::info!("this node's own chain is the heavier again: it is not outdated");
+            }
+            _ => {}
         }
     }
 
@@ -2533,6 +2718,10 @@ impl Node {
         }
         if entry.unavailable {
             // A failure on this machine says nothing about the peer.
+            return;
+        }
+        if entry.newer {
+            self.take_newer(entry);
             return;
         }
         let mut wanted = Vec::new();
@@ -2702,6 +2891,9 @@ impl Node {
                 let mut ids = locator(&self.chain);
                 if let Some(side) = self.side.as_ref().filter(|side| side.peer == *peer) {
                     ids.insert(0, side.headers.tip());
+                } else if let Some(newer) = self.newer.as_ref().filter(|_| !self.is_outdated()) {
+                    // The headers of newer rules after those it holds.
+                    ids.insert(0, newer.tip());
                 }
                 let request = Request::Headers {
                     locator: ids,
@@ -2960,6 +3152,7 @@ impl Node {
             }
         }
         self.open_extra_workers();
+        self.say_if_outdated();
         for peer in self.bans.expire(now) {
             self.swarm.behaviour_mut().blocked.unblock_peer(peer);
             self.peers_dirty = true;
@@ -3415,6 +3608,14 @@ fn share_error_outcome(error: &ShareError) -> Outcome {
     }
 }
 
+/// Whether a block that does not decode begins with a header of rules newer
+/// than this node's. A block's header and candidate come first, laid out as
+/// in a share, and no change of the rules changes that (DECISIONS.md, Q170).
+fn starts_with_a_newer_header(mut data: &[u8], network: Network) -> bool {
+    <Share as borsh::BorshDeserialize>::deserialize(&mut data)
+        .is_ok_and(|share| is_newer(&share.header) && share.header.chain_id == network.chain_id())
+}
+
 /// The TCP port of an address, if it has one.
 fn tcp_port(address: &Multiaddr) -> Option<u16> {
     address.iter().find_map(|protocol| match protocol {
@@ -3802,6 +4003,35 @@ mod tests {
             wrong[1].header.share_height = 7;
             wrong[0].header.prev_share = id(&wrong[1]);
             assert!(!fits(&asked(None, 128), &wrong));
+        }
+
+        /// A block whose transactions this node cannot read still says in its
+        /// header that its rules are newer (Q170).
+        #[test]
+        fn an_unreadable_block_of_newer_rules_is_told_from_an_unreadable_one() {
+            use sc_primitives::{Block, Network};
+
+            use crate::node::starts_with_a_newer_header;
+
+            let bytes = |version: u8, chain_id: u32| {
+                let mut share = chain(1).remove(0);
+                share.header.version = version;
+                share.header.chain_id = chain_id;
+                let mut bytes = sc_primitives::encode(&share);
+                // One transaction, laid out in no way this node knows.
+                bytes.extend([1, 0, 0, 0, 2, 7, 7, 7]);
+                bytes
+            };
+            let network = Network::Testnet;
+            let today = sc_primitives::constants::SHARE_VERSION;
+            let newer = bytes(today + 1, network.chain_id());
+            assert!(sc_primitives::decode::<Block>(&newer).is_err());
+            assert!(starts_with_a_newer_header(&newer, network));
+            let known = bytes(today, network.chain_id());
+            assert!(!starts_with_a_newer_header(&known, network));
+            let elsewhere = bytes(today + 1, network.chain_id() + 1);
+            assert!(!starts_with_a_newer_header(&elsewhere, network));
+            assert!(!starts_with_a_newer_header(&newer[..40], network));
         }
 
         #[test]

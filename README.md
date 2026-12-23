@@ -168,6 +168,11 @@ after 30 seconds it warns: "Not connected to the network. Check that this is
 the newest release and that port 28280 may go out." While it mines, it logs
 one line a minute: peers, height and shares found, or why it waits.
 
+A change of the rules is announced with a height, and needs a newer release by
+then. A node without it stops at that height. Once 6 blocks of the new rules
+have followed, it logs "The network has moved on to rules this version doesn't
+know. Get the newest release." every 10 minutes, and its miner waits.
+
 ### RPC
 
 The node serves JSON-RPC 2.0 over HTTP and WebSocket on
@@ -199,7 +204,7 @@ IP address.
 
 | Method | Parameters | Returns |
 | --- | --- | --- |
-| `get_info` | | Best block and share, their difficulties, the number of peers on this network, whether the node is syncing. Also whether the clock seems slow, the RandomX mode in use, and whether the machine has the memory to mine |
+| `get_info` | | Best block and share, their difficulties, the number of peers on this network, whether the node is syncing. Also whether the clock seems slow, whether the network has moved on to rules this version does not know (`outdated`), the RandomX mode in use, and whether the machine has the memory to mine |
 | `get_block` | height or block ID | The block, its transactions and what it paid |
 | `get_share` | share ID | The share |
 | `get_account` | address | Spendable balance, nonce, the next nonce counting the pool, locked amounts with unlock heights |
@@ -207,7 +212,7 @@ IP address.
 | `get_transaction` | transaction ID | Whether it is in the pool, in a block, or unknown |
 | `get_pool` | page, from 0 (default 0) | Up to 500 transactions of the pool, the highest fee per byte first: ID, sender, recipient, amount, fee and size. Also how many there are, and how many pages |
 | `submit_transaction` | Borsh encoding in hex | The transaction ID. Local address only |
-| `get_mining_status` | | Hash rate, shares and blocks found, estimated payout, why the miner ended if it failed, `begins_at` while it waits for the network to start, and `waits_for`, `peers` or `catching_up`, while it waits for the network after the start. Local address only |
+| `get_mining_status` | | Hash rate, shares and blocks found, estimated payout, why the miner ended if it failed, `begins_at` while it waits for the network to start, and `waits_for`, `peers`, `catching_up` or `outdated`, while it waits for the network after the start. Local address only |
 | `start_mining` | address, threads | Mines to the address, in place of any other miner of the node, and returns the mining status. Local address only |
 | `stop_mining` | | Stops mining, and returns the mining status. Local address only |
 | `get_peers` | | The connected peers: peer ID, address, which side called, seed or not, program, block height, answer time, bytes a second each way, connected since, offences. Local address only |

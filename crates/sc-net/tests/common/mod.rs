@@ -291,6 +291,90 @@ impl Net {
         self.call(index, |node| *node.chain().best_share().id())
     }
 
+    /// `count` headers of a higher share version, as after a change of the
+    /// rules, on the block at `height` of node `index`'s best chain. The
+    /// clock moves on to the newest.
+    pub fn newer_headers(&self, index: usize, height: u64, count: usize) -> Vec<Share> {
+        use sc_pow::difficulty::{WindowEntry, next_block_difficulty};
+        let (mut window, mut header, mut parent) = self.call(index, move |node| {
+            let chain = node.chain();
+            let base = chain
+                .blocks()
+                .ancestor_at_height(chain.best_block().id(), height)
+                .unwrap();
+            (
+                chain.blocks().difficulty_window(base),
+                base.block().share_header.clone(),
+                *base.id(),
+            )
+        });
+        let mut headers = Vec::new();
+        for at in 1..=count as u64 {
+            let candidate = BlockCandidate {
+                height: height + at,
+                prev_block: parent,
+                tx_root: Hash256::ZERO,
+                state_root: Hash256::ZERO,
+                block_difficulty: next_block_difficulty(&window).unwrap(),
+            };
+            header.version = sc_primitives::constants::SHARE_VERSION + 1;
+            header.share_height += 1;
+            header.prev_share = parent;
+            header.timestamp += 120;
+            header.block_commitment = block_candidate_id(&candidate);
+            header.nonce = u64::try_from(candidate.block_difficulty).unwrap();
+            parent = sc_crypto::share_id(&header);
+            window.push(WindowEntry {
+                timestamp: header.timestamp,
+                difficulty: candidate.block_difficulty,
+            });
+            if window.len() > sc_primitives::constants::BLOCK_DIFFICULTY_WINDOW as usize + 1 {
+                window.remove(0);
+            }
+            headers.push(Share {
+                header: header.clone(),
+                candidate,
+            });
+        }
+        self.clock
+            .advance(header.timestamp.saturating_sub(self.clock.now()));
+        headers
+    }
+
+    /// Makes node `index` answer as one that holds `headers`, blocks of
+    /// newer rules, on top of the blocks it shares with the others.
+    pub fn serve_newer(&self, index: usize, headers: Vec<Share>) {
+        let last = headers.last().unwrap();
+        let (block, share) = (last.candidate.height, last.header.share_height + 1_000);
+        let base = headers[0].candidate.prev_block;
+        self.call(index, move |node| {
+            assert!(node.chain().blocks().get(&base).is_some());
+            node.claim_heights(block, share);
+            // Its chain, oldest first: the blocks it shares, then `headers`.
+            let blocks = node.chain().blocks();
+            let mut chain: Vec<Share> = blocks
+                .chain_from(&base)
+                .map(|stored| Share {
+                    header: stored.block().share_header.clone(),
+                    candidate: stored.block().candidate.clone(),
+                })
+                .collect();
+            chain.reverse();
+            chain.extend(headers);
+            let ids: Vec<Hash256> = chain
+                .iter()
+                .map(|share| sc_crypto::share_id(&share.header))
+                .collect();
+            node.answer_headers_with(Box::new(move |locator| {
+                let from = locator
+                    .iter()
+                    .find_map(|id| ids.iter().position(|held| held == id))
+                    .map_or(1, |at| at + 1);
+                chain[from..].iter().take(64).cloned().collect()
+            }));
+        });
+    }
+
     /// Waits until every node in `indices` has the same best block and best
     /// share as the first.
     pub fn wait_agree(&self, indices: &[usize], seconds: u64) {

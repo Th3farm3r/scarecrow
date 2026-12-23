@@ -130,6 +130,7 @@ impl MiningStats {
         match self.waits.load(Ordering::Relaxed) {
             1 => Some(Waits::Peers),
             2 => Some(Waits::CatchingUp),
+            3 => Some(Waits::Outdated),
             _ => None,
         }
     }
@@ -141,6 +142,7 @@ impl MiningStats {
             None => 0,
             Some(Waits::Peers) => 1,
             Some(Waits::CatchingUp) => 2,
+            Some(Waits::Outdated) => 3,
         };
         self.waits.store(value, Ordering::Relaxed);
     }
@@ -210,6 +212,7 @@ fn see(node: &NodeClient) -> Result<Seen, MiningError> {
                 peers: node.network_peers(),
                 syncing: node.is_syncing(),
                 best_block: chain.best_block().height(),
+                outdated: node.is_outdated(),
             },
             height: chain.best_block().height(),
         }
@@ -252,6 +255,7 @@ impl Watch {
                 "mining pauses: no peer on this network for {} minutes. It goes on by itself once one is back",
                 crate::mining_gate::PAUSE_AFTER_SECS / 60
             ),
+            Change::PausesOutdated => tracing::warn!("mining pauses. {}", sc_net::OUTDATED),
         }
         if self.reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY) {
             self.reported = Some(Instant::now());

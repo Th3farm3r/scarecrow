@@ -3766,3 +3766,44 @@ behind turns heavier on the way. Each time the new node ends on the heavier
 chain, brings the other side there too, counts no offence against anybody,
 stops catching up, and the network goes on. No fault was found, and nothing
 in the node changed.
+
+### Q170. New rules at a height, and the node that does not know them (2026-12-23)
+
+**The convention** (to-agent/0099). Every change of the rules at a height
+raises `SHARE_VERSION` from that height, and leaves the layout of the share
+header and the block candidate as it is. A release with the new rules refuses
+the old version from the height on: otherwise the old chain, which breaks no
+new rule, could win its nodes back. `PROTOCOL_VERSION` is never raised for a
+change of the rules: it is compared for equality, so the network would split
+on the day people update, and not at the height. This holds for every later
+change, the GPU lane and the atomic swaps included. A table of heights comes
+with the first release that needs one.
+
+**Before,** a node of today beside a chain with a new kind of transaction
+stopped at the block before it, counted offences against every honest peer,
+said nothing, and its miner went on alone (to-designer/0129).
+
+**Now** a node that meets a higher share version:
+- counts no offence for it and never bans for it: not for a share, not for a
+  block, readable or not, and not for a transaction of a higher version. It
+  passes none of them on.
+- looks at the headers of such blocks once it has every block before them. It
+  checks that they link and commit to their candidates, that none is stamped
+  over a minute ahead, and that each one's proof of work meets the block
+  difficulty it states.
+- calls itself outdated after 6 of them in a row (`OUTDATED_AFTER_BLOCKS`), on
+  a chain with more work than its own. It logs "The network has moved on to
+  rules this version doesn't know. Get the newest release." every 10 minutes,
+  `get_info` has `outdated`, and its miner waits (`waits_for` is `outdated`).
+- takes all of that back by itself once its own chain is the heavier.
+
+**The stated difficulty has a floor:** half of what LWMA-1 gives after the
+same headers. Without one, six headers that state a difficulty of 1 would
+cost nothing and stop every miner. With it, a false alarm needs about the
+work of six blocks, or of three at the least, on a chain ahead of the
+network's own. A change that lowers the block difficulty by more than half,
+or changes the proof of work itself, would not be seen by this version.
+
+A node that is still catching up has little work of its own, so there a false
+alarm is cheaper. It ends as soon as the node's own chain passes it, and what
+the node fetches from others goes on meanwhile.

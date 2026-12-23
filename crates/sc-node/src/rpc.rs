@@ -127,6 +127,9 @@ pub struct Info {
     /// Whether this machine's clock seems slow: most recent shares from peers
     /// are well ahead of it.
     pub clock_warning: bool,
+    /// Whether the network has moved on to rules this version does not know:
+    /// it needs the newest release.
+    pub outdated: bool,
     /// The RandomX mode in use: `fast` while the node mines, and `light`
     /// while it only verifies.
     pub randomx_mode: String,
@@ -661,6 +664,7 @@ pub fn info(node: &Node, mines: bool, enough_memory: Option<bool>) -> Info {
         peers: node.network_peers(),
         syncing: node.is_syncing(),
         clock_warning: node.clock_seems_slow(),
+        outdated: node.is_outdated(),
         randomx_mode: if mines { "fast" } else { "light" }.to_string(),
         randomx_jit: sc_pow::randomx::default_engine() == sc_pow::randomx::Engine::Jit,
         enough_memory_to_mine: enough_memory,
