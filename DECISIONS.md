@@ -3754,3 +3754,15 @@ probably slow. The wallet shows the same warning to everybody who mines.
 Now a share stamped up to `TIMESTAMP_FUTURE_LIMIT_SECS` after the genesis
 time isn't counted. Later shares are, as before, so a clock that is slow is
 still named within the first minutes. No rule about shares changes.
+
+### Q169. A reorganization while a node catches up has tests of its own (2026-12-23)
+
+rc.5's report left this open, and on a young network with few miners it is
+likely on the first day. `crates/sc-net/tests/fork_while_syncing.rs` splits a
+network after 12 blocks and lets a new node catch up from the lighter side.
+It meets the heavier side when it has already taken blocks after the split,
+or while it is still before the split, or it knows both sides and the one
+behind turns heavier on the way. Each time the new node ends on the heavier
+chain, brings the other side there too, counts no offence against anybody,
+stops catching up, and the network goes on. No fault was found, and nothing
+in the node changed.
