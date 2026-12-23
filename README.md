@@ -1,8 +1,7 @@
 # Scarecrow
 
-> **The test network has not started.** This code holds a release candidate for a
-> final rehearsal, whose chain is thrown away after a day. The start will be
-> announced on <https://donotbuystraw.com> at least three days ahead.
+> **The test network starts on 24 December 2026 at 16:39 UTC.** Its straw has no
+> value and will be wiped. Do not buy it from anyone.
 
 Scarecrow is an experimental proof-of-work blockchain. This repository holds
 phase 1: a public test network with RandomX mining, a built-in share-chain pool
