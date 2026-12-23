@@ -433,12 +433,11 @@ fn a_new_passphrase_needs_8_characters() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(stdin.as_bytes())
-            .unwrap();
+        // It may refuse the passphrase and end before it reads anything.
+        let written = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+        if let Err(error) = written {
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        }
         child.wait_with_output().unwrap()
     };
     for args in [&["new-wallet"][..], &["restore"][..]] {
