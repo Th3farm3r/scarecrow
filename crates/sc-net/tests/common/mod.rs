@@ -341,6 +341,14 @@ impl Net {
         headers
     }
 
+    /// Lets `minutes` pass, with a tick of node `index` in each.
+    pub fn pass_minutes(&self, index: usize, minutes: u64) {
+        for _ in 0..minutes {
+            self.clock.advance(60);
+            self.call(index, |node| node.tick_now()).unwrap();
+        }
+    }
+
     /// Makes node `index` answer as one that holds `headers`, blocks of
     /// newer rules, on top of the blocks it shares with the others.
     pub fn serve_newer(&self, index: usize, headers: Vec<Share>) {

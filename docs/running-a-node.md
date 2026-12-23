@@ -118,4 +118,4 @@ before starting it again.
 
 If the log says "The network has moved on to rules this version doesn't know.
 Get the newest release.", do this at once. The node can't follow the chain any
-more, and its miner waits, because what it mined would be lost.
+more. What it mines is lost, and after about 2 hours its miner stops by itself.

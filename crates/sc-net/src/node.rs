@@ -67,10 +67,10 @@ use crate::answers::{Answers, Offer};
 use crate::clock::Clock;
 use crate::codec::Codec;
 use crate::headers::{
-    HeaderError, HeaderJob, OUTDATED_AFTER_BLOCKS, SideHeaders, check_headers_on,
-    check_newer_headers, header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer,
-    locator,
+    HeaderError, HeaderJob, SideHeaders, check_headers_on, check_newer_headers,
+    header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer, locator,
 };
+use crate::lead::Lead;
 use crate::peers::{
     AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_OFFENCES, Peer, Slot, book_group,
     inbound_allowed, ip_of, to_evict,
@@ -627,6 +627,7 @@ pub struct Node {
     /// The checked headers of blocks whose rules this node does not know
     /// (Q170).
     newer: Option<SideHeaders>,
+    lead: Lead,
     /// Whether this node said it is outdated, and when last.
     said_outdated: Option<u64>,
     clock_samples: VecDeque<bool>,
@@ -821,6 +822,7 @@ impl Node {
             sync_blocks: BTreeSet::new(),
             side: None,
             newer: None,
+            lead: Lead::default(),
             said_outdated: None,
             clock_samples: VecDeque::new(),
             last_clock_warning: None,
@@ -915,8 +917,7 @@ impl Node {
         let ours = self.chain.best_block().cumulative_difficulty();
         let now = Instant::now();
         self.headers_from.is_some()
-            // What an outdated node lacks, it could not take (Q170).
-            || !self.is_outdated() && self.peers.values().any(|peer| {
+            || self.peers.values().any(|peer| {
                 peer.rest.is_clean()
                     && !peer.rest.rests(now)
                     && peer
@@ -927,15 +928,36 @@ impl Node {
     }
 
     /// Whether the network has moved on to rules this version does not know:
-    /// a chain with more work than this node's own ends in at least
-    /// [`OUTDATED_AFTER_BLOCKS`] blocks of a higher share version, each with
-    /// its proof of work checked. It ends by itself once this node's own
-    /// chain is the heavier again (DECISIONS.md, Q170).
+    /// a chain of a higher share version, its proof of work checked, has
+    /// been well ahead of this node's own for a while. See [`crate::lead`]
+    /// (DECISIONS.md, Q170). The node goes on taking what it can.
     pub fn is_outdated(&self) -> bool {
-        self.newer.as_ref().is_some_and(|newer| {
-            newer.len() >= OUTDATED_AFTER_BLOCKS
-                && newer.work() > self.chain.best_block().cumulative_difficulty()
-        })
+        self.lead.is_outdated()
+    }
+
+    /// Whether that chain is so far ahead, and has been for so long, that
+    /// mining on this node's own is work lost.
+    pub fn is_left_behind(&self) -> bool {
+        self.lead.is_left_behind()
+    }
+
+    /// How far the chain of newer rules is ahead of this node's own, in
+    /// blocks at this node's current block difficulty, rounded down. Both
+    /// share the blocks before they part, so those cancel out.
+    pub fn newer_lead(&self) -> u64 {
+        let best = self.chain.best_block();
+        let (Some(newer), Ok(difficulty)) = (&self.newer, best.next_block_difficulty()) else {
+            return 0;
+        };
+        let ahead = newer.work().saturating_sub(best.cumulative_difficulty());
+        u64::try_from(ahead / difficulty.max(1)).unwrap_or(u64::MAX)
+    }
+
+    /// Whether this node still wants headers of newer rules: not once it
+    /// holds as many as it may.
+    fn wants_newer(&self) -> bool {
+        let best = self.chain.best_block().height();
+        self.newer.as_ref().is_none_or(|newer| !newer.is_full(best))
     }
 
     /// Whether a share or block waits for something this node lacks.
@@ -1346,6 +1368,8 @@ impl Node {
             return;
         }
         let old = std::mem::replace(&mut self.last_best_block, best);
+        // Each new block of its own shortens the lead (Q170).
+        self.watch_lead();
         let height = self.chain.best_block().height();
         tracing::info!(height, id = %best, "new best block");
         let (undone, returned) = self.undone_blocks(&old, &best);
@@ -2383,10 +2407,9 @@ impl Node {
                 Response::Headers(headers) => headers.iter().any(|share| {
                     let id = share_id(&share.header);
                     self.chain.blocks().get(&id).is_none()
-                        // Of newer rules, only what is still needed to know
-                        // that this node is outdated (Q170).
+                        // Of newer rules, what it can still hold (Q170).
                         && !(is_newer(&share.header)
-                            && (self.is_outdated()
+                            && (!self.wants_newer()
                                 || self.newer.as_ref().is_some_and(|newer| newer.contains(&id))))
                         && !self
                             .side
@@ -2589,7 +2612,7 @@ impl Node {
     /// held against the peer: they may be right in ways this node cannot see
     /// (DECISIONS.md, Q170).
     fn on_newer_headers(&mut self, peer: PeerId, mut headers: Vec<Share>) {
-        if self.is_outdated() {
+        if !self.wants_newer() {
             return;
         }
         let run = headers
@@ -2597,8 +2620,16 @@ impl Node {
             .take_while(|share| is_newer(&share.header))
             .count();
         headers.truncate(run);
-        let now = self.clock.now();
-        match check_newer_headers(&self.chain, self.newer.as_ref(), &headers, now) {
+        // The first it lacks may build on any header it holds: a chain of
+        // newer rules has branches too.
+        let base = self.newer.as_ref().and_then(|newer| {
+            headers
+                .iter()
+                .find(|share| !newer.contains(&share_id(&share.header)))
+                .and_then(|share| newer.up_to(&self.chain, &share.candidate.prev_block))
+        });
+        let held = base.as_ref().or(self.newer.as_ref());
+        match check_newer_headers(&self.chain, held, &headers, self.clock.now()) {
             Ok(jobs) if jobs.is_empty() => {}
             Ok(jobs) => {
                 let batch = self.next_ticket;
@@ -2627,8 +2658,8 @@ impl Node {
     }
 
     /// Every hash of a batch of newer headers is back. They count only if
-    /// each meets the difficulty it states. Of two such chains the heavier
-    /// is kept, and one that does not yet say anything makes room.
+    /// each meets the difficulty it states, and the chain they make is kept
+    /// only if it is heavier than the one held.
     fn take_newer(&mut self, entry: HeaderBatch) {
         let worked = entry
             .jobs
@@ -2639,52 +2670,52 @@ impl Node {
                     header_pow_meets_block_difficulty(job, computed).is_ok()
                 })
             });
-        if !worked {
+        let base = entry.headers[0].candidate.prev_block;
+        let start = self
+            .newer
+            .as_ref()
+            .and_then(|newer| newer.up_to(&self.chain, &base))
+            .or_else(|| {
+                let start = self.chain.blocks().get(&base)?;
+                Some(SideHeaders::new(&self.chain, start))
+            });
+        let Some(mut newer) = start.filter(|_| worked) else {
             self.no_help(entry.peer);
             return;
-        }
-        let base = entry.headers[0].candidate.prev_block;
-        let (mut newer, extends) = match self.newer.take_if(|newer| newer.tip() == base) {
-            Some(newer) => (newer, true),
-            None => match self.chain.blocks().get(&base) {
-                Some(start) => (SideHeaders::new(&self.chain, start), false),
-                None => return,
-            },
         };
         for header in entry.headers {
             newer.push(header);
         }
-        if newer.too_long(self.chain.best_block().height()) {
-            self.no_help(entry.peer);
-            return;
-        }
-        if extends
+        if newer.too_long(self.chain.best_block().height())
             || self
                 .newer
                 .as_ref()
-                .is_none_or(|held| newer.work() > held.work() || !self.is_outdated())
+                .is_some_and(|held| newer.work() <= held.work())
         {
-            self.newer = Some(newer);
-        } else {
             self.no_help(entry.peer);
+            return;
         }
-        self.say_if_outdated();
+        self.newer = Some(newer);
+        self.watch_lead();
     }
 
-    /// Says that this node is outdated, again every
-    /// [`OUTDATED_WARNING_EVERY`] seconds, and when it no longer is.
-    fn say_if_outdated(&mut self) {
+    /// Looks at the lead of the newer chain, and says when this node has
+    /// become outdated, again every [`OUTDATED_WARNING_EVERY`] seconds, and
+    /// when it no longer is.
+    fn watch_lead(&mut self) {
         let now = self.clock.now();
+        let blocks = self.newer_lead();
+        self.lead.look(now, blocks, self.network_peers() > 0);
         match (self.is_outdated(), self.said_outdated) {
             (true, said)
                 if said.is_none_or(|at| now >= at.saturating_add(OUTDATED_WARNING_EVERY)) =>
             {
                 self.said_outdated = Some(now);
-                tracing::warn!("{OUTDATED}");
+                tracing::warn!(blocks, "{OUTDATED}");
             }
             (false, Some(_)) => {
                 self.said_outdated = None;
-                tracing::info!("this node's own chain is the heavier again: it is not outdated");
+                tracing::info!("this node's own chain has caught up again: it is not outdated");
             }
             _ => {}
         }
@@ -2891,9 +2922,9 @@ impl Node {
                 let mut ids = locator(&self.chain);
                 if let Some(side) = self.side.as_ref().filter(|side| side.peer == *peer) {
                     ids.insert(0, side.headers.tip());
-                } else if let Some(newer) = self.newer.as_ref().filter(|_| !self.is_outdated()) {
+                } else if let Some(newer) = self.newer.as_ref().filter(|_| self.wants_newer()) {
                     // The headers of newer rules after those it holds.
-                    ids.insert(0, newer.tip());
+                    ids.splice(0..0, newer.locator());
                 }
                 let request = Request::Headers {
                     locator: ids,
@@ -3152,7 +3183,7 @@ impl Node {
             }
         }
         self.open_extra_workers();
-        self.say_if_outdated();
+        self.watch_lead();
         for peer in self.bans.expire(now) {
             self.swarm.behaviour_mut().blocked.unblock_peer(peer);
             self.peers_dirty = true;

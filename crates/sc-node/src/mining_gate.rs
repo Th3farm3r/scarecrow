@@ -13,8 +13,9 @@
 //!   block arrives for [`STUCK_AFTER_SECS`] while the node catches up, the
 //!   miner begins anyway, and says so. Shares do not count: honest ones
 //!   arrive every few seconds while a liar is connected.
-//! - While the node is outdated, it waits: what it mined would be on a
-//!   chain the network has left (DECISIONS.md, Q170).
+//! - Once the network has left the node's chain behind for good, under rules
+//!   the node does not know, it waits: what it mined would be lost
+//!   (DECISIONS.md, Q170).
 //!
 //! A node started with `--mine-alone` mines without peers, for private
 //! networks and tests.
@@ -36,8 +37,9 @@ pub struct Look {
     pub syncing: bool,
     /// The height of its best block, which rises as it catches up (Q157).
     pub best_block: u64,
-    /// Whether the network has moved on to rules it does not know (Q170).
-    pub outdated: bool,
+    /// Whether the network has left it behind under rules it does not know
+    /// (Q170).
+    pub left_behind: bool,
 }
 
 /// Why the miner waits.
@@ -131,7 +133,7 @@ impl Gate {
             return (Err(Waits::Peers), change);
         }
         self.no_peer_since = None;
-        if look.outdated {
+        if look.left_behind {
             let change = if self.working {
                 Change::PausesOutdated
             } else {
@@ -178,14 +180,14 @@ mod tests {
             peers,
             syncing,
             best_block,
-            outdated: false,
+            left_behind: false,
         }
     }
 
     #[test]
-    fn an_outdated_node_does_not_mine_until_its_chain_is_the_heavier_again() {
+    fn a_node_left_behind_does_not_mine_until_its_chain_has_caught_up() {
         let outdated = Look {
-            outdated: true,
+            left_behind: true,
             ..look(2, false, 9)
         };
         let mut gate = Gate::new(false);

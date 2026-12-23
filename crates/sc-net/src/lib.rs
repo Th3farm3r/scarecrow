@@ -7,6 +7,7 @@
 //! - [`protocol`]: the messages and topics.
 //! - [`codec`]: how a request or response travels.
 //! - [`headers`]: block headers for sync, and the checks on them.
+//! - [`lead`]: how long a chain of rules this node does not know leads.
 //! - [`peers`]: the peer list, bans, offences and proof-of-work budgets.
 //! - [`pool`]: the transaction pool.
 //! - [`transport`]: which local address the node dials from.
@@ -21,6 +22,7 @@ pub mod answers;
 pub mod clock;
 pub mod codec;
 pub mod headers;
+pub mod lead;
 pub mod node;
 pub mod peers;
 pub mod pool;

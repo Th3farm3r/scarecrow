@@ -3790,20 +3790,39 @@ said nothing, and its miner went on alone (to-designer/0129).
 - looks at the headers of such blocks once it has every block before them. It
   checks that they link and commit to their candidates, that none is stamped
   over a minute ahead, and that each one's proof of work meets the block
-  difficulty it states.
-- calls itself outdated after 6 of them in a row (`OUTDATED_AFTER_BLOCKS`), on
-  a chain with more work than its own. It logs "The network has moved on to
-  rules this version doesn't know. Get the newest release." every 10 minutes,
-  `get_info` has `outdated`, and its miner waits (`waits_for` is `outdated`).
-- takes all of that back by itself once its own chain is the heavier.
+  difficulty it states. It keeps the heaviest chain of them, and follows it
+  onto other branches.
+- measures the lead of that chain: its work less the work of the node's own
+  chain, in blocks at the node's current block difficulty (`newer_lead`).
+
+**What the lead brings** (to-agent/0100, `sc-net/src/lead.rs`):
+
+| The lead has been | without a break for | The node |
+|---|---|---|
+| at least 6 blocks | 30 minutes | is outdated: it logs "The network has moved on to rules this version doesn't know. Get the newest release." every 10 minutes, and `get_info` has `outdated` |
+| at least 30 blocks | 2 hours | is left behind: its miner waits, and `waits_for` is `outdated` |
+| below 6 blocks | | is neither, and both times start again from zero |
+
+**Why time, and not the length.** The first version called a node outdated
+after 6 newer blocks on a chain with more work than its own, and paused its
+miner at once. Six cheap ones on the newest block, the work of three, would
+have paused every miner, and then nothing could have made the honest chain the
+heavier again: the network would have stood still for good (the designer's
+find, to-agent/0100). A chain made up by less than half of the work loses its
+lead while the miners go on, and until a node is left behind they do. Whoever
+has more than half can do worse already.
+
+**What does not count as time:** more than 5 minutes that the node did not
+look, as while a computer sleeps, and time without a peer. The node hears
+nothing of its own chain then, so the lead may be long gone.
+
+**An outdated node goes on taking blocks of its own version,** left behind or
+not. It only stops mining, and only once it is left behind.
 
 **The stated difficulty has a floor:** half of what LWMA-1 gives after the
-same headers. Without one, six headers that state a difficulty of 1 would
-cost nothing and stop every miner. With it, a false alarm needs about the
-work of six blocks, or of three at the least, on a chain ahead of the
-network's own. A change that lowers the block difficulty by more than half,
-or changes the proof of work itself, would not be seen by this version.
+same headers. Without one, headers that state a difficulty of 1 would cost
+nothing. A change that lowers the block difficulty by more than half, or
+changes the proof of work itself, is not seen by this version.
 
-A node that is still catching up has little work of its own, so there a false
-alarm is cheaper. It ends as soon as the node's own chain passes it, and what
-the node fetches from others goes on meanwhile.
+After a restart the times start from zero, so a node left behind mines again
+for up to two hours.

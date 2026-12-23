@@ -169,9 +169,10 @@ the newest release and that port 28280 may go out." While it mines, it logs
 one line a minute: peers, height and shares found, or why it waits.
 
 A change of the rules is announced with a height, and needs a newer release by
-then. A node without it stops at that height. Once 6 blocks of the new rules
-have followed, it logs "The network has moved on to rules this version doesn't
-know. Get the newest release." every 10 minutes, and its miner waits.
+then. A node without it stops at that height. Once the chain of the new rules
+has been 6 blocks ahead of its own for 30 minutes, it logs "The network has
+moved on to rules this version doesn't know. Get the newest release." every 10
+minutes. Once it has been 30 blocks ahead for 2 hours, the miner waits.
 
 ### RPC
 

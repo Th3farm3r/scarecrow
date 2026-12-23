@@ -21,6 +21,8 @@ use sc_primitives::{Hash256, Share};
 use sc_sharechain::rules::commitment_matches_candidate;
 use sc_sharechain::{ComputedPow, PowJob};
 
+use crate::protocol::MAX_HEADERS_PER_REQUEST;
+
 /// Why a batch of headers was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeaderError {
@@ -153,10 +155,6 @@ pub fn check_headers_on(
 ) -> Result<Vec<HeaderJob>, HeaderError> {
     check_linked(chain, side, headers, |stated, expected| stated == expected)
 }
-
-/// How many blocks in a row, of rules this node does not know, tell it that
-/// the network has moved on (DECISIONS.md, Q170).
-pub const OUTDATED_AFTER_BLOCKS: usize = 6;
 
 /// Whether a header comes from rules newer than this node's: every change
 /// of the rules at a height raises the share version (Q170).
@@ -393,6 +391,49 @@ impl SideHeaders {
         let length = self.tip_height().saturating_sub(self.fork_height);
         let ours = best_height.saturating_sub(self.fork_height);
         length > ours.saturating_add(SIDE_HEADERS_BEYOND) || self.bytes > MAX_SIDE_HEADER_BYTES
+    }
+
+    /// Whether one more batch of headers may make it [`too_long`].
+    ///
+    /// [`too_long`]: SideHeaders::too_long
+    pub fn is_full(&self, best_height: u64) -> bool {
+        let batch = u64::from(MAX_HEADERS_PER_REQUEST);
+        self.too_long(best_height.saturating_sub(batch))
+    }
+
+    /// The same fork up to the header `id`, or up to its start: where another
+    /// branch of it begins. `None` if it holds no such header, or no longer
+    /// has its start.
+    pub fn up_to(&self, chain: &Chain, id: &Hash256) -> Option<SideHeaders> {
+        if *id == self.tip() {
+            return Some(self.clone());
+        }
+        let length = match self.ids.iter().rposition(|held| held == id) {
+            Some(at) => at + 1,
+            None if *id == self.start => 0,
+            None => return None,
+        };
+        let mut part = SideHeaders::new(chain, chain.blocks().get(&self.start)?);
+        for header in &self.headers[..length] {
+            part.push(header.clone());
+        }
+        Some(part)
+    }
+
+    /// Its newest header and others below it, further apart the older they
+    /// are, for a [`locator`].
+    pub fn locator(&self) -> Vec<Hash256> {
+        let mut ids = Vec::new();
+        let mut step = 1;
+        let mut at = self.ids.len();
+        while at > 0 {
+            ids.push(self.ids[at - 1]);
+            if ids.len() >= 5 {
+                step *= 2;
+            }
+            at = at.saturating_sub(step);
+        }
+        ids
     }
 
     /// What its headers take in memory, roughly, in bytes.

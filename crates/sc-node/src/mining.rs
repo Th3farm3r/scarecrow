@@ -212,7 +212,7 @@ fn see(node: &NodeClient) -> Result<Seen, MiningError> {
                 peers: node.network_peers(),
                 syncing: node.is_syncing(),
                 best_block: chain.best_block().height(),
-                outdated: node.is_outdated(),
+                left_behind: node.is_left_behind(),
             },
             height: chain.best_block().height(),
         }
