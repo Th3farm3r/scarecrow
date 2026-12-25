@@ -60,7 +60,7 @@ fn networks_have_distinct_chain_ids_and_prefixes() {
 
 #[test]
 fn the_genesis_timestamp_is_the_start_of_the_network() {
-    // 22:00 UTC, 20,804 days after 1 January 1970.
+    // 24 December 2026, 16:39:00 UTC: 20,811 days after 1 January 1970.
     assert_eq!(GENESIS_TIMESTAMP, 20_811 * 86_400 + 16 * 3_600 + 39 * 60);
     assert_eq!(GENESIS_TIMESTAMP, 1_798_130_340);
 }
