@@ -71,16 +71,20 @@ impl Retention {
             .range(..(cutoff, Hash256::ZERO))
             .filter_map(|(_, id)| store.get(id))
             .collect();
-        let Some(lowest) = candidates.iter().map(|share| share.height()).min() else {
+        let heights = || candidates.iter().map(|share| share.height());
+        let (Some(lowest), Some(highest)) = (heights().min(), heights().max()) else {
             return PrunePlan::default();
         };
 
-        // The best chain down to the lowest candidate, and the uncles its
-        // shares list. An uncle is below the share that lists it, so the
-        // shares at or above `lowest` list every uncle at or above it.
+        // The best chain beside the candidates, and the uncles its shares
+        // list. An uncle is 1 to 3 below the share that lists it, so no share
+        // higher than that says anything about a candidate, and the 7 days
+        // of shares above them need no visit (DECISIONS.md, Q171).
+        let above = highest.saturating_add(MAX_UNCLE_DEPTH);
+        let from = on_best_chain_at_or_above(store, best_share, above);
         let mut kept_for_good: BTreeSet<Hash256> = BTreeSet::new();
         for share in store
-            .chain_from(best_share)
+            .chain_from(&from)
             .take_while(|share| share.height() >= lowest)
         {
             kept_for_good.insert(*share.id());
@@ -136,4 +140,19 @@ impl Retention {
             store.remove(id);
         }
     }
+}
+
+/// A share on the chain that ends at `tip`, at `height` or as little above it
+/// as can be told without a walk, or `tip` itself.
+///
+/// The store holds every ancestor of its shares. So where it holds one share
+/// at a height, that share is on every chain that reaches higher.
+fn on_best_chain_at_or_above(store: &ShareStore, tip: &Hash256, height: u64) -> Hash256 {
+    let top = store.get(tip).map_or(0, StoredShare::height);
+    (height..top)
+        .find_map(|height| match store.ids_at_height(height) {
+            [only] => Some(*only),
+            _ => None,
+        })
+        .unwrap_or(*tip)
 }

@@ -3826,3 +3826,23 @@ changes the proof of work itself, is not seen by this version.
 
 After a restart the times start from zero, so a node left behind mines again
 for up to two hours.
+
+### Q171. Pruning looks at the shares beside the old ones only (2026-12-25)
+
+Once a chain was older than 7 days, every new best block made the node walk
+over the best share chain of those 7 days, about 60,000 shares, and put them
+into a set. It needed that to tell which of the few shares that had just
+become too old were on the best chain or listed by it. It took about 65 ms a
+block on the build server, and a node that catches up pays it for each block
+after the first week.
+
+An uncle is at most 3 below the share that lists it. So only the best chain
+from 3 above the highest old share down to the lowest one matters. The store
+holds every ancestor of its shares, so a height at which it holds a single
+share has the best chain's share, and the walk starts there. With few forks
+that is right above the old shares. Blocks are found the same way already
+(`BlockIndex::ancestor_at_height`).
+
+**What is kept and what is removed stays the same.** A test compares the plan
+with the walk over the whole chain, on random trees with side branches and
+uncles. No rule changes, and neither does anything a node stores or sends.
