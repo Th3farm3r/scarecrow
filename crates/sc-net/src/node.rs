@@ -273,6 +273,8 @@ impl From<StorageError> for NetError {
 pub struct NodeStats {
     /// Proof-of-work hashes computed for shares, blocks and headers.
     pub pow_checks: u64,
+    /// Of those, hashes of shares computed ahead of their turn.
+    pub hashed_ahead: u64,
     /// Unsolicited shares and blocks dropped unchecked past a peer's budget.
     pub dropped_over_budget: u64,
     /// Unsolicited shares and blocks dropped as too far from the best share.
@@ -615,6 +617,10 @@ pub struct Node {
     in_check: BTreeSet<Hash256>,
     verified_ahead: BTreeMap<Hash256, ComputedPow>,
     hashing_ahead: BTreeSet<Hash256>,
+    /// The waiting shares to hash ahead once a block is added, by that
+    /// block: their keys come from it. With the peer that sent each
+    /// (DECISIONS.md, Q172).
+    ahead_after: BTreeMap<Hash256, Vec<(Hash256, PeerId)>>,
     header_batches: BTreeMap<u64, HeaderBatch>,
     departed: VecDeque<(PeerId, Multiaddr)>,
     headers_from: Option<PeerId>,
@@ -815,6 +821,7 @@ impl Node {
             in_check: BTreeSet::new(),
             verified_ahead: BTreeMap::new(),
             hashing_ahead: BTreeSet::new(),
+            ahead_after: BTreeMap::new(),
             header_batches: BTreeMap::new(),
             departed: VecDeque::new(),
             headers_from: None,
@@ -1224,6 +1231,17 @@ impl Node {
     #[doc(hidden)]
     pub fn take_share_from(&mut self, share: Share, peer: PeerId) -> Result<(), NetError> {
         self.take_solicited(vec![Item::Share(share)], peer)
+    }
+
+    /// Takes a share chain, oldest first, as if `peer` had sent it in answer
+    /// to a request for catch-up. See [`Node::take_share_from`].
+    #[doc(hidden)]
+    pub fn take_share_chain_from(
+        &mut self,
+        shares: Vec<Share>,
+        peer: PeerId,
+    ) -> Result<(), NetError> {
+        self.take_solicited_chain(shares, peer)
     }
 
     /// Takes a block as if `peer` had sent it in answer to a request. See
@@ -1927,8 +1945,27 @@ impl Node {
                     queue.push(item_id);
                 }
             }
+            self.hash_ahead_after(&id);
         }
         Ok(())
+    }
+
+    /// A block was added: the shares that wait on top of it are hashed ahead
+    /// now, on all the workers at once. Without this, each would be hashed
+    /// only once the share before it was added (Q172).
+    fn hash_ahead_after(&mut self, added: &Hash256) {
+        for (id, peer) in self.ahead_after.remove(added).unwrap_or_default() {
+            // The first of a peer's hashes that fails ends the rest.
+            if self.bans.is_banned(&peer, self.clock.now()) {
+                continue;
+            }
+            if let Some(entry) = self.waiting.get(&id)
+                && let Item::Share(share) = &entry.item
+            {
+                let share = share.clone();
+                self.hash_ahead(&share, peer);
+            }
+        }
     }
 
     /// Tries the waiting item with this ID again, now that its hash is here,
@@ -1993,7 +2030,8 @@ impl Node {
     /// Computes a share's hash ahead of its turn, if the key is known. A
     /// share that waits for its parent can have its hash computed now, on
     /// all the workers at once, when the block its candidate names is known:
-    /// the key comes from that block. Only a share whose parent came in the
+    /// the key comes from that block. If it is not known yet, the share is
+    /// hashed ahead once it is added (Q172). Only a share whose parent came in the
     /// same answer to a request for catch-up, and that claims at least a
     /// quarter of the best share's difficulty, is hashed ahead: one that
     /// claims less is still checked in its turn (Q151).
@@ -2008,10 +2046,16 @@ impl Node {
         {
             return;
         }
-        let Some(prev_block) = self.chain.blocks().prev_block(&share.candidate.prev_block) else {
+        let on = share.candidate.prev_block;
+        let Some(prev_block) = self.chain.blocks().prev_block(&on) else {
+            let after = self.ahead_after.entry(on).or_default();
+            if !after.contains(&(id, from)) {
+                after.push((id, from));
+            }
             return;
         };
         self.hashing_ahead.insert(id);
+        self.stats.hashed_ahead += 1;
         self.check_pow(
             PowJob::for_header(&share.header, prev_block.randomx_key),
             Check::Ahead {
@@ -3284,6 +3328,12 @@ impl Node {
             .remove_stale(UNASKED_WAIT_TICKS, |entry| unasked(&entry.source));
         self.waiting
             .remove_stale(ASKED_WAIT_TICKS, |entry| !unasked(&entry.source));
+
+        let waiting = &self.waiting;
+        self.ahead_after.retain(|_, shares| {
+            shares.retain(|(id, _)| waiting.contains(id));
+            !shares.is_empty()
+        });
 
         // Ask again for whatever waiting items still lack. Only the ends of
         // chains of waiting items ask: `fetch` skips what waits itself. An

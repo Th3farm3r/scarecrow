@@ -2674,9 +2674,8 @@ of its 4 cores. Defaults:
   so `sc-net` keeps forbidding `unsafe`.
 - **A miner takes its cores back at once.** The miner tells the node when it
   starts and when it ends. An extra worker finishes the hash it has begun
-  and takes no other; it never waits on the queue, where it would still take
-  the next task after the gate shut, but takes a task only if one waits, and
-  otherwise rests 10 ms.
+  and takes no other. (Until Q173 an extra worker looked at the queue every
+  10 ms; now it is woken.)
 - `Node::pow_workers` says how many check now.
 
 ### Q143. What a node holds in memory over weeks (2026-12-19)
@@ -2893,9 +2892,9 @@ rc.3, 22.5 s and 4.5 MB with the repair, before the one-at-a-time pass.
   between it and the block before. The two share heights give the right
   number, and that is most of what is still received twice.
 - **Shares that wait for a block could be hashed ahead as soon as that block
-  is added.** Today only answers to requests start that, so the rest are
-  hashed one after the other, and on a busy computer each one waits its turn
-  for a core.
+  is added.** Done in Q172. Before, only answers to requests started that, so the rest
+  were hashed one after the other, and on a busy computer each one waited its
+  turn for a core.
 
 ### Q148. A peer that doesn't help with catching up rests (2026-12-20)
 
@@ -3851,3 +3850,50 @@ This rests on two things: an uncle is at most `MAX_UNCLE_DEPTH` below the
 share that lists it, and the store holds every ancestor of its shares. A
 change to either, such as deeper uncles, has to change `Retention::plan` and
 its test in the same commit.
+
+### Q172. Shares are hashed ahead once their block is added (2026-12-26)
+
+A share's hash needs the key that the block below it gives. While a node
+catches up, shares come before their blocks, so for most of them the key was
+not known when they came, and nothing looked again later. Each was then hashed
+only after the share before it was added: one hash at a time, whatever the
+number of workers. In a test chain of 72 shares, 11 were hashed ahead.
+
+- **What it is now:** such a share is noted under the block it needs
+  (`ahead_after`). When the block is added, the noted shares that still wait
+  are hashed at once, on all the workers.
+- **Q151's limits hold as before:** only shares whose parent came in the same
+  answer to a request for catch-up, with at least a quarter of the best
+  share's difficulty, and the first hash that misses bans the sender and ends
+  the rest.
+- **Its size** follows the waiting list: every tick drops the notes of shares
+  that no longer wait.
+- `NodeStats::hashed_ahead` counts them.
+
+### Q173. A normal worker takes over what an extra one holds too long (2026-12-26)
+
+The extra workers of Q142 run at a low priority. On a computer whose cores are
+all busy with something else, they hardly get a turn, and a chain of shares
+waits for the slowest hash. A PC with 24 busy threads needed 1,001 seconds to
+catch up, and the node got 328 seconds of processor time in them.
+
+- **A takeover:** a normal worker with nothing to do computes the hash that an
+  extra worker has held the longest, once that is over 50 ms
+  (`TAKE_OVER_AFTER`), about three hashes. Whoever is first answers, and the
+  other result is dropped. When the cores are idle this hardly happens. When
+  they are busy it costs up to a third more hashes.
+- **The extra workers take the least urgent task,** the newest in the queue,
+  and only one that no waiting normal worker is about to take.
+- **The queue** is the pool's own now, with a wake-up for each kind of worker.
+  A pool that is dropped no longer computes what is still queued.
+
+**Q172 and Q173 measured** together, on Linux: a fresh node catches up from
+one peer on the same computer, on the test network's chain of 12,275 shares,
+pinned to 4 threads. Busy means one endless loop at normal priority for each
+thread. The computer is shared, so single runs differ.
+
+| | Before | Q172 | Q172 and Q173 |
+| --- | --- | --- | --- |
+| Idle, 3 workers | 178 / 195 s | 98 / 127 s | 93 / 123 s |
+| Busy, 2 workers | 254 s | 250 s | 271 s |
+| Busy, 16 workers | 354 / 461 s | 294 s | 198 / 245 s |

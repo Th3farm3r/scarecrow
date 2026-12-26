@@ -123,6 +123,71 @@ fn the_extra_workers_check_only_while_they_may() {
     assert!(again >= Duration::from_millis(590), "{again:?}");
 }
 
+/// On a busy computer the extra workers hardly get a turn. Here they need 3
+/// seconds for a hash, and the normal worker 10 ms.
+#[test]
+fn a_normal_worker_takes_over_what_an_extra_one_holds_too_long() {
+    let (slow, quick) = (
+        SlowPow::factory(Duration::from_secs(3)),
+        SlowPow::factory(Duration::from_millis(10)),
+    );
+    let by_thread: sc_net::PowFactory = std::sync::Arc::new(move || {
+        let normal = std::thread::current().name() == Some("scarecrow-pow-0");
+        if normal { quick() } else { slow() }
+    });
+    let (done, mut results) = mpsc::unbounded_channel();
+    let pool = PowPool::start_with_extra(1, 4, by_thread, done).unwrap();
+    pool.open_extra(true);
+    let took = time_jobs(&pool, &mut results, 1, 20);
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+    // The extra workers finish the same hashes later. Nobody hears of them
+    // twice.
+    std::thread::sleep(Duration::from_millis(3_500));
+    assert!(results.try_recv().is_err());
+    // And they work on.
+    let took = time_jobs(&pool, &mut results, 100, 5);
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+}
+
+/// A single job goes to a normal worker that waits, never to an extra one.
+#[test]
+fn a_single_job_goes_to_a_normal_worker() {
+    let (done, mut results) = mpsc::unbounded_channel();
+    let names = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&names);
+    let quick = SlowPow::factory(Duration::ZERO);
+    struct Named(
+        Box<dyn sc_pow::ProofOfWork>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    );
+    impl sc_pow::ProofOfWork for Named {
+        fn pow_hash(
+            &mut self,
+            key: &Hash256,
+            header: &ShareHeader,
+        ) -> Result<Hash256, sc_pow::randomx::RandomxError> {
+            let name = std::thread::current().name().unwrap_or_default().to_owned();
+            self.1.lock().unwrap().push(name);
+            self.0.pow_hash(key, header)
+        }
+    }
+    let factory: sc_net::PowFactory =
+        std::sync::Arc::new(move || Box::new(Named(quick(), std::sync::Arc::clone(&seen))));
+    let pool = PowPool::start_with_extra(1, 3, factory, done).unwrap();
+    pool.open_extra(true);
+    std::thread::sleep(Duration::from_millis(200));
+    for ticket in 1..=30 {
+        time_jobs(&pool, &mut results, ticket, 1);
+        // Until the normal worker waits again.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let names = names.lock().unwrap();
+    assert!(
+        names.iter().all(|name| name == "scarecrow-pow-0"),
+        "{names:?}"
+    );
+}
+
 #[test]
 fn a_node_catches_up_by_its_own_newest_block_and_a_miner_takes_the_cores_back() {
     // The genesis block is two hours old: the node catches up.

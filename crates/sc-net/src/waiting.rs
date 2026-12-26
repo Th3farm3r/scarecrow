@@ -180,6 +180,11 @@ impl<I, S> WaitingList<I, S> {
         self.by_age.get(age).map(|entry| entry.rank)
     }
 
+    /// The item waiting under `id`, if one does.
+    pub(crate) fn get(&self, id: &Hash256) -> Option<&Entry<I, S>> {
+        self.by_age.get(self.by_id.get(id)?)
+    }
+
     /// Keeps `item` as an item that was asked for, of no size. See
     /// [`WaitingList::push_sized`].
     #[cfg(test)]

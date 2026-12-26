@@ -7,11 +7,10 @@
 //! computes hashes with a checker of its own, and the results come back to
 //! the node's event loop as [`PowDone`] messages, in any order.
 
-use std::collections::BTreeSet;
-use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sc_pow::ProofOfWork;
 use sc_pow::randomx::RandomxError;
@@ -45,44 +44,9 @@ pub fn catch_up_workers() -> usize {
     cores.saturating_sub(1).clamp(1, MAX_CATCH_UP_WORKERS)
 }
 
-/// How long an extra worker rests when it finds no task waiting.
-const EXTRA_LOOKS_EVERY: Duration = Duration::from_millis(10);
-
-/// Whether the extra workers may take tasks.
-#[derive(Default)]
-struct Gate {
-    /// (open, closing for good)
-    state: Mutex<(bool, bool)>,
-    changed: Condvar,
-}
-
-impl Gate {
-    /// Waits until the extra workers may work. False once the pool closes.
-    fn wait_open(&self) -> bool {
-        let mut state = lock(&self.state);
-        loop {
-            match *state {
-                (_, true) => return false,
-                (true, false) => return true,
-                (false, false) => {
-                    state = self
-                        .changed
-                        .wait(state)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
-            }
-        }
-    }
-
-    fn is_open(&self) -> bool {
-        lock(&self.state).0
-    }
-
-    fn set(&self, open: bool, closing: bool) {
-        *lock(&self.state) = (open, closing);
-        self.changed.notify_all();
-    }
-}
+/// How long an extra worker may hold a hash before a normal worker that has
+/// nothing to do computes it as well. A hash takes about 15 ms.
+const TAKE_OVER_AFTER: Duration = Duration::from_millis(50);
 
 /// A finished check.
 #[derive(Debug)]
@@ -97,25 +61,142 @@ pub struct PowDone {
 struct Task {
     ticket: u64,
     job: PowJob,
+    cancelled: bool,
+}
+
+/// A hash that an extra worker computes.
+struct Held {
+    job: PowJob,
+    since: Instant,
+    /// Whether a normal worker computes it as well.
+    taken_over: bool,
+}
+
+/// What the workers share.
+#[derive(Default)]
+struct State {
+    /// The tasks no worker has begun, the most urgent first.
+    queue: VecDeque<Task>,
+    /// What the extra workers compute, by ticket.
+    held: BTreeMap<u64, Held>,
+    /// How many normal workers wait for a task.
+    idle: usize,
+    /// Whether the extra workers may take tasks.
+    open: bool,
+    /// The pool is being dropped.
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    /// Wakes the normal workers.
+    normal: Condvar,
+    /// Wakes the extra workers.
+    extra: Condvar,
+}
+
+impl Shared {
+    /// The next task for a normal worker, and whether an extra worker
+    /// computes it too. `None` once the pool closes.
+    ///
+    /// On a computer whose cores are all busy, an extra worker hardly gets
+    /// a turn, and what comes after the hash it holds waits for it. So a
+    /// normal worker with nothing else to do takes over the hash that was
+    /// held longest. Whoever is first answers (DECISIONS.md, Q173).
+    fn next_normal(&self) -> Option<(Task, bool)> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(task) = state.queue.pop_front() {
+                return Some((task, false));
+            }
+            let oldest = state
+                .held
+                .iter_mut()
+                .filter(|(_, held)| !held.taken_over)
+                .min_by_key(|(_, held)| held.since);
+            let mut rest = None;
+            if let Some((ticket, held)) = oldest {
+                let age = held.since.elapsed();
+                if age >= TAKE_OVER_AFTER {
+                    held.taken_over = true;
+                    let task = Task {
+                        ticket: *ticket,
+                        job: held.job.clone(),
+                        cancelled: false,
+                    };
+                    return Some((task, true));
+                }
+                rest = Some(TAKE_OVER_AFTER - age);
+            }
+            state.idle += 1;
+            state = match rest {
+                Some(rest) => {
+                    let waited = self.normal.wait_timeout(state, rest);
+                    waited.unwrap_or_else(PoisonError::into_inner).0
+                }
+                None => {
+                    let waited = self.normal.wait(state);
+                    waited.unwrap_or_else(PoisonError::into_inner)
+                }
+            };
+            state.idle -= 1;
+        }
+    }
+
+    /// The next task for an extra worker: only one that no waiting normal
+    /// worker is about to take, and the least urgent one. `None` once the
+    /// pool closes.
+    fn next_extra(&self) -> Option<Task> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.closed {
+                return None;
+            }
+            if state.open
+                && state.queue.len() > state.idle
+                && let Some(task) = state.queue.pop_back()
+            {
+                let held = Held {
+                    job: task.job.clone(),
+                    since: Instant::now(),
+                    taken_over: false,
+                };
+                state.held.insert(task.ticket, held);
+                // A waiting normal worker counts the time from now on.
+                self.normal.notify_all();
+                return Some(task);
+            }
+            state = self
+                .extra
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Whether this is the first result of a hash that an extra worker held:
+    /// two workers may have computed it.
+    fn is_first(&self, ticket: u64) -> bool {
+        lock(&self.state).held.remove(&ticket).is_some()
+    }
 }
 
 /// The worker threads.
 pub struct PowPool {
-    tasks: Option<std_mpsc::Sender<Task>>,
-    cancelled: Arc<Mutex<BTreeSet<u64>>>,
+    shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
-    /// How many of the workers are extra: they work only while the gate is
-    /// open, at a lower priority.
+    /// How many of the workers are extra: they work only while they may, at
+    /// a lower priority.
     extra: usize,
-    gate: Arc<Gate>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // A worker that panicked left the data whole: each lock guards one
     // step.
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl PowPool {
@@ -137,18 +218,13 @@ impl PowPool {
         factory: PowFactory,
         done: mpsc::UnboundedSender<PowDone>,
     ) -> std::io::Result<PowPool> {
-        let (tasks, queue) = std_mpsc::channel::<Task>();
-        let queue = Arc::new(Mutex::new(queue));
-        let cancelled = Arc::new(Mutex::new(BTreeSet::new()));
-        let gate = Arc::new(Gate::default());
+        let shared = Arc::new(Shared::default());
         let mut handles = Vec::new();
         let base = workers.max(1);
         for index in 0..base + extra {
             let is_extra = index >= base;
-            let queue = Arc::clone(&queue);
-            let cancelled = Arc::clone(&cancelled);
+            let shared = Arc::clone(&shared);
             let factory = Arc::clone(&factory);
-            let gate = Arc::clone(&gate);
             let done = done.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("scarecrow-pow-{index}"))
@@ -159,53 +235,25 @@ impl PowPool {
                     }
                     let mut pow = factory();
                     loop {
-                        // An extra worker takes nothing while the gate is
-                        // shut, and looks again between tasks.
-                        if is_extra && !gate.wait_open() {
-                            return;
-                        }
-                        // The lock is held only while taking a task, not
-                        // while hashing.
-                        let task = if is_extra {
-                            // An extra worker never waits on the queue: one
-                            // that waited there when the gate shut would
-                            // still take the next task. It takes one only if
-                            // one waits now, and otherwise rests a moment.
-                            let taken = match queue.try_lock() {
-                                Ok(queue) => Some(queue.try_recv()),
-                                Err(std::sync::TryLockError::Poisoned(queue)) => {
-                                    Some(queue.into_inner().try_recv())
-                                }
-                                // A worker waits on the queue: it is empty.
-                                Err(std::sync::TryLockError::WouldBlock) => None,
-                            };
-                            match taken {
-                                Some(Ok(task)) => task,
-                                Some(Err(std_mpsc::TryRecvError::Disconnected)) => return,
-                                Some(Err(std_mpsc::TryRecvError::Empty)) | None => {
-                                    std::thread::sleep(EXTRA_LOOKS_EVERY);
-                                    continue;
-                                }
-                            }
+                        let next = if is_extra {
+                            shared.next_extra().map(|task| (task, true))
                         } else {
-                            let Ok(task) = lock(&queue).recv() else {
-                                // The pool was dropped.
-                                return;
-                            };
-                            task
+                            shared.next_normal()
                         };
-                        let result = if lock(&cancelled).remove(&task.ticket) {
+                        let Some((task, shares_it)) = next else {
+                            // The pool was dropped.
+                            return;
+                        };
+                        let result = if task.cancelled {
                             None
                         } else {
                             Some(task.job.run(pow.as_mut()))
                         };
-                        if done
-                            .send(PowDone {
-                                ticket: task.ticket,
-                                result,
-                            })
-                            .is_err()
-                        {
+                        if shares_it && !shared.is_first(task.ticket) {
+                            continue;
+                        }
+                        let ticket = task.ticket;
+                        if done.send(PowDone { ticket, result }).is_err() {
                             // The node has stopped.
                             return;
                         }
@@ -214,40 +262,49 @@ impl PowPool {
             handles.push(handle);
         }
         Ok(PowPool {
-            tasks: Some(tasks),
-            cancelled,
+            shared,
             workers: handles,
             extra,
-            gate,
         })
     }
 
     /// Lets the extra workers take tasks, or stops them: each finishes the
     /// hash it has begun and takes no other.
     pub fn open_extra(&self, open: bool) {
-        if self.gate.is_open() != open {
-            self.gate.set(open, false);
+        let mut state = lock(&self.shared.state);
+        if state.open != open {
+            state.open = open;
+            self.shared.extra.notify_all();
         }
     }
 
     /// How many workers check now: the extra ones only while they may.
     pub fn working(&self) -> usize {
-        self.workers.len() - if self.gate.is_open() { 0 } else { self.extra }
+        let open = lock(&self.shared.state).open;
+        self.workers.len() - if open { 0 } else { self.extra }
     }
 
     /// Queues a job. Its result comes back with the same ticket.
     pub fn submit(&self, ticket: u64, job: PowJob) {
-        if let Some(tasks) = &self.tasks {
-            // Fails only if every worker has stopped, which happens only
-            // when the node stops.
-            let _ = tasks.send(Task { ticket, job });
+        let mut state = lock(&self.shared.state);
+        state.queue.push_back(Task {
+            ticket,
+            job,
+            cancelled: false,
+        });
+        self.shared.normal.notify_one();
+        if state.open && state.queue.len() > state.idle {
+            self.shared.extra.notify_one();
         }
     }
 
     /// Cancels queued jobs, such as those of a peer just banned. A job a
     /// worker has started finishes; the others come back with no result.
     pub fn cancel(&self, tickets: impl IntoIterator<Item = u64>) {
-        lock(&self.cancelled).extend(tickets);
+        let tickets: BTreeSet<u64> = tickets.into_iter().collect();
+        for task in &mut lock(&self.shared.state).queue {
+            task.cancelled |= tickets.contains(&task.ticket);
+        }
     }
 
     /// How many worker threads there are.
@@ -258,10 +315,10 @@ impl PowPool {
 
 impl Drop for PowPool {
     fn drop(&mut self) {
-        // Closing the queue ends each worker after its current hash, and the
-        // gate wakes the extra ones that wait.
-        self.tasks = None;
-        self.gate.set(false, true);
+        // Each worker ends after its current hash.
+        lock(&self.shared.state).closed = true;
+        self.shared.normal.notify_all();
+        self.shared.extra.notify_all();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
