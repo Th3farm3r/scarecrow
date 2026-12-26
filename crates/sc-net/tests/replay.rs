@@ -150,9 +150,15 @@ fn what_the_rule_costs() {
     };
     let seed = net.add_node_with(config(&net, &[], Some(dir.clone())));
     let caches = SharedCaches::new();
+    let v2 = env("RX2").is_some();
     let pow = Arc::new(move || {
+        let verifier = Verifier::sharing(caches.clone());
         Box::new(RealTime {
-            real: Box::new(Verifier::sharing(caches.clone())),
+            real: Box::new(if v2 {
+                verifier.with_version_2()
+            } else {
+                verifier
+            }),
             stand_in: FakePow::new(),
         }) as Box<dyn ProofOfWork>
     });

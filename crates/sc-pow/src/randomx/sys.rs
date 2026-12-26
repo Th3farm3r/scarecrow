@@ -22,6 +22,9 @@ pub const FLAG_SECURE: Flags = 16;
 /// `RANDOMX_FLAG_ARGON2`: both Argon2 flags.
 pub const FLAG_ARGON2: Flags = 96;
 
+/// `RANDOMX_FLAG_V2`
+pub const FLAG_V2: Flags = 128;
+
 /// `RANDOMX_HASH_SIZE`
 pub const HASH_SIZE: usize = 32;
 

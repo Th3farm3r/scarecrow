@@ -8,7 +8,7 @@ use std::sync::Arc;
 use common::{randomx_vectors, vector_path};
 use proptest::prelude::*;
 use sc_pow::randomx::{
-    Cache, Dataset, Engine, FastVm, LightVm, RandomxError, default_engine, fill_ranges,
+    Cache, Dataset, Engine, FastVm, LightVm, RandomxError, Version, default_engine, fill_ranges,
 };
 use sc_pow::self_test::{
     SELF_TEST_HASH, SELF_TEST_INPUT, SELF_TEST_KEY, SelfTestError, check_known_hash,
@@ -236,6 +236,73 @@ fn fast_mode_matches_light_mode_and_the_vectors() {
     });
 }
 
+fn light_hash_v2(engine: Engine, key: &[u8], input: &[u8]) -> [u8; 32] {
+    let cache = Arc::new(Cache::with_engine(key, engine).unwrap());
+    LightVm::of_version(cache, Version::V2).unwrap().hash(input)
+}
+
+#[test]
+fn version_2_matches_its_scarecrow_vectors() {
+    let first = randomx_vectors("randomx_scarecrow.txt");
+    let vectors = randomx_vectors("randomx_scarecrow_v2.txt");
+    assert_eq!(vectors.len(), 11);
+    for (vector, first) in vectors.iter().zip(&first) {
+        assert_eq!(
+            (&vector.key, &vector.input),
+            (&first.key, &first.input),
+            "{}",
+            vector.name
+        );
+        assert_ne!(vector.hash, first.hash, "{}", vector.name);
+        for engine in [Engine::Jit, Engine::Interpreter] {
+            assert_eq!(
+                light_hash_v2(engine, &vector.key, &vector.input),
+                vector.hash,
+                "{} with {engine:?}",
+                vector.name
+            );
+        }
+    }
+}
+
+/// Around the height at which the version changes a node hashes with both,
+/// under one key, so with one cache.
+#[test]
+fn both_versions_share_one_cache() {
+    let first = randomx_vectors("randomx_scarecrow.txt");
+    let second = randomx_vectors("randomx_scarecrow_v2.txt");
+    let cache = Arc::new(Cache::new(&first[1].key).unwrap());
+    let mut old = LightVm::of_version(Arc::clone(&cache), Version::V1).unwrap();
+    let mut new = LightVm::of_version(cache, Version::V2).unwrap();
+    for _ in 0..3 {
+        for at in 1..4 {
+            assert_eq!(old.hash(&first[at].input), first[at].hash);
+            assert_eq!(new.hash(&second[at].input), second[at].hash);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs 2 GB of memory"]
+fn version_2_in_fast_mode_matches_light_mode_and_shares_the_dataset() {
+    let key = b"test key 000";
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let cache = Arc::new(Cache::new(key).unwrap());
+    let dataset = Arc::new(Dataset::new(&cache, threads).unwrap());
+    for version in [Version::V1, Version::V2] {
+        let mut fast = FastVm::of_version(Arc::clone(&dataset), version).unwrap();
+        let mut light = LightVm::of_version(Arc::clone(&cache), version).unwrap();
+        for nonce in 0u64..200 {
+            let input = nonce.to_le_bytes();
+            assert_eq!(
+                fast.hash(&input),
+                light.hash(&input),
+                "{version:?} nonce {nonce}"
+            );
+        }
+    }
+}
+
 /// The compiler writes code for the CPU it runs on, and the interpreter does
 /// not. Where a platform is new, this is the test of its compiler.
 #[test]
@@ -249,13 +316,17 @@ fn the_compiler_agrees_with_the_interpreter_on_many_inputs() {
     std::thread::scope(|scope| {
         for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
             scope.spawn(|| {
-                let mut compiled = LightVm::new(Arc::clone(&compiled)).unwrap();
-                let mut interpreted = LightVm::new(Arc::clone(&interpreted)).unwrap();
+                let machines = |version| {
+                    let of = |cache| LightVm::of_version(Arc::clone(cache), version).unwrap();
+                    (of(&compiled), of(&interpreted))
+                };
+                let mut versions = [machines(Version::V1), machines(Version::V2)];
                 loop {
                     let number = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if number >= INPUTS {
+                    if number >= 2 * INPUTS {
                         break;
                     }
+                    let (compiled, interpreted) = &mut versions[(number % 2) as usize];
                     let input = number.to_le_bytes();
                     assert_eq!(
                         compiled.hash(&input),

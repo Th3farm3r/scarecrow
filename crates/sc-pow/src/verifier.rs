@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use sc_primitives::{Hash256, ShareHeader, encode};
 
-use crate::randomx::{Cache, LightVm, RandomxError};
+use crate::randomx::{Cache, LightVm, RandomxError, Version};
 
 /// Something that computes the proof-of-work hash of a share header.
 ///
@@ -95,6 +95,8 @@ pub struct Verifier {
     ready: Vec<(Hash256, LightVm)>,
     /// Where caches come from, if they are shared.
     shared: Option<SharedCaches>,
+    /// Whether it hashes with version 2.
+    v2: bool,
 }
 
 impl Verifier {
@@ -109,7 +111,14 @@ impl Verifier {
         Verifier {
             ready: Vec::new(),
             shared: Some(caches),
+            v2: false,
         }
+    }
+
+    /// This verifier, hashing with version 2. For the evaluation only.
+    pub fn with_version_2(mut self) -> Verifier {
+        self.v2 = true;
+        self
     }
 
     /// The proof-of-work hash of a share header: RandomX over its Borsh
@@ -147,7 +156,8 @@ impl Verifier {
                     Some(shared) => shared.get(key)?,
                     None => Arc::new(Cache::new(key.as_bytes())?),
                 };
-                let machine = LightVm::new(cache)?;
+                let version = if self.v2 { Version::V2 } else { Version::V1 };
+                let machine = LightVm::of_version(cache, version)?;
                 if self.ready.len() == MAX_READY_KEYS {
                     self.ready.remove(0);
                 }

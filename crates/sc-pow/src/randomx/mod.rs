@@ -32,6 +32,25 @@ pub enum Engine {
     Interpreter,
 }
 
+/// Which programs a virtual machine runs. Caches and datasets are the same for
+/// both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version {
+    /// 256 instructions a program.
+    V1,
+    /// 384 instructions a program, and AES in the main loop.
+    V2,
+}
+
+impl Version {
+    fn flags(self) -> sys::Flags {
+        match self {
+            Version::V1 => 0,
+            Version::V2 => sys::FLAG_V2,
+        }
+    }
+}
+
 /// Why a RandomX structure could not be created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RandomxError {
@@ -159,7 +178,16 @@ unsafe impl Send for LightVm {}
 impl LightVm {
     /// Creates a machine that hashes with `cache`, using the cache's engine.
     pub fn new(cache: Arc<Cache>) -> Result<LightVm, RandomxError> {
-        let flags = flags_for(cache.engine);
+        Self::of_version(cache, Version::V1)
+    }
+
+    /// A machine that runs the programs of `version`.
+    ///
+    /// # Errors
+    ///
+    /// As for `new`.
+    pub fn of_version(cache: Arc<Cache>, version: Version) -> Result<LightVm, RandomxError> {
+        let flags = flags_for(cache.engine) | version.flags();
         // SAFETY: the cache is initialized and outlives the machine, because
         // the machine holds an `Arc` to it. A null dataset selects light
         // mode. A null result is handled below.
@@ -304,7 +332,16 @@ unsafe impl Send for FastVm {}
 impl FastVm {
     /// Creates a machine that hashes with `dataset`.
     pub fn new(dataset: Arc<Dataset>) -> Result<FastVm, RandomxError> {
-        let flags = flags_for(dataset.engine) | sys::FLAG_FULL_MEM;
+        Self::of_version(dataset, Version::V1)
+    }
+
+    /// A machine that runs the programs of `version`.
+    ///
+    /// # Errors
+    ///
+    /// As for `new`.
+    pub fn of_version(dataset: Arc<Dataset>, version: Version) -> Result<FastVm, RandomxError> {
+        let flags = flags_for(dataset.engine) | sys::FLAG_FULL_MEM | version.flags();
         // SAFETY: the dataset is filled and outlives the machine, because the
         // machine holds an `Arc` to it. A null cache is allowed with
         // `FULL_MEM`. A null result is handled below.

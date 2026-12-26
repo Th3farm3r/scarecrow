@@ -1,7 +1,7 @@
 #!/bin/sh
 # Checks the RandomX library the node is built on.
 #
-# 1. The source is the pinned commit of RandomX v1.2.3, unchanged.
+# 1. The source is the pinned commit of RandomX, unchanged.
 # 2. Built unchanged, it passes every one of its own reference tests.
 # 3. Built with the Scarecrow salt and nothing else changed, it still passes
 #    every reference test that is not tied to the upstream salt.
@@ -14,7 +14,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-pinned=12f2c2ffe2108d6cf54c391fee33c8bc3646cdab
+pinned=d59ab5814c99799dd9505cb317cbbb9062c11fde
 source_dir=crates/sc-pow/vendor/RandomX
 vectors=crates/sc-pow/tests/vectors
 work=target/randomx-check
@@ -50,12 +50,12 @@ build "$source_dir" "$work/upstream"
     || { tail -n 40 "$work/upstream.tests.log" >&2; echo "Upstream salt: reference tests failed" >&2; exit 1; }
 passed=$(grep -c -E '^\[ *[0-9]+\].*PASSED$' "$work/upstream.tests.log" || true)
 skipped=$(grep -c 'SKIPPED$' "$work/upstream.tests.log" || true)
-if ! grep -q '^All tests PASSED$' "$work/upstream.tests.log" || [ "$passed" -ne 95 ] || [ "$skipped" -ne 0 ]; then
+if ! grep -q '^All tests PASSED$' "$work/upstream.tests.log" || [ "$passed" -ne 110 ] || [ "$skipped" -ne 1 ]; then
     tail -n 40 "$work/upstream.tests.log" >&2
-    echo "Upstream salt: expected all 95 reference tests to pass and none to be skipped" >&2
+    echo "Upstream salt: expected 110 reference tests to pass and 1 to be skipped" >&2
     exit 1
 fi
-echo "Upstream salt: all 95 reference tests passed, none skipped."
+echo "Upstream salt: 110 reference tests passed, 1 skipped, which needs a CPU without AES."
 
 # --- 3. The Scarecrow salt, nothing else changed --------------------------------------
 mkdir -p "$work/patched-source"
@@ -78,19 +78,19 @@ if ! diff -r -q -x configuration.h "$source_dir/src" "$work/patched-source/src" 
 fi
 build "$work/patched-source" "$work/patched"
 
-# With any salt but its own, the upstream test program stops at test 94,
+# With any salt but its own, the upstream test program stops at test 106,
 # "Preserve rounding mode". That test compares a hash with the upstream-salt
 # answer but, unlike the other hash tests, is not skipped when the salt
-# differs. So the expected result here is exact: tests 1 to 93 each pass or
+# differs. So the expected result here is exact: tests 1 to 105 each pass or
 # are skipped, and the program then aborts on that one comparison. The
 # generator below checks the rounding mode itself.
 "$work/patched/randomx-tests" >"$work/patched.tests.log" 2>&1 || true
 passed=$(grep -c -E '^\[ *[0-9]+\].*PASSED$' "$work/patched.tests.log" || true)
 skipped=$(grep -c 'SKIPPED$' "$work/patched.tests.log" || true)
 other=$(grep -E '^\[ *[0-9]+\]' "$work/patched.tests.log" | grep -v -E '(PASSED|SKIPPED)$' || true)
-expected_stop='[94] Preserve rounding mode'
+expected_stop='[106] Preserve rounding mode'
 expected_assert='equalsHex(hash, "300a0adb47603dedb42228ccb2b211104f4da45af709cd7547cd049e9489c969")'
-if [ "$passed" -ne 75 ] || [ "$skipped" -ne 18 ] \
+if [ "$passed" -ne 77 ] || [ "$skipped" -ne 28 ] \
     || [ "$(printf '%s\n' "$other" | grep -c .)" -ne 1 ] \
     || ! printf '%s\n' "$other" | grep -q -F "$expected_stop" \
     || ! printf '%s\n' "$other" | grep -q -F "$expected_assert"; then
@@ -98,8 +98,8 @@ if [ "$passed" -ne 75 ] || [ "$skipped" -ne 18 ] \
     echo "Scarecrow salt: the reference tests did not end as expected" >&2
     exit 1
 fi
-echo "Scarecrow salt: 75 reference tests passed, 18 skipped as tied to the upstream salt."
-echo "  The upstream program then stops at test 94, which lacks the salt guard. See DECISIONS.md."
+echo "Scarecrow salt: 77 reference tests passed, 28 skipped as tied to the upstream salt."
+echo "  The upstream program then stops at test 106, which lacks the salt guard. See DECISIONS.md."
 
 # --- 4. The committed vectors -----------------------------------------------------------
 c++ -std=c++11 -O2 -I "$source_dir/src" "$vectors/randomx_vectors.cpp" \
@@ -115,6 +115,14 @@ elif ! cmp -s "$work/randomx_scarecrow.txt" "$vectors/randomx_scarecrow.txt"; th
 else
     echo "The C++ generator reproduces all $(wc -l <"$vectors/randomx_scarecrow.txt" | tr -d ' ') committed vectors."
 fi
+
+# The same for version 2.
+"$work/randomx_vectors" v2 >"$work/randomx_scarecrow_v2.txt"
+if ! cmp -s "$work/randomx_scarecrow_v2.txt" "$vectors/randomx_scarecrow_v2.txt"; then
+    echo "The committed vectors of version 2 do not match the library." >&2
+    exit 1
+fi
+echo "The C++ generator reproduces the vectors of version 2."
 
 # --- 5. The self-test, on the real build and on a wrong one -----------------------------
 if ! cargo run --locked --quiet --package sc-pow --example self_test >"$work/self_test.log" 2>&1; then

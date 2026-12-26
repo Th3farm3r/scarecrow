@@ -83,13 +83,16 @@ static void lightHash(randomx_flags flags, const Bytes &key, const Bytes &input,
 	randomx_release_cache(cache);
 }
 
+// Added to the flags of every machine: RANDOMX_FLAG_V2, or nothing.
+static int version = 0;
+
 static void vector(const char *name, const Bytes &key, const Bytes &input) {
 	uint8_t compiled[RANDOMX_HASH_SIZE];
 	uint8_t interpreted[RANDOMX_HASH_SIZE];
 	// The compiler with every feature the CPU has, then the plain interpreter
 	// with software AES and portable Argon2. The two must agree.
-	lightHash(randomx_get_flags(), key, input, compiled);
-	lightHash(RANDOMX_FLAG_DEFAULT, key, input, interpreted);
+	lightHash((randomx_flags)(randomx_get_flags() | version), key, input, compiled);
+	lightHash((randomx_flags)version, key, input, interpreted);
 	if (memcmp(compiled, interpreted, RANDOMX_HASH_SIZE) != 0) {
 		fprintf(stderr, "%s: the compiler and the interpreter disagree\n", name);
 		exit(1);
@@ -100,7 +103,10 @@ static void vector(const char *name, const Bytes &key, const Bytes &input) {
 		toHex(compiled, RANDOMX_HASH_SIZE).c_str());
 }
 
-int main() {
+int main(int argc, char **argv) {
+	if (argc > 1 && strcmp(argv[1], "v2") == 0) {
+		version = RANDOMX_FLAG_V2;
+	}
 	// The startup self-test of the node.
 	vector("self_test", text("scarecrow self-test key"), text("scarecrow self-test input"));
 
