@@ -3941,7 +3941,8 @@ longer.
 - **How long it stays:** its address is stored with the peer list, and is not
   dropped after 10 failed dials as others are, since this node's own connection
   may be what failed. Another peer follows it once it has failed 10 dials in a
-  row and such a peer is there, or at once if it is banned.
+  row and such a peer is there. If it is banned, by its address or by its ID
+  alone, it is the anchor no longer, at once.
 - **A node with a single outbound slot** has none.
 - **The stored record** has one byte more. The old form is still read. A node
   put back to 0.1.0 doesn't read the new form, and learns its peers again from

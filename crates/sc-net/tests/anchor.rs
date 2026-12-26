@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use common::{BOB, Net, local_config, wait_until};
-use sc_net::peers::BanTarget;
+use sc_net::peers::{AddressRecord, BanTarget};
 use sc_net::{Config, Multiaddr, NodeHandle};
 
 /// An empty folder of the test's own.
@@ -32,6 +32,28 @@ fn anchor(node: &NodeHandle) -> Option<Multiaddr> {
     node.call(|node| node.anchor()).expect("the node runs")
 }
 
+/// Connects `node` to its seed, node 0, and to `earlier`, until that is its
+/// anchor.
+fn make_anchor(net: &Net, node: &NodeHandle, earlier: usize) {
+    let address = net.address_of(earlier);
+    let to = address.clone();
+    node.call(move |node| node.dial(to)).unwrap();
+    wait_until(10, "both are dialed", || {
+        has_dialed(node, &net.address_of(0)) && has_dialed(node, &address)
+    });
+    net.mine(earlier, *BOB);
+    let tip = net.best_share(earlier);
+    wait_until(10, "the earlier peer brings a share", || {
+        node.call(|node| *node.chain().best_share().id()).unwrap() == tip
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(anchor(node), None, "not before an hour");
+    net.clock.advance(3_600);
+    wait_until(10, "the earlier peer is the anchor", || {
+        anchor(node).as_ref() == Some(&address)
+    });
+}
+
 /// A node that was connected to a peer for an hour goes back to it after a
 /// restart. While the peer is away, no other peer takes its slot, and once
 /// it is back it is dialed.
@@ -50,22 +72,7 @@ fn an_earlier_peer_keeps_its_slot_over_a_restart() {
         ..local_config(vec![seed_address.clone()])
     };
     let node = common::start_node(config(), &net.clock);
-    let to = earlier_address.clone();
-    node.call(move |node| node.dial(to)).unwrap();
-    wait_until(10, "both are dialed", || {
-        has_dialed(&node, &seed_address) && has_dialed(&node, &earlier_address)
-    });
-    net.mine(earlier, *BOB);
-    let tip = net.best_share(earlier);
-    wait_until(10, "the earlier peer brings a share", || {
-        node.call(|node| *node.chain().best_share().id()).unwrap() == tip
-    });
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(anchor(&node), None, "not before an hour");
-    net.clock.advance(3_600);
-    wait_until(10, "the earlier peer is the anchor", || {
-        anchor(&node).as_ref() == Some(&earlier_address)
-    });
+    make_anchor(&net, &node, earlier);
     // The peers are saved once a second, every 10 ticks.
     std::thread::sleep(Duration::from_millis(1_500));
 
@@ -102,6 +109,33 @@ fn an_earlier_peer_keeps_its_slot_over_a_restart() {
     });
     drop(node);
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A ban by peer ID frees the anchor's slot as well. On loopback no address
+/// is ever banned, so here only the ID is.
+#[test]
+fn a_banned_peer_is_the_anchor_no_longer() {
+    let mut net = Net::start(1);
+    let earlier = net.add_node_with(local_config(Vec::new()));
+    let node = common::start_node(local_config(vec![net.address_of(0)]), &net.clock);
+    make_anchor(&net, &node, earlier);
+    let banned = net.node(earlier).peer_id();
+    let (targets, after, stored) = node
+        .call(move |node| {
+            assert!(node.ban_by_hand(&banned));
+            let targets: Vec<_> = node.ban_views().into_iter().map(|ban| ban.target).collect();
+            let stored = node.chain().storage().peers().unwrap();
+            let stored = stored
+                .iter()
+                .any(|(_, record)| AddressRecord::decode(record).unwrap().anchor);
+            (targets, node.anchor(), stored)
+        })
+        .unwrap();
+    assert_eq!(targets, [BanTarget::peer(&banned)], "only its ID");
+    assert_eq!(after, None);
+    assert!(!stored, "and none is on disk");
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(anchor(&node), None);
 }
 
 /// A seed never becomes the anchor, however long it is connected.

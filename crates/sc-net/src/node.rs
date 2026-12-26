@@ -1531,6 +1531,12 @@ impl Node {
             })
             .and_then(ip_of);
         self.bans.ban_for(&peer, address, now, by_hand);
+        // No slot is kept for a banned peer, also where only its ID is
+        // banned, as on loopback (Q175).
+        let anchor = self.book.anchor().and_then(|(anchor, _)| ip_of(&anchor));
+        if anchor.is_some() && anchor == address {
+            self.book.set_anchor(None);
+        }
         // Its checks still queued are not worth computing.
         let queued: Vec<u64> = self
             .checks
