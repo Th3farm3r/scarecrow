@@ -88,7 +88,7 @@ use crate::protocol::{
 use crate::traffic::{Kind, Meter, Traffic};
 use crate::transport::{TcpFromListenAddress, socket_address};
 use crate::verify::{PowDone, PowFactory, PowPool, catch_up_workers, default_workers};
-use crate::waiting::{Kept, Limits, WaitingList};
+use crate::waiting::{Entry, Kept, Limits, WaitingList};
 
 /// How far, in share heights, an unsolicited share may be from the best
 /// share.
@@ -312,6 +312,11 @@ pub struct NodeStats {
     pub transactions_over_budget: u64,
     /// Shares and blocks received in answers to requests.
     pub items_received: u64,
+    /// Of those, blocks that waited here already (Q178).
+    pub blocks_received_again: u64,
+    /// Headers that came again with a later batch while their blocks waited:
+    /// their hashes were known (Q178).
+    pub headers_received_again: u64,
     /// Requests not sent because what they would ask for waits already in
     /// this node's list of waiting items.
     pub fetch_skipped: u64,
@@ -547,6 +552,19 @@ struct HeaderBatch {
     unavailable: bool,
 }
 
+/// The blocks of the last batch of headers, while they wait for the shares
+/// between them (DECISIONS.md, Q178).
+#[derive(Debug)]
+struct Batch {
+    /// Who sent the headers.
+    peer: PeerId,
+    blocks: Vec<Hash256>,
+    /// The best block when it was last looked at, and since when it is that.
+    best: Option<(Hash256, Instant)>,
+    /// What its blocks lacked and was asked for. The tick asks again.
+    asked: BTreeSet<Hash256>,
+}
+
 /// A deep fork with less work than the best chain, followed by its headers
 /// alone, from one peer (DECISIONS.md, Q159).
 #[derive(Debug)]
@@ -671,6 +689,8 @@ pub struct Node {
     /// The blocks header sync asked for: the next headers wait for these,
     /// and for nothing else that was asked (DECISIONS.md, Q154).
     sync_blocks: BTreeSet<Hash256>,
+    /// The blocks of the last headers (Q178).
+    batch: Option<Batch>,
     /// The headers of a deep fork with less work (Q159).
     side: Option<SideFork>,
     /// The deep fork whose blocks are being fetched, until the best chain
@@ -874,6 +894,7 @@ impl Node {
             headers_from: None,
             share_chain_from: None,
             sync_blocks: BTreeSet::new(),
+            batch: None,
             heavier: None,
             left_out: BTreeSet::new(),
             side: None,
@@ -2167,8 +2188,11 @@ impl Node {
         let mut added = Vec::new();
         let mut waits = BTreeSet::new();
         for item in items {
-            let outcome = self.process(&item, &source)?;
             let id = item.id();
+            if matches!(item, Item::Block(_)) && self.waiting.rank_of(&id) == Some(1) {
+                self.stats.blocks_received_again += 1;
+            }
+            let outcome = self.process(&item, &source)?;
             if matches!(outcome, Outcome::Missing(_)) {
                 waits.insert(id);
             }
@@ -2817,30 +2841,59 @@ impl Node {
             Ok(jobs) => {
                 let new = headers[headers.len() - jobs.len()..].to_vec();
                 let on_side = side.is_some_and(|side| side.tip() == new[0].candidate.prev_block);
-                // The hashes are computed on the workers. Sync with this
-                // peer goes on once they are all back.
-                let batch = self.next_ticket;
-                let count = jobs.len();
-                for (index, job) in jobs.iter().enumerate() {
-                    self.check_pow(job.job.clone(), Check::Header { batch, index });
-                }
-                self.header_batches.insert(
-                    batch,
-                    HeaderBatch {
-                        peer,
-                        jobs,
-                        headers: new,
-                        on_side,
-                        newer: false,
-                        computed: vec![None; count],
-                        remaining: count,
-                        unavailable: false,
-                    },
-                );
-                self.headers_from = Some(peer);
+                self.check_header_hashes(peer, jobs, new, on_side, false);
             }
             Err(_) => self.offence(peer),
         }
+    }
+
+    /// Computes the hashes of a batch of new headers on the workers. Sync
+    /// with this peer goes on once they are all back.
+    ///
+    /// A block that waits for its shares is no block of the chain yet, so its
+    /// header comes again with the next batch. The hash this node has of it
+    /// already is used, and not computed again (Q178).
+    fn check_header_hashes(
+        &mut self,
+        peer: PeerId,
+        jobs: Vec<HeaderJob>,
+        headers: Vec<Share>,
+        on_side: bool,
+        newer: bool,
+    ) {
+        let computed: Vec<Option<ComputedPow>> = jobs
+            .iter()
+            .map(|job| {
+                let held = self.verified_ahead.get(&job.id)?;
+                held.is_of(&job.job).then_some(*held)
+            })
+            .collect();
+        let batch = self.next_ticket;
+        self.next_ticket += 1;
+        self.stats.headers_received_again += computed.iter().flatten().count() as u64;
+        let mut remaining = 0;
+        for (index, job) in jobs.iter().enumerate() {
+            if computed[index].is_none() {
+                remaining += 1;
+                self.check_pow(job.job.clone(), Check::Header { batch, index });
+            }
+        }
+        let entry = HeaderBatch {
+            peer,
+            jobs,
+            headers,
+            on_side,
+            newer,
+            computed,
+            remaining,
+            unavailable: false,
+        };
+        if remaining == 0 {
+            self.finish_headers(entry);
+            return;
+        }
+        self.header_batches.insert(batch, entry);
+        self.headers_from = Some(peer);
     }
 
     /// Headers of blocks whose rules this node does not know. It checks what
@@ -2868,25 +2921,8 @@ impl Node {
         match check_newer_headers(&self.chain, held, &headers, self.clock.now()) {
             Ok(jobs) if jobs.is_empty() => {}
             Ok(jobs) => {
-                let batch = self.next_ticket;
-                let count = jobs.len();
-                for (index, job) in jobs.iter().enumerate() {
-                    self.check_pow(job.job.clone(), Check::Header { batch, index });
-                }
-                self.header_batches.insert(
-                    batch,
-                    HeaderBatch {
-                        peer,
-                        jobs,
-                        headers: headers.split_off(run - count),
-                        on_side: false,
-                        newer: true,
-                        computed: vec![None; count],
-                        remaining: count,
-                        unavailable: false,
-                    },
-                );
-                self.headers_from = Some(peer);
+                let new = headers.split_off(run - jobs.len());
+                self.check_header_hashes(peer, jobs, new, false, true);
             }
             // The peer is left alone for a while, and no more.
             Err(_) => self.no_help(peer),
@@ -2987,6 +3023,11 @@ impl Node {
             // A failure on this machine says nothing about the peer.
             return;
         }
+        self.finish_headers(entry);
+    }
+
+    /// Every hash of a batch of headers is known.
+    fn finish_headers(&mut self, entry: HeaderBatch) {
         if entry.newer {
             self.take_newer(entry);
             return;
@@ -3006,7 +3047,8 @@ impl Node {
                 self.verified_ahead.clear();
             }
             self.verified_ahead.insert(job.id, *computed);
-            if !self.requested.contains(&job.id) {
+            // A block that waits is here: only what it lacks is missing.
+            if !self.requested.contains(&job.id) && self.waiting.rank_of(&job.id) != Some(1) {
                 wanted.push(job.id);
             }
         }
@@ -3017,6 +3059,12 @@ impl Node {
             self.follow_side(entry.peer, entry.on_side, base, entry.headers);
             return;
         }
+        self.batch = Some(Batch {
+            peer: entry.peer,
+            blocks: entry.jobs.iter().map(|job| job.id).collect(),
+            best: None,
+            asked: BTreeSet::new(),
+        });
         for chunk in wanted.chunks(MAX_BLOCKS_PER_REQUEST) {
             let chunk = chunk.to_vec();
             if self.send_request(entry.peer, Request::Blocks(chunk.clone())) {
@@ -3145,6 +3193,58 @@ impl Node {
         })
     }
 
+    /// Whether more than half of the blocks of the last headers still wait for
+    /// the shares between them, or are to come from another peer. What the
+    /// waiting ones lack is asked for here, as many at once as their peer
+    /// takes, and the next headers are not: they would be mostly the same ones
+    /// (DECISIONS.md, Q178). It asks once for each: if the answer didn't help,
+    /// the tick asks again.
+    ///
+    /// If no block is added for [`HEADERS_DEADLINE`], the headers are asked
+    /// for again, of the best peer there is then.
+    fn batch_waits(&mut self) -> bool {
+        let Some(mut batch) = self.batch.take() else {
+            return false;
+        };
+        let best = *self.chain.best_block().id();
+        let since = match batch.best {
+            Some((was, since)) if was == best => since,
+            _ => Instant::now(),
+        };
+        batch.best = Some((best, since));
+        let waiting: Vec<&Entry<Item, Source>> = batch
+            .blocks
+            .iter()
+            .filter(|id| self.waiting.rank_of(id) == Some(1))
+            .filter_map(|id| self.waiting.get(id))
+            .collect();
+        let asked_for = |id: &&Hash256| self.requested.contains(id);
+        let to_come = waiting.len() + batch.blocks.iter().filter(asked_for).count();
+        if 2 * to_come <= batch.blocks.len() || since.elapsed() > HEADERS_DEADLINE {
+            return false;
+        }
+        let needs: Vec<(Missing, u16, PeerId)> = waiting
+            .iter()
+            .filter(|entry| !batch.asked.contains(entry.lacks()))
+            .filter_map(|entry| {
+                let Source::Sync { peer } = entry.source else {
+                    return None;
+                };
+                let missing = self.missing_for(&entry.item)?;
+                Some((missing, self.shares_to_ask(&entry.item), peer))
+            })
+            .collect();
+        for (missing, shares, peer) in needs {
+            let id = missing.id();
+            self.fetch(missing, shares, peer, true);
+            if self.requested.contains(&id) {
+                batch.asked.insert(id);
+            }
+        }
+        self.batch = Some(batch);
+        true
+    }
+
     /// Starts sync with a peer that is ahead, if none is running.
     fn maybe_sync(&mut self) {
         if self.sync_checks_pending() {
@@ -3167,6 +3267,9 @@ impl Node {
                     .as_ref()
                     .is_some_and(|side| side.headers.work() > our_work)
             {
+                return;
+            }
+            if self.batch_waits() {
                 return;
             }
             // By work, not height: a fork may be higher and lighter, or
@@ -3390,6 +3493,7 @@ impl Node {
         if self.headers_from == Some(peer) {
             self.headers_from = None;
         }
+        self.forget_batch(&peer);
         if self.side.as_ref().is_some_and(|side| side.peer == peer) {
             self.side = None;
         }
@@ -3696,11 +3800,18 @@ impl Node {
         Some(turns[(self.ticks % turns.len() as u64) as usize])
     }
 
+    /// Nothing waits any longer for the blocks of headers `peer` sent: it has
+    /// gone or rests, and another peer is asked.
+    fn forget_batch(&mut self, peer: &PeerId) {
+        self.batch.take_if(|batch| batch.peer == *peer);
+    }
+
     /// A peer didn't help with catching up: it rests (Q148).
     fn no_help(&mut self, peer: PeerId) {
         if self.side.as_ref().is_some_and(|side| side.peer == peer) {
             self.side = None;
         }
+        self.forget_batch(&peer);
         if let Some(state) = self.peers.get_mut(&peer) {
             self.stats.no_help += 1;
             state.rest.no_help(Instant::now());

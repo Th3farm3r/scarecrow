@@ -75,7 +75,8 @@ fn still_on_the_way(net: &Net, new: usize) {
 /// Then the network goes on: a block of the side that lost reaches all.
 fn all_end_on_the_heavier_side(net: &Net, new: usize) {
     let heavier = net.best_block(1);
-    assert!(work(net, 1) > work(net, 0));
+    // Unless the new node, which knows both, has brought node 0 there already.
+    assert!(net.best_block(0) == heavier || work(net, 1) > work(net, 0));
     wait_until(90, "the new node is on the heavier side", || {
         net.best_block(new) == heavier
     });

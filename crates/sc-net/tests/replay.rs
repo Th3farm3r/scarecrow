@@ -162,9 +162,11 @@ fn what_the_rule_costs() {
     net.wait_agree(&[seed, fresh], 1_800);
     let stats = net.call(fresh, |node| node.stats());
     println!(
-        "first sync {:.1} s, {} hashes",
+        "first sync {:.1} s, {} hashes, {} requests, {} items",
         started.elapsed().as_secs_f64(),
-        stats.pow_checks
+        stats.pow_checks,
+        stats.requests_sent,
+        stats.items_received
     );
     drop(net);
     std::fs::remove_dir_all(&dir).unwrap();

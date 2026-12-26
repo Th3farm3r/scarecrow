@@ -144,6 +144,11 @@ impl ComputedPow {
     pub fn hash(&self) -> &Hash256 {
         &self.hash
     }
+
+    /// Whether this is what `job` computes: the same share under the same key.
+    pub fn is_of(&self, job: &PowJob) -> bool {
+        self.share_id == job.share_id && self.randomx_key == job.randomx_key
+    }
 }
 
 /// Checks a share against every share rule except the proof of work: the
@@ -274,7 +279,7 @@ fn finish_check(
 ) -> Result<CheckedShare, ShareError> {
     let header = &share.header;
     let job = &prechecked.job;
-    if computed.share_id != job.share_id || computed.randomx_key != job.randomx_key {
+    if !computed.is_of(job) {
         return Err(ShareError::ProofOfWorkForAnotherShare);
     }
 

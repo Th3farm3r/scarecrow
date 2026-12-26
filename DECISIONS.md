@@ -4123,3 +4123,58 @@ branch of three shares, far more than any network should see:
 The test network's chain has no forks yet, so there the rule only looks. On the
 made-up one a node fetches 600 shares and 300 blocks more, most of them one by
 one.
+
+### Q178. A header is hashed once, and what waits is not asked for again (2026-12-26)
+
+**What was wrong.** While a node catches up, the blocks of a batch of headers
+come at once, and then wait for the shares between them. The node asked for
+those shares, at most 16 requests at a time, and once they were in, for the next
+headers. Those began at its best block, so most of them were the same as before:
+of 64, about 54 on a chain with many forks. It computed their hashes again,
+though it still had them (`verified_ahead`), and fetched their blocks again,
+though they waited here. The blocks that came again then made it ask for the next
+shares, so this waste is what kept the sync going.
+
+- **A header whose hash this node has is not hashed again**
+  (`check_header_hashes`). The hash must be for the same share under the same
+  key (`ComputedPow::is_of`), and is still held against the block's difficulty.
+- **A block that waits is not asked for again.**
+- **While more than half of the blocks of the last headers wait, the node asks
+  for what they lack, and not for more headers** (`batch_waits`). As soon as one
+  request is answered, the next goes out. It asks once for each thing, and the
+  tick asks again, as before (Q147). Otherwise a peer that answers with nothing
+  would be asked as fast as it answers: 16,000 times in 5 seconds in the test.
+  A block that another peer was asked for, because of something it sent by
+  gossip, counts as one that waits.
+- **Nobody can hold a node up with that for long.** If no block is added for 10
+  seconds, or the peer that sent the headers goes or rests (Q148), the headers
+  are asked for again, of the best peer there is then.
+
+The first line alone would have made things worse. The time for the hashes was
+all that slowed the asking down: with them known, the node took 615 batches of
+headers instead of 173, mostly the same ones, and the first sync of the
+made-up chain under Q177's rule took 93 s instead of 80.
+
+Measured as in Q177, two or three runs each on the made-up chain, one on the other:
+
+| | The test network's chain: before / now | The made-up chain: before / now | The made-up chain with Q177's rule: before / now |
+|---|---|---|---|
+| First sync | 80.7 / 76.3 s | 65 / 44 s | 79–80 / 52–53 s |
+| Hashes | 17,253 / 16,282 | 14,500 / 8,100 | 17,500 / 8,694 |
+| Shares and blocks received | 17,311 / 16,498 | 14,600 / 8,200–8,500 | 18,200–18,700 / 9,400–9,600 |
+| Requests | 1,581 / 1,454 | 2,000 / 1,140 | 3,250 / 2,030 |
+
+Every share is now hashed exactly once.
+
+Tested (`crates/sc-net/tests/once.rs`):
+- A first sync of 160 blocks, every fourth of which beat a branch of three
+  shares, computes one hash a share, gets no block again that waits, and fewer
+  headers again than there are blocks.
+- A peer gives headers and blocks but no shares. It is asked seldom, and the
+  node catches up from another one.
+- A silent peer owes the node the seed's newest block. The seed isn't asked for
+  its header over and over meanwhile.
+
+`fork_while_syncing` failed once on GitHub's Windows runner. The test compared
+the two sides after the new node had met both, and by then the new node may have
+brought the first one over already. The test allows for that now.
