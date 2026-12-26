@@ -4149,6 +4149,10 @@ shares, so this waste is what kept the sync going.
 - **Nobody can hold a node up with that for long.** If no block is added for 10
   seconds, or the peer that sent the headers goes or rests (Q148), the headers
   are asked for again, of the best peer there is then.
+  The worst a peer can do is to send one block just before each 10 seconds are
+  over. A batch is 64 headers and is left at about half, so that lasts for about
+  32 blocks, or 5 minutes. Even then the node gains a block in 10 seconds,
+  twelve times as fast as the chain grows.
 
 The first line alone would have made things worse. The time for the hashes was
 all that slowed the asking down: with them known, the node took 615 batches of
@@ -4178,3 +4182,9 @@ Tested (`crates/sc-net/tests/once.rs`):
 `fork_while_syncing` failed once on GitHub's Windows runner. The test compared
 the two sides after the new node had met both, and by then the new node may have
 brought the first one over already. The test allows for that now.
+
+`a_node_on_another_chain_is_dropped_after_the_handshake` failed there once too.
+The dropped node dials again every tick or so, and is connected for about 2 ms
+each time. The test looked once, and could meet such a moment. It now waits for
+the drop, but not as long as the handshake's deadline, which would hide a node
+that isn't dropped.

@@ -199,13 +199,18 @@ fn a_node_on_another_chain_is_dropped_after_the_handshake() {
     // Neither counts the other as a peer on its network at any moment, even
     // while they are connected: a miner waits for such a peer.
     let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(2) {
+    while start.elapsed() < Duration::from_secs(1) {
         assert_eq!(net.call(0, |node| node.network_peers()), 0);
         assert_eq!(net.call(other, |node| node.network_peers()), 0);
         std::thread::sleep(Duration::from_millis(10));
     }
-    let peers = net.call(0, |node| node.connected_peers());
-    assert!(!peers.contains(&other_id));
+    // It dials again and again, and is connected for a moment each time. The
+    // wait ends before the handshake's deadline of 30 ticks, which would drop
+    // it too.
+    wait_until(1, "the other node is dropped", || {
+        !net.call(0, |node| node.connected_peers())
+            .contains(&other_id)
+    });
 }
 
 #[test]
