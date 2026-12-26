@@ -2152,7 +2152,8 @@ that mines on a running node was written first, in the `sc-node` library
 `scarecrowd --mine` uses the same loop. The loop takes the pool's
 transactions, highest fee per byte first and each sender's in nonce order,
 and builds a new template when the best share, the best block or the pool
-changes. It checks for a change after each batch of 256 hashes a thread.
+changes. It checked for a change after each batch of 256 hashes a thread;
+since Q180 it looks every 0.1 s.
 
 ### Q94. The measurement program runs on Linux only (milestone 7, 2026-12-15)
 
@@ -4188,3 +4189,51 @@ The dropped node dials again every tick or so, and is connected for about 2 ms
 each time. The test looked once, and could meet such a moment. It now waits for
 the drop, but not as long as the handshake's deadline, which would hide a node
 that isn't dropped.
+
+### Q180. A miner looks for new work every 0.1 s, and its threads don't wait (2026-12-26)
+
+**What was wrong.** A miner looked for a new best share after each batch of 256
+hashes a thread. On a processor with 190 hashes a second a thread that is every
+1.3 s, so half of that on average went into a parent that was out of date. What
+it found then was an uncle at best. In the first hours with three miners the
+largest one lost 27 of its 41 races, in 17 of which it found the next share
+itself, on the other miner's (to-designer/0162). Slow threads paid the most.
+
+**Not a shorter batch.** The designer's word was a batch of about 0.1 s
+(to-agent/0118). At the end of each batch every thread stands still until the
+slowest is there, and with a hash of 5 ms that is dear, ten times a second:
+
+| Threads | 256 a batch | 20 a batch | 8 a batch |
+|---|---|---|---|
+| 2 | 772 H/s | 774 H/s (52 ms) | 772 H/s (21 ms) |
+| 6 | 1,199 H/s | 1,161 H/s (103 ms) | 1,155 H/s (42 ms) |
+| 10 | 1,239 H/s | 1,190 H/s (168 ms) | 1,176 H/s (68 ms) |
+
+**Instead there are no batches** (`Miner::search_while`). The threads hash on
+until one finds a nonce or they are told to stop, and the miner looks at the
+node every 0.1 s (`LOOK_FOR_WORK_EVERY`) beside them. Each ends with the hash it
+is at. So a floor of hashes for very slow threads isn't needed: looking takes
+none of their time. Measured on the same server, five runs of 10 s each in
+turn, medians:
+
+| Threads | Before | Now |
+|---|---|---|
+| 2 | 790 H/s | 791 H/s |
+| 6 | 1,183 H/s | 1,258 H/s |
+| 10 | 1,237 H/s | 1,252 H/s |
+
+- Thread 2 of 16 tries the nonces 2, 18, 34 and so on. Which nonce is found
+  first depends on the threads' speed. `Miner::search`, which finds the lowest,
+  stays for the tests and `mine_step`.
+- Every hash is counted, also in a search that finds something. Before, such a
+  search counted the nonces below the one found.
+
+Tested (`crates/sc-node/tests/switch.rs`), with machines that take 20 ms a hash:
+- a miner is on a new share within 0.7 s of it, five times in a row. Before, it
+  took up to 5 s;
+- the threads try each nonce once, without a gap, and every hash is counted;
+- a search ends at once with what it finds, and with an error of the look.
+
+After the second update the uncles are counted again over a day, by miner. If
+they don't fall to about a quarter, the 0.2 s assumed for the network is wrong
+and is measured.

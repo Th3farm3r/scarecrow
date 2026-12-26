@@ -3,8 +3,8 @@
 //! [`run`] takes a template from the node, searches nonces with RandomX in
 //! fast mode on threads of its own, and hands what it finds to the node,
 //! which checks it like anything else and sends it to peers. It builds a new
-//! template whenever the node's best share, best block or pool changes, and
-//! between batches of hashes it checks whether one did.
+//! template whenever the node's best share, best block or pool changes. It
+//! looks for a change every [`LOOK_FOR_WORK_EVERY`] while the threads hash.
 //!
 //! The transactions in a template are the pool's, highest fee per byte
 //! first, each sender's in nonce order.
@@ -36,10 +36,9 @@ use sc_primitives::{Address, Hash256, Share};
 use crate::miner::{Miner, MinerError};
 use crate::mining_gate::{Change, Gate, Look, Waits};
 
-/// How many hashes each thread computes between checks for a new best
-/// share, best block or pool. In fast mode a batch takes a fraction of a
-/// second.
-pub const HASHES_PER_THREAD_PER_BATCH: u64 = 256;
+/// How often a miner looks for a new best share, best block or pool. What it
+/// finds after one of them changed is an uncle at best (DECISIONS.md, Q180).
+pub const LOOK_FOR_WORK_EVERY: Duration = Duration::from_millis(100);
 
 /// The span over which the hash rate is measured.
 pub const HASH_RATE_SPAN: Duration = Duration::from_secs(60);
@@ -321,6 +320,21 @@ pub fn run(
     stop: &AtomicBool,
     stats: &MiningStats,
 ) -> Result<(), MiningError> {
+    let miner = Miner::new(threads).map_err(MiningError::Miner)?;
+    run_with(node, address, miner, clock, alone, stop, stats)
+}
+
+/// [`run`] with a miner made before. Tests give it one with machines of their
+/// own.
+pub fn run_with(
+    node: &NodeClient,
+    address: Address,
+    mut miner: Miner,
+    clock: Arc<dyn Clock>,
+    alone: bool,
+    stop: &AtomicBool,
+    stats: &MiningStats,
+) -> Result<(), MiningError> {
     if !wallet_can_sign_for(&address) {
         return Err(MiningError::AddressCannotSign);
     }
@@ -328,8 +342,6 @@ pub fn run(
     // miner while it builds its dataset or hashes, and go back while the gate
     // holds it and when it ends.
     let running = Running::new(node);
-    let mut miner = Miner::new(threads).map_err(MiningError::Miner)?;
-    let batch = HASHES_PER_THREAD_PER_BATCH * threads as u64;
     if !wait_for_start(clock.as_ref(), first_share_counts_at(), stop, stats, |_| {
         // The dataset for the genesis's key, which the first shares use.
         let template = node
@@ -392,59 +404,54 @@ pub fn run(
         };
 
         // Search this template until a share is found or it is out of date.
-        let mut first_nonce = 0u64;
-        loop {
+        miner
+            .prepare(&randomx_key)
+            .map_err(|error| MiningError::Miner(MinerError::Randomx(error)))?;
+        let searched = miner.search_while(&block.share_header, LOOK_FOR_WORK_EVERY, |hashes| {
+            stats.add_hashes(hashes);
             if stop.load(Ordering::Relaxed) {
-                return Ok(());
+                return Ok(false);
             }
-            let found = miner
-                .search(&randomx_key, &block.share_header, first_nonce, batch)
-                .map_err(|error| MiningError::Miner(MinerError::Randomx(error)))?;
-            if let Some(found) = found {
-                stats.add_hashes(found.hashes);
-                block.share_header.nonce = found.nonce;
-                let is_block = meets_difficulty(&found.pow_hash, block.candidate.block_difficulty);
-                let result = if is_block {
-                    let block = block.clone();
-                    node.call(move |node| node.submit_block(block))
-                } else {
-                    let share = Share {
-                        header: block.share_header.clone(),
-                        candidate: block.candidate.clone(),
-                    };
-                    node.call(move |node| node.submit_share(share))
-                }
-                .ok_or(MiningError::NodeStopped)?;
-                match result {
-                    Ok(id) if is_block => {
-                        stats.blocks.fetch_add(1, Ordering::Relaxed);
-                        tracing::info!(%id, height = block.candidate.height, "mined a block");
-                    }
-                    Ok(_) => {
-                        stats.shares.fetch_add(1, Ordering::Relaxed);
-                    }
-                    // The node moved on while the search ran.
-                    Err(error) => tracing::warn!("a mined share was not taken: {error}"),
-                }
-                // Wait until the node has taken it, so the next template
-                // builds on it.
-                let id = sc_crypto::share_id(&block.share_header);
-                for _ in 0..200 {
-                    let held = node
-                        .call(move |node| node.chain().shares().contains(&id))
-                        .ok_or(MiningError::NodeStopped)?;
-                    if held {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                break;
-            }
-            stats.add_hashes(batch);
-            first_nonce = first_nonce.saturating_add(batch);
             let seen = see(node)?;
-            if seen.basis != basis || watch.look(clock.as_ref(), &seen, stats).is_err() {
-                break;
+            Ok(seen.basis == basis && watch.look(clock.as_ref(), &seen, stats).is_ok())
+        })?;
+        stats.add_hashes(searched.hashes);
+        if let Some((nonce, pow_hash)) = searched.found {
+            block.share_header.nonce = nonce;
+            let is_block = meets_difficulty(&pow_hash, block.candidate.block_difficulty);
+            let result = if is_block {
+                let block = block.clone();
+                node.call(move |node| node.submit_block(block))
+            } else {
+                let share = Share {
+                    header: block.share_header.clone(),
+                    candidate: block.candidate.clone(),
+                };
+                node.call(move |node| node.submit_share(share))
+            }
+            .ok_or(MiningError::NodeStopped)?;
+            match result {
+                Ok(id) if is_block => {
+                    stats.blocks.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(%id, height = block.candidate.height, "mined a block");
+                }
+                Ok(_) => {
+                    stats.shares.fetch_add(1, Ordering::Relaxed);
+                }
+                // The node moved on while the search ran.
+                Err(error) => tracing::warn!("a mined share was not taken: {error}"),
+            }
+            // Wait until the node has taken it, so the next template
+            // builds on it.
+            let id = sc_crypto::share_id(&block.share_header);
+            for _ in 0..200 {
+                let held = node
+                    .call(move |node| node.chain().shares().contains(&id))
+                    .ok_or(MiningError::NodeStopped)?;
+                if held {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
     }
