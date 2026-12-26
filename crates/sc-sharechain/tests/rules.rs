@@ -6,7 +6,8 @@
 mod common;
 
 use common::{
-    BLOCK_DIFFICULTY, KEY, KNOWN_BLOCK_HEIGHT, START, World, id_of, known_block, miner, seal,
+    BLOCK_DIFFICULTY, KEY, KNOWN_BLOCK_HEIGHT, START, World, candidate, id_of, known_block, miner,
+    seal,
 };
 use sc_primitives::constants::{CHAIN_ID_MAINNET, CHAIN_ID_TESTNET};
 use sc_primitives::{Hash256, Share, Uncles};
@@ -190,7 +191,9 @@ fn the_candidate_must_name_the_newest_block_on_its_share_chain() {
 
     // A child of the plain share that names the block before is refused
     // before its hash (Q149).
-    let older = world.child_of(&plain, miner(2), START + 40);
+    let mut older = world.child_of(&plain, miner(2), START + 40);
+    older.candidate = candidate();
+    seal(&mut older);
     let hashes = world.pow.hashes;
     assert_eq!(
         world.check(&older).map(|_| ()),

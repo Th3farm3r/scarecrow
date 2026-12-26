@@ -29,14 +29,14 @@ use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{PendingSubscriptionSink, SubscriptionMessage};
 use sc_chain::emission::block_rewards;
 use sc_chain::lock_schedule::{bucket_day, maturity_height};
-use sc_chain::payout::divide_miner_pool;
+use sc_chain::payout::{Payouts, divide_miner_pool};
 use sc_chain::{Chain, StoredBlock};
 use sc_crypto::{decode_address, encode_address, transaction_id};
 use sc_net::{Node, NodeClient, NodeEvent};
 use sc_primitives::constants::PAYOUT_WINDOW_SHARES;
 use sc_primitives::{Address, Hash256, Network, Share, Transaction};
 use sc_sharechain::StoredShare;
-use sc_sharechain::weights::{miner_weights, payout_window_weights};
+use sc_sharechain::weights::{WeightError, miner_weights, payout_window_weights};
 use sc_sharechain::window::share_difficulty_after;
 use serde::Serialize;
 use serde_json::Value;
@@ -240,6 +240,9 @@ pub struct PayoutsView {
     pub fees: Amount,
     /// What the treasury receives, unlocked.
     pub treasury: Amount,
+    /// What nobody receives: a fifth of each uncle across a lost block in the
+    /// window. The reward and the fees hold it.
+    pub burned: Amount,
     /// The height at which the miners' payouts unlock.
     pub unlocks_at_height: u64,
     /// Each miner's payout, locked, in address order.
@@ -305,8 +308,10 @@ pub struct ShareWindowView {
     /// The share the window ends at: the best share, which the next block
     /// builds on.
     pub ends_at: Tip,
-    /// The sum of the weights.
+    /// The sum of the weights, what is burned included.
     pub total_weight: String,
+    /// The weight whose part of the pool nobody receives.
+    pub burned_weight: String,
     /// The next block's miner pool before fees, in wisps.
     pub next_block_miner_pool: Amount,
     /// The miners, in address order.
@@ -594,8 +599,8 @@ fn block_payouts(chain: &Chain, stored: &StoredBlock) -> Option<PayoutsView> {
             total.checked_add(transaction.body.fee)
         })?;
     let rewards = block_rewards(stored.height(), fees);
-    let miners = if stored.height() == 0 {
-        Vec::new()
+    let payouts = if stored.height() == 0 {
+        Payouts::default()
     } else {
         let weights = payout_window_weights(chain.shares(), &block.share_header).ok()?;
         divide_miner_pool(rewards.miner_pool, &weights, block.share_header.miner).ok()?
@@ -604,8 +609,10 @@ fn block_payouts(chain: &Chain, stored: &StoredBlock) -> Option<PayoutsView> {
         reward: Amount(rewards.reward),
         fees: Amount(fees),
         treasury: Amount(rewards.treasury),
+        burned: Amount(payouts.burned),
         unlocks_at_height: maturity_height(bucket_day(stored.height())),
-        miners: miners
+        miners: payouts
+            .miners
             .into_iter()
             .map(|(address, amount)| Payout {
                 address: encode_address(chain.network(), &address),
@@ -746,8 +753,10 @@ pub fn account(node: &Node, address: Address) -> AccountView {
 struct WindowPayouts {
     /// That block's miner pool before fees.
     pool: u64,
-    /// The sum of the weights.
+    /// The sum of the weights, what is burned included.
     total: u128,
+    /// The weight whose part of the pool nobody receives.
+    burned: u128,
     /// Each miner, its weight and its share of the pool, in address order.
     rows: Vec<(Address, u128, u64)>,
 }
@@ -760,37 +769,48 @@ fn window_payouts(chain: &Chain) -> Result<WindowPayouts, ErrorObjectOwned> {
         .map_err(|error| ErrorObjectOwned::owned(-32603, error.to_string(), None::<()>))?;
     let next_height = chain.best_block().height().saturating_add(1);
     let pool = block_rewards(next_height, 0).miner_pool;
-    let total: u128 = weights.values().sum();
+    let total = weights.total().ok_or_else(|| {
+        ErrorObjectOwned::owned(-32603, WeightError::WeightOverflows.to_string(), None::<()>)
+    })?;
     // Dust and an empty window go to the block's miner; no one in
     // particular here, so the treasury address stands in and is left out.
     let payouts = divide_miner_pool(pool, &weights, sc_crypto::treasury_address())
         .map_err(|error| ErrorObjectOwned::owned(-32603, error.to_string(), None::<()>))?;
     let rows = weights
+        .miners
         .iter()
         .map(|(miner, weight)| {
             let paid = payouts
+                .miners
                 .iter()
                 .find(|(address, _)| address == miner)
                 .map_or(0, |(_, amount)| *amount);
             (*miner, *weight, paid)
         })
         .collect();
-    Ok(WindowPayouts { pool, total, rows })
+    Ok(WindowPayouts {
+        pool,
+        total,
+        burned: weights.burned,
+        rows,
+    })
 }
 
 /// `get_share_window`.
 pub fn share_window(node: &Node) -> Result<ShareWindowView, ErrorObjectOwned> {
     let chain = node.chain();
-    let WindowPayouts { pool, total, rows } = window_payouts(chain)?;
+    let window = window_payouts(chain)?;
     let best = chain.best_share();
     Ok(ShareWindowView {
         ends_at: Tip {
             height: best.height(),
             id: best.id().to_string(),
         },
-        total_weight: total.to_string(),
-        next_block_miner_pool: Amount(pool),
-        miners: rows
+        total_weight: window.total.to_string(),
+        burned_weight: window.burned.to_string(),
+        next_block_miner_pool: Amount(window.pool),
+        miners: window
+            .rows
             .into_iter()
             .map(|(address, weight, payout)| WindowMiner {
                 address: encode_address(chain.network(), &address),

@@ -130,12 +130,12 @@ pub fn apply_transaction(
 /// Why the rewards of a block could not be credited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RewardError {
-    /// The payouts do not add up to the miner pool, so crediting them would
-    /// make or destroy coins.
+    /// The payouts and what is burned do not add up to the miner pool, so
+    /// crediting them would make or destroy coins.
     PayoutsDoNotSumToMinerPool {
         /// The miner pool of the block.
         miner_pool: Wisps,
-        /// The sum of the payouts offered.
+        /// The sum of the payouts offered and what is to be burned.
         payouts: u128,
     },
     /// Crediting would break the state.
@@ -159,6 +159,16 @@ impl fmt::Display for RewardError {
 
 impl std::error::Error for RewardError {}
 
+/// Step 3 of a block with nothing to burn: see [`credit_rewards_and_burn`].
+pub fn credit_rewards(
+    state: &mut State,
+    height: u64,
+    total_fees: Wisps,
+    payouts: &[(Address, Wisps)],
+) -> Result<(), RewardError> {
+    credit_rewards_and_burn(state, height, total_fees, payouts, 0)
+}
+
 /// Step 3 of a block: credits the block's rewards.
 ///
 /// `total_fees` is the sum of the fees [`apply_transaction`] returned for the
@@ -168,19 +178,22 @@ impl std::error::Error for RewardError {}
 /// is involved.
 ///
 /// The caller divides the miner pool among the miners of the payout window,
-/// which is milestone 4. The payouts must add up to the miner pool exactly,
-/// so this step can neither make nor destroy coins.
+/// which is milestone 4. The payouts and what is burned must add up to the
+/// miner pool exactly, so this step can neither make nor destroy coins but
+/// those.
 ///
 /// A state error may leave the state partly written, so block validation
 /// applies a block to a copy of the state.
-pub fn credit_rewards(
+pub fn credit_rewards_and_burn(
     state: &mut State,
     height: u64,
     total_fees: Wisps,
     payouts: &[(Address, Wisps)],
+    burned: Wisps,
 ) -> Result<(), RewardError> {
     let rewards = block_rewards(height, total_fees);
-    let payout_sum: u128 = payouts.iter().map(|&(_, wisps)| u128::from(wisps)).sum();
+    let paid: u128 = payouts.iter().map(|&(_, wisps)| u128::from(wisps)).sum();
+    let payout_sum = paid + u128::from(burned);
     if payout_sum != u128::from(rewards.miner_pool) {
         return Err(RewardError::PayoutsDoNotSumToMinerPool {
             miner_pool: rewards.miner_pool,

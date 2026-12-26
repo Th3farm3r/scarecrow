@@ -165,7 +165,8 @@ pub fn precheck_share(
     let header = &share.header;
     let candidate = &share.candidate;
 
-    rules::version_is_known(header)?;
+    let heights = store.rule_heights();
+    rules::version_is_of_its_height(header, heights)?;
     rules::chain_id_matches(header, network)?;
 
     // Rule 1: the parent.
@@ -191,9 +192,14 @@ pub fn precheck_share(
     // Rule 4: the uncles.
     let uncles = rules::uncles_are_known(store, header)?;
     rules::uncles_are_not_repeated(header)?;
-    rules::uncle_heights_are_in_range(header, &uncles)?;
+    let max_depth = heights.max_uncle_depth(header.share_height);
+    rules::uncle_heights_are_in_range(header, &uncles, max_depth)?;
     rules::uncles_are_not_ancestors(store, header, &uncles)?;
-    rules::uncle_parents_are_ancestors(store, header, &uncles)?;
+    if heights.has_deep_uncles(header.share_height) {
+        rules::uncle_branches_lost_to_a_block(store, header, parent, &uncles)?;
+    } else {
+        rules::uncle_parents_are_ancestors(store, header, &uncles)?;
+    }
     rules::uncles_are_not_already_included(store, header, &uncles)?;
 
     // Each uncle adds its full difficulty to the chain.

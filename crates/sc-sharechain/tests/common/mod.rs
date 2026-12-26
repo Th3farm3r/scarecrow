@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use fake_pow::FakePow;
 use sc_crypto::{block_candidate_id, share_id};
 use sc_primitives::constants::{CHAIN_ID_TESTNET, SHARE_VERSION};
-use sc_primitives::{Address, BlockCandidate, Hash256, Network, Share, ShareHeader, Uncles};
+use sc_primitives::{
+    Address, BlockCandidate, Hash256, Network, RuleHeights, Share, ShareHeader, Uncles,
+};
 use sc_sharechain::window::share_difficulty_after;
 use sc_sharechain::{CheckedShare, KnownBlocks, PrevBlock, ShareError, ShareStore, check_share};
 
@@ -50,9 +52,14 @@ pub fn miner(number: u8) -> Address {
 /// A candidate on the known block. Its roots are not checked by any share
 /// rule.
 pub fn candidate() -> BlockCandidate {
+    candidate_on(known_block(), KNOWN_BLOCK_HEIGHT)
+}
+
+/// A candidate on a block at a height.
+pub fn candidate_on(prev_block: Hash256, height: u64) -> BlockCandidate {
     BlockCandidate {
-        height: KNOWN_BLOCK_HEIGHT + 1,
-        prev_block: known_block(),
+        height: height + 1,
+        prev_block,
         tx_root: Hash256([0x71; 32]),
         state_root: Hash256([0x57; 32]),
         block_difficulty: BLOCK_DIFFICULTY,
@@ -103,6 +110,11 @@ pub struct World {
 
 impl World {
     pub fn new() -> World {
+        World::with_rule_heights(RuleHeights::default())
+    }
+
+    /// A world whose rules change at the given heights.
+    pub fn with_rule_heights(heights: RuleHeights) -> World {
         let mut blocks = BTreeMap::new();
         blocks.insert(
             known_block(),
@@ -113,7 +125,7 @@ impl World {
             },
         );
         World {
-            store: ShareStore::new(genesis()),
+            store: ShareStore::new(genesis(), heights),
             blocks: Blocks(blocks),
             pow: FakePow::new(),
             now: START + 100_000_000,
@@ -141,12 +153,19 @@ impl World {
     ) -> Share {
         let parent = self.store.get(parent).expect("the parent is in the store");
         let share_difficulty = share_difficulty_after(&self.store, parent).unwrap();
-        let candidate = candidate();
+        // On the newest block of its chain, or on the known one if a test has
+        // not told the world of that block.
+        let on = parent.newest_block();
+        let candidate = match self.blocks.0.get(on) {
+            Some(block) => candidate_on(*on, block.height),
+            None => candidate(),
+        };
+        let share_height = parent.height() + 1;
         Share {
             header: ShareHeader {
-                version: SHARE_VERSION,
+                version: self.store.rule_heights().share_version(share_height),
                 chain_id: CHAIN_ID_TESTNET,
-                share_height: parent.height() + 1,
+                share_height,
                 prev_share: *parent.id(),
                 uncles: Uncles::new(uncles).expect("at most three uncles"),
                 miner,
@@ -196,6 +215,26 @@ impl World {
             ids.push(tip);
         }
         ids
+    }
+
+    /// Makes a share a block: its hash meets the block difficulty.
+    pub fn make_block(share: &mut Share) {
+        share.header.nonce = u64::try_from(BLOCK_DIFFICULTY).unwrap();
+    }
+
+    /// Adds a valid share that is a block, which later shares build on.
+    pub fn add_block(&mut self, share: &Share) -> Hash256 {
+        let id = self.add(share);
+        assert!(self.store.get(&id).unwrap().is_block_by_work());
+        self.blocks.0.insert(
+            id,
+            PrevBlock {
+                height: share.candidate.height,
+                next_block_difficulty: BLOCK_DIFFICULTY,
+                randomx_key: KEY,
+            },
+        );
+        id
     }
 
     /// Adds a valid child of `parent` that includes the given uncles.

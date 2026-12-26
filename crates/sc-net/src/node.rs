@@ -54,12 +54,14 @@ use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, Transport, allow_block_list, connection_limits,
     identity, noise, tcp, yamux,
 };
-use sc_chain::{BlockError, Chain, ChainError, NativeRuntime, StorageError};
+use sc_chain::{BlockError, Chain, ChainError, NativeRuntime, Storage, StorageError};
 use sc_crypto::{sha3_256, share_id};
 use sc_primitives::constants::{
     DEFAULT_P2P_PORT, GENESIS_TIMESTAMP, TIMESTAMP_FUTURE_LIMIT_SECS, TRANSACTION_VERSION,
 };
-use sc_primitives::{Block, BlockCandidate, Hash256, Network, Share, ShareHeader, Transaction};
+use sc_primitives::{
+    Block, BlockCandidate, Hash256, Network, RuleHeights, Share, ShareHeader, Transaction,
+};
 use sc_sharechain::{ComputedPow, KnownBlocks, PowJob, ShareError};
 use tokio::sync::mpsc;
 
@@ -68,7 +70,8 @@ use crate::clock::Clock;
 use crate::codec::Codec;
 use crate::headers::{
     HeaderError, HeaderJob, SideHeaders, check_headers_on, check_newer_headers,
-    header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer, locator, lowest_fork,
+    header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer, is_outdated, locator,
+    lowest_fork,
 };
 use crate::lead::Lead;
 use crate::peers::{
@@ -198,6 +201,9 @@ pub struct Config {
     pub tick: Duration,
     /// How many worker threads check proof of work.
     pub pow_workers: usize,
+    /// The heights from which the rules change: the network's own. Tests set
+    /// others.
+    pub rule_heights: RuleHeights,
     /// How many check, in all, while the node catches up and its miner is
     /// off: the ones beyond `pow_workers` run at a lower priority.
     pub catch_up_workers: usize,
@@ -220,6 +226,7 @@ impl Config {
             max_inbound: 64,
             tick: Duration::from_secs(1),
             pow_workers: default_workers(),
+            rule_heights: Network::Testnet.rule_heights(),
             catch_up_workers: catch_up_workers(),
         }
     }
@@ -558,7 +565,20 @@ struct SideFork {
 struct HeavierFork {
     /// Its blocks, and the one they build on.
     blocks: BTreeSet<Hash256>,
+    /// What its shares and blocks lack, and what that lacks in turn: the
+    /// branches of its uncles, which build on none of its blocks (Q177).
+    needed: BTreeSet<Hash256>,
     work: u128,
+}
+
+impl HeavierFork {
+    /// Whether the fork has or needs a share or block with this ID, whose
+    /// candidate builds on the block `on`.
+    fn has(&self, id: &Hash256, on: &Hash256) -> bool {
+        [&self.blocks, &self.needed]
+            .iter()
+            .any(|of_it| of_it.contains(id) || of_it.contains(on))
+    }
 }
 
 /// How many shares and blocks of deep forks a node remembers having left
@@ -1641,8 +1661,10 @@ impl Node {
             return Ok(Outcome::Known);
         }
         // Rules this node does not know: it can neither take the item nor
-        // blame its sender (Q170).
-        if is_newer(item.header()) {
+        // blame its sender (Q170). The same goes for the rules from before a
+        // change: their sender doesn't know yet that they changed, and a ban
+        // would keep it from the blocks that tell it (Q177).
+        if self.is_of_other_rules(item.header()) {
             return Ok(Outcome::Ignored);
         }
         if source.unsolicited() {
@@ -1717,6 +1739,13 @@ impl Node {
         Ok(Outcome::Checking)
     }
 
+    /// Whether a header follows newer rules than this node knows, or the ones
+    /// from before a change below its height.
+    fn is_of_other_rules(&self, header: &ShareHeader) -> bool {
+        let heights = self.chain.rule_heights();
+        is_newer(header, heights) || is_outdated(header, heights)
+    }
+
     /// Whether a share or block belongs to a fork that leaves the best chain
     /// more than [`DEEP_FORK_BLOCKS`] below the best block, and whose
     /// headers don't hold more work. Such a fork is followed by its headers
@@ -1732,7 +1761,7 @@ impl Node {
     ) -> bool {
         let on = &candidate.prev_block;
         if let Some(fork) = &self.heavier
-            && (fork.blocks.contains(id) || fork.blocks.contains(on))
+            && fork.has(id, on)
         {
             return false;
         }
@@ -1930,6 +1959,12 @@ impl Node {
                     let for_sync = matches!(source, Source::Sync { .. });
                     let shares = self.shares_to_ask(&item);
                     self.fetch(missing, shares, peer, for_sync);
+                }
+                let on = item.candidate().prev_block;
+                if let Some(fork) = &mut self.heavier
+                    && fork.has(&item.id(), &on)
+                {
+                    fork.needed.extend([missing.id(), on]);
                 }
                 self.keep_waiting(item, source, missing.id());
                 false
@@ -2230,7 +2265,13 @@ impl Node {
             match item {
                 // A block of rules this node does not know may hold what it
                 // cannot read. Its header says so (Q170).
-                Err(_) if starts_with_a_newer_header(&message.data, self.network) => {
+                Err(_)
+                    if starts_with_a_newer_header(
+                        &message.data,
+                        self.network,
+                        self.chain.rule_heights(),
+                    ) =>
+                {
                     Some(MessageAcceptance::Ignore)
                 }
                 Err(_) => {
@@ -2573,12 +2614,14 @@ impl Node {
         // while, and the first answer that brings something new ends that
         // (Q148).
         if is_catch_up(&pending) {
+            let heights = self.chain.rule_heights();
             let brings_new = match &response {
                 Response::Headers(headers) => headers.iter().any(|share| {
                     let id = share_id(&share.header);
                     self.chain.blocks().get(&id).is_none()
+                        && !is_outdated(&share.header, heights)
                         // Of newer rules, what it can still hold (Q170).
-                        && !(is_newer(&share.header)
+                        && !(is_newer(&share.header, heights)
                             && (!self.wants_newer()
                                 || self.newer.as_ref().is_some_and(|newer| newer.contains(&id))))
                         && !self
@@ -2588,13 +2631,14 @@ impl Node {
                 }),
                 Response::Blocks(blocks) => blocks.iter().any(|block| {
                     let id = share_id(&block.share_header);
-                    self.chain.blocks().get(&id).is_none()
+                    !self.is_of_other_rules(&block.share_header)
+                        && self.chain.blocks().get(&id).is_none()
                         && !self.is_on_a_deep_fork(&id, &block.share_header, &block.candidate)
                 }),
                 Response::Shares(shares) | Response::ShareChain(shares) => {
                     shares.iter().any(|share| {
                         let id = share_id(&share.header);
-                        !is_newer(&share.header)
+                        !self.is_of_other_rules(&share.header)
                             && !self.chain.shares().contains(&id)
                             && !self.is_on_a_deep_fork(&id, &share.header, &share.candidate)
                     })
@@ -2730,9 +2774,30 @@ impl Node {
     }
 
     fn on_headers(&mut self, peer: PeerId, mut headers: Vec<Share>) {
+        let heights = self.chain.rule_heights();
+        // The peer hasn't heard that the rules changed, and nothing it has
+        // above that height counts (Q177). If that is all it has to offer, it
+        // is left alone for a while.
+        if let Some(at) = headers
+            .iter()
+            .position(|share| is_outdated(&share.header, heights))
+        {
+            headers.truncate(at);
+            let is_here = |share: &Share| {
+                let id = share_id(&share.header);
+                self.chain.blocks().get(&id).is_some()
+            };
+            if headers.iter().all(is_here) {
+                self.no_help(peer);
+                return;
+            }
+        }
         // Headers of newer rules are looked at once this node has every
         // block before them (Q170).
-        if let Some(at) = headers.iter().position(|share| is_newer(&share.header)) {
+        if let Some(at) = headers
+            .iter()
+            .position(|share| is_newer(&share.header, heights))
+        {
             let newer = headers.split_off(at);
             if headers
                 .iter()
@@ -2788,7 +2853,7 @@ impl Node {
         }
         let run = headers
             .iter()
-            .take_while(|share| is_newer(&share.header))
+            .take_while(|share| is_newer(&share.header, self.chain.rule_heights()))
             .count();
         headers.truncate(run);
         // The first it lacks may build on any header it holds: a chain of
@@ -3016,6 +3081,7 @@ impl Node {
             blocks.insert(side.headers.start());
             self.heavier = Some(HeavierFork {
                 blocks,
+                needed: BTreeSet::new(),
                 work: side.headers.work(),
             });
             self.left_out.clear();
@@ -3906,9 +3972,10 @@ fn share_error_outcome(error: &ShareError) -> Outcome {
 /// Whether a block that does not decode begins with a header of rules newer
 /// than this node's. A block's header and candidate come first, laid out as
 /// in a share, and no change of the rules changes that (DECISIONS.md, Q170).
-fn starts_with_a_newer_header(mut data: &[u8], network: Network) -> bool {
-    <Share as borsh::BorshDeserialize>::deserialize(&mut data)
-        .is_ok_and(|share| is_newer(&share.header) && share.header.chain_id == network.chain_id())
+fn starts_with_a_newer_header(mut data: &[u8], network: Network, heights: RuleHeights) -> bool {
+    <Share as borsh::BorshDeserialize>::deserialize(&mut data).is_ok_and(|share| {
+        is_newer(&share.header, heights) && share.header.chain_id == network.chain_id()
+    })
 }
 
 /// The TCP port of an address, if it has one.
@@ -4061,10 +4128,19 @@ pub fn start(
             runtime.block_on(async move {
                 let (done, pow_done) = mpsc::unbounded_channel();
                 let setup = (|| {
-                    let chain = match &config.data_dir {
-                        Some(dir) => Chain::open(Box::new(NativeRuntime), dir)?,
-                        None => Chain::new(Box::new(NativeRuntime)),
+                    let storage = match &config.data_dir {
+                        Some(dir) => Storage::open(dir)?,
+                        None => Storage::in_memory()?,
                     };
+                    let runtime = Box::new(NativeRuntime);
+                    let chain = Chain::with_rule_heights(runtime, storage, config.rule_heights)?;
+                    if chain.taken_off() > 0 {
+                        tracing::warn!(
+                            blocks = chain.taken_off(),
+                            "the rules had changed before this version was started: \
+                             what the old ones added since is taken off"
+                        );
+                    }
                     let extra = config
                         .catch_up_workers
                         .saturating_sub(config.pow_workers.max(1));
@@ -4318,15 +4394,16 @@ mod tests {
                 bytes
             };
             let network = Network::Testnet;
-            let today = sc_primitives::constants::SHARE_VERSION;
+            let heights = network.rule_heights();
+            let today = heights.newest_share_version();
             let newer = bytes(today + 1, network.chain_id());
             assert!(sc_primitives::decode::<Block>(&newer).is_err());
-            assert!(starts_with_a_newer_header(&newer, network));
+            assert!(starts_with_a_newer_header(&newer, network, heights));
             let known = bytes(today, network.chain_id());
-            assert!(!starts_with_a_newer_header(&known, network));
+            assert!(!starts_with_a_newer_header(&known, network, heights));
             let elsewhere = bytes(today + 1, network.chain_id() + 1);
-            assert!(!starts_with_a_newer_header(&elsewhere, network));
-            assert!(!starts_with_a_newer_header(&newer[..40], network));
+            assert!(!starts_with_a_newer_header(&elsewhere, network, heights));
+            assert!(!starts_with_a_newer_header(&newer[..40], network, heights));
         }
 
         #[test]

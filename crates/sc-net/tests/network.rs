@@ -214,7 +214,9 @@ fn wrong_payout_block(node: &sc_net::Node, now: u64) -> sc_primitives::Block {
     release_matured_buckets(&mut state, height).unwrap();
     let weights = payout_window_weights(chain.shares(), &header).unwrap();
     let rewards = block_rewards(height, 0);
-    let mut payouts = divide_miner_pool(rewards.miner_pool, &weights, header.miner).unwrap();
+    let mut payouts = divide_miner_pool(rewards.miner_pool, &weights, header.miner)
+        .unwrap()
+        .miners;
     assert!(payouts.iter().any(|(miner, _)| *miner == *BOB));
     for (miner, wisps) in &mut payouts {
         if *miner == *BOB {

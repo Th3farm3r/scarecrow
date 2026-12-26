@@ -5,17 +5,26 @@
 
 use sc_crypto::block_candidate_id;
 use sc_pow::meets_difficulty;
-use sc_primitives::constants::{MAX_UNCLE_DEPTH, SHARE_VERSION, TIMESTAMP_FUTURE_LIMIT_SECS};
-use sc_primitives::{BlockCandidate, Hash256, Network, ShareHeader};
+use sc_primitives::constants::TIMESTAMP_FUTURE_LIMIT_SECS;
+use sc_primitives::{BlockCandidate, Hash256, Network, RuleHeights, ShareHeader};
 
 use crate::check::PrevBlock;
 use crate::error::ShareError;
 use crate::store::{ShareStore, StoredShare};
+use crate::uncles::{is_beside, lost_to_a_block};
 
-/// Rule: the header's version is 1. An unknown version is rejected, not
-/// ignored.
-pub fn version_is_known(header: &ShareHeader) -> Result<(), ShareError> {
-    if header.version != SHARE_VERSION {
+/// Rule: the header's version is the one of its height. An unknown version
+/// is rejected, not ignored, and so is an old one once the rules have
+/// changed: the old chain breaks no new rule, and could win nodes back
+/// (DECISIONS.md, Q170).
+pub fn version_is_of_its_height(
+    header: &ShareHeader,
+    heights: RuleHeights,
+) -> Result<(), ShareError> {
+    if heights.is_old_version(header.version, header.share_height) {
+        return Err(ShareError::OldVersion(header.version));
+    }
+    if header.version != heights.share_version(header.share_height) {
         return Err(ShareError::UnknownVersion(header.version));
     }
     Ok(())
@@ -189,14 +198,16 @@ pub fn uncles_are_not_repeated(header: &ShareHeader) -> Result<(), ShareError> {
 }
 
 /// Share rule 4, third part: an uncle of a share at height n has height
-/// n-1, n-2 or n-3.
+/// n-1, n-2 or n-3, or down to n-36 once uncles across a lost block count
+/// (Q177): `max_depth` says how far.
 pub fn uncle_heights_are_in_range(
     header: &ShareHeader,
     uncles: &[&StoredShare],
+    max_depth: u64,
 ) -> Result<(), ShareError> {
     for uncle in uncles {
         let depth = header.share_height.checked_sub(uncle.height());
-        if !matches!(depth, Some(depth) if (1..=MAX_UNCLE_DEPTH).contains(&depth)) {
+        if !matches!(depth, Some(depth) if (1..=max_depth).contains(&depth)) {
             return Err(ShareError::UncleHeightOutOfRange {
                 uncle_height: uncle.height(),
                 share_height: header.share_height,
@@ -231,6 +242,25 @@ pub fn uncle_parents_are_ancestors(
     for uncle in uncles {
         if !store.is_on_chain_of(&uncle.header().prev_share, &header.prev_share) {
             return Err(ShareError::UncleParentNotAnAncestor(*uncle.id()));
+        }
+    }
+    Ok(())
+}
+
+/// Share rule 4, fifth part, once uncles across a lost block count (Q177):
+/// each uncle is one that the first rules allow, or its branch lost to a
+/// block. Then the chain of `parent`, the share's parent, has a block above
+/// the point where the branch left it. The branch leaves it at most 360
+/// shares below the share, so that every node has it or can get it.
+pub fn uncle_branches_lost_to_a_block(
+    store: &ShareStore,
+    header: &ShareHeader,
+    parent: &StoredShare,
+    uncles: &[&StoredShare],
+) -> Result<(), ShareError> {
+    for uncle in uncles {
+        if !is_beside(store, uncle, parent, header.share_height) {
+            lost_to_a_block(store, uncle, parent)?;
         }
     }
     Ok(())

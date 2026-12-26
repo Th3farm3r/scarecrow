@@ -35,8 +35,20 @@ pub const RPC_COOKIE_FILE: &str = "rpc-cookie";
 
 /// The only transaction version phase 1 accepts.
 pub const TRANSACTION_VERSION: u8 = 1;
-/// The only share header version phase 1 accepts.
+/// The share header version of the first rules.
 pub const SHARE_VERSION: u8 = 1;
+/// The version of shares that may list uncles across a lost block.
+pub const SHARE_VERSION_DEEP_UNCLES: u8 = 2;
+
+// --- Rules at a height ----------------------------------------------------
+
+/// The share height from which the test network's shares may list uncles
+/// across a lost block (DECISIONS.md, Q177), or `None` while it has none. It
+/// is set when the release is built: at least 48 hours of shares after the
+/// planned release time, rounded up to a multiple of 1,000.
+pub const DEEP_UNCLES_FROM_TESTNET: Option<u64> = None;
+/// The same on the main network. It stays unset until it is decided.
+pub const DEEP_UNCLES_FROM_MAINNET: Option<u64> = None;
 
 // --- Genesis ------------------------------------------------------------
 
@@ -84,6 +96,12 @@ pub const PAYOUT_WINDOW_SHARES: u64 = 2_160;
 pub const MAX_UNCLES: usize = 3;
 /// An uncle of a share at height n has a height from n-1 down to n minus this.
 pub const MAX_UNCLE_DEPTH: u64 = 3;
+/// The same for shares that may list uncles across a lost block.
+pub const MAX_UNCLE_DEPTH_DEEP: u64 = 36;
+/// The branch of an uncle across a lost block leaves the chain at most this
+/// many shares below the share that lists it. This is about an hour, and
+/// always fewer blocks than a node follows a fork for (Q159, Q177).
+pub const MAX_UNCLE_BRANCH: u64 = 360;
 /// Percentage of an uncle's difficulty credited to the uncle's own miner.
 pub const UNCLE_WEIGHT_PERCENT: u128 = 80;
 /// Percentage of an uncle's difficulty credited to the miner that included it.

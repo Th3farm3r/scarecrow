@@ -1,7 +1,8 @@
 //! Share pruning.
 //!
-//! Shares on the best share chain, and their uncles, are kept for good.
-//! Every other share is pruned once it is older than 7 days.
+//! Shares on the best share chain are kept for good, and so is what they
+//! rest on: their uncles, the branches that lead to those, and the uncles of
+//! these in turn. Every other share is pruned once it is older than 7 days.
 //!
 //! "Older" is measured against the timestamp of the best block, not the
 //! node's clock, so pruning reads no clock. A share leaves the store only
@@ -12,7 +13,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sc_primitives::Hash256;
-use sc_primitives::constants::MAX_UNCLE_DEPTH;
 
 use crate::store::{ShareStore, StoredShare};
 
@@ -60,11 +60,16 @@ impl Retention {
     /// Decides on every undecided share with a timestamp before `cutoff`.
     ///
     /// Such a share is kept for good if it is on the share chain that ends
-    /// at `best_share`, or is an uncle of a share on it. Otherwise it is
-    /// removed, unless it has a child that stays, or a share that stays lists
-    /// it as an uncle: then it waits for a later pass. A share that stays
-    /// keeps its uncles, because a payout window that holds it counts them
-    /// (DECISIONS.md, Q150).
+    /// at `best_share`, is an uncle of a share on it, or if a share kept for
+    /// good is its child or lists it as an uncle. An uncle across a lost
+    /// block has a branch of its own below it, and a node that syncs later
+    /// needs all of that to check the share that lists it (DECISIONS.md,
+    /// Q177).
+    ///
+    /// Otherwise it is removed, unless it has a child that stays, or a share
+    /// that stays lists it as an uncle: then it waits for a later pass. A
+    /// share that stays keeps its uncles, because a payout window that holds
+    /// it counts them (Q150).
     pub fn plan(&self, store: &ShareStore, best_share: &Hash256, cutoff: u64) -> PrunePlan {
         let candidates: Vec<&StoredShare> = self
             .unsettled
@@ -77,10 +82,13 @@ impl Retention {
         };
 
         // The best chain beside the candidates, and the uncles its shares
-        // list. An uncle is 1 to 3 below the share that lists it, so no share
-        // higher than that says anything about a candidate, and the 7 days
-        // of shares above them need no visit (DECISIONS.md, Q171).
-        let above = highest.saturating_add(MAX_UNCLE_DEPTH);
+        // list. A share that lists a candidate is a few shares above it, and
+        // one that lists that share a few more. Nothing further up says
+        // anything about a candidate, and the 7 days of shares there need no
+        // visit (Q171).
+        let reach = |height: u64| store.rule_heights().max_lister_distance(height);
+        let above = highest.saturating_add(reach(highest));
+        let above = above.saturating_add(reach(above));
         let from = on_best_chain_at_or_above(store, best_share, above);
         let mut kept_for_good: BTreeSet<Hash256> = BTreeSet::new();
         for share in store
@@ -92,7 +100,8 @@ impl Retention {
         }
 
         let mut plan = PrunePlan::default();
-        // Highest first, so that a share's children are decided before it.
+        // Highest first, so that a share's children, and the shares that
+        // list it, are decided before it.
         let mut by_height: BTreeMap<u64, Vec<&StoredShare>> = BTreeMap::new();
         for share in candidates {
             by_height.entry(share.height()).or_default().push(share);
@@ -100,32 +109,48 @@ impl Retention {
         let mut removed: BTreeSet<Hash256> = BTreeSet::new();
         for shares in by_height.values().rev() {
             for share in shares {
-                if kept_for_good.contains(share.id()) {
-                    plan.keep.push(*share.id());
-                    continue;
-                }
-                let every_child_goes = store
-                    .children_of(share.id())
-                    .iter()
-                    .all(|child| removed.contains(child));
-                // A share that lists it as an uncle is 1 to 3 higher, so it
-                // was decided first.
-                let every_lister_goes = (1..=MAX_UNCLE_DEPTH)
+                let listers = (1..=reach(share.height()))
                     .filter_map(|depth| share.height().checked_add(depth))
                     .flat_map(|height| store.ids_at_height(height))
                     .filter(|id| {
                         store
                             .get(id)
                             .is_some_and(|other| other.header().uncles.ids().contains(share.id()))
+                    });
+                let rest_on_it: Vec<&Hash256> = store
+                    .children_of(share.id())
+                    .iter()
+                    .chain(listers)
+                    .collect();
+                // A share decided in an earlier pass and still here is kept
+                // for good.
+                let is_settled = |id: &Hash256| {
+                    store.get(id).is_some_and(|other| {
+                        !self.unsettled.contains(&(other.header().timestamp, *id))
                     })
-                    .all(|lister| removed.contains(lister));
-                if every_child_goes && every_lister_goes {
+                };
+                if kept_for_good.contains(share.id())
+                    || rest_on_it
+                        .iter()
+                        .any(|id| kept_for_good.contains(*id) || is_settled(id))
+                {
+                    kept_for_good.insert(*share.id());
+                    plan.keep.push(*share.id());
+                } else if rest_on_it.iter().all(|id| removed.contains(*id)) {
                     removed.insert(*share.id());
                     plan.remove.push(*share.id());
                 }
             }
         }
         plan
+    }
+
+    /// Whether a share is kept for good by the passes so far, or by `plan`.
+    pub fn is_kept(&self, share: &StoredShare, plan: &PrunePlan) -> bool {
+        plan.keep.contains(share.id())
+            || !self
+                .unsettled
+                .contains(&(share.header().timestamp, *share.id()))
     }
 
     /// Carries out a plan on the store and on this record of undecided

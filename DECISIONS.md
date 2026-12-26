@@ -4009,3 +4009,117 @@ Tested:
   with 11: it switches, shares and all.
 - A fork that leaves 720 blocks below the best block is not deep, and one that
   leaves 721 below is.
+
+### Q177. Uncles across a lost block, from a height on (2026-12-26)
+
+**The problem.** An uncle's parent had to be on the chain of the share that
+lists it, 1 to 3 below. When a block is lost to another one, only the first
+share of its branch meets that, so the work of all later ones is gone. Whoever
+holds blocks back can erase the others' work that way, and gains by it: in a
+simulation of this network, from 11% of the hash rate on, if half of the miners
+hear the attacker first.
+
+**The rule** (to-agent/0113 and 0114), from the share height
+`deep_uncles` on:
+
+1. **The share version is 2** (Q170). Below the height it is 1, and nothing
+   changes there.
+2. **A share may list an uncle up to 36 below** (`MAX_UNCLE_DEPTH_DEEP`), if
+   today's rule allows it, or if its branch lost to a block: the chain of the
+   share has a block above the point where the uncle's branch leaves it. The
+   uncle is known, no ancestor, and not listed already, as before. A share still
+   lists 3 at most.
+3. **An uncle that the first rules allow pays as before:** 80% of its work to
+   its miner and 20% to who lists it. One that only the new rule allows pays its
+   miner 80%, and the rest is burned. Its weight counts in the window's total and
+   is nobody's, so those coins never come into being.
+4. **It adds its whole work to the chain,** like every uncle.
+5. **A node lists them by default.** There is no option to turn that off.
+
+`DEEP_UNCLES_FROM_TESTNET` is `None` until the release with this rule is built:
+then at least 48 hours of shares after the planned release, rounded up to a
+multiple of 1,000. `DEEP_UNCLES_FROM_MAINNET` stays `None` until it is decided.
+
+**Why 36,** and why the fifth is burned (simulation, 20 runs of 30 days for each
+case, half of the miners hear the attacker first):
+
+| | First rules | 36, a fifth to the lister | 36, burned |
+|---|---|---|---|
+| Holding blocks until rivals come close pays from | 11% | 21% | 28% |
+| Holding each block for 30 to 120 seconds pays from | under 10% | 11% | never |
+| Honest work lost to a holder of 25% | 23.9% | 1.3% | 1.5% |
+| Honest work lost with no attacker, messages of 5 s | 19% | 0.7% | 0.7% |
+
+The attacker's own won races make such uncles, and it collected the fifth for
+listing them. Split over the window instead, that fifth would give it a part
+again. The price: under such an attack about 4% of the rewards are burned, and
+an attacker of 25% who accepts to lose 1.4% of its own pay takes 4.7% from the
+others. With no attacker, 0.07% is burned. As a part of what is paid out, an
+attacker's part grows with the burning, and in points of all rewards, which is
+what its costs stand against, it does not.
+
+**What the rule needs beyond its own words.** The first two are part of it:
+
+- **A branch leaves the chain at most 360 shares below the lister**
+  (`MAX_UNCLE_BRANCH`), about an hour. Without a limit, a share of a cheap fork
+  from long ago could be an uncle. Some nodes would have it, and others would
+  not: they don't take such forks (Q176), or have pruned them. They could never
+  check the share that lists it, and the network would split. 360 shares are
+  always fewer than the 720 blocks for which a fork is followed. In the
+  simulation, with up to 40% of the hash rate, no uncle's branch left the chain
+  more than 161 shares below in 39 of 42 runs, and one attack went further in
+  each of the other three. With the limit, every run up to 30% ends the same to
+  the last share. It also bounds the walk that the check needs.
+- **The old version is refused without blame.** Whoever hasn't updated goes on
+  with version 1 and knows no better. A ban would keep that node from the
+  blocks that tell it that it is outdated. So such shares, blocks and headers
+  are passed over (`ShareError::OldVersion`, `is_outdated`), a peer with nothing
+  else to offer rests as in Q148, and a node that is updated doesn't wait for
+  it, though its chain may have more work.
+- **A node that is updated late takes its old blocks off.** Stored blocks
+  aren't checked again, so it would have stayed on the old chain for good. When
+  the chain loads, shares and blocks whose version isn't the one of their height
+  are deleted, after the state is moved back to the best block that is left.
+- **A kept uncle keeps its branch and its blocks** (`Retention::plan`,
+  `plan_block_pruning`). To check an uncle, a node needs the shares below it
+  down to the chain, and the body of the lost block it builds on. Side blocks
+  were deleted after 7 days (Q159), so a node that syncs later could not have
+  passed the first share that lists such an uncle. Now what a share kept for
+  good rests on is kept for good too. Without that, those shares would also have
+  stayed undecided for ever, and each pass of pruning would have become as slow
+  as before Q171.
+- **A deep heavier fork brings its uncles** (Q176). Their branches are on none
+  of its blocks, so they were left out as shares of a deep fork, and the switch
+  stopped there. What its shares and blocks lack counts as part of it
+  (`HeavierFork::needed`).
+
+**To see it:** `get_block` has `burned` in its payouts, and `get_share_window`
+and the window at a height have `burned_weight`. Both count in the totals.
+
+Tested:
+- Random forks around the height, against the rule written in its own words:
+  which lists are valid, what a node lists by itself, and who is paid.
+- By hand: 36 and 37 below; 3 below, where only the new rule allows it; a branch
+  that leaves 360 and 361 below; one that lost to no block; and the versions on
+  both sides of the height.
+- Pruning against a look at the whole chain, with depth 36 and the height
+  between.
+- A node that syncs two weeks later; an old node beside two updated ones; a node
+  updated 791 blocks late; and a deep heavier fork with 40 lost blocks.
+
+Measured with `crates/sc-net/tests/replay.rs`, which builds a chain again under
+the rules asked for, on 4 workers and with the time of a real hash for each
+check. The made-up chain has 1,200 blocks, and every fourth of them beats a
+branch of three shares, far more than any network should see:
+
+| | The test network's chain, 16,283 shares: before / with the rule | The made-up chain: before / with the rule |
+|---|---|---|
+| First sync | 78.8 / 79.7 s | 64.8 / 79.2 s |
+| A pass of pruning | 7 / 69 µs, at most 30 / 184 | 7 / 66 µs, at most 34 / 148 |
+| On disk | 10.5 / 10.6 MB | 7.3 / 10.8 MB |
+| Memory for the chain | the same | the same |
+| Of the shares off the chain, pruned | none there | 500 of 600 / 4 of 600 |
+
+The test network's chain has no forks yet, so there the rule only looks. On the
+made-up one a node fetches 600 shares and 300 blocks more, most of them one by
+one.

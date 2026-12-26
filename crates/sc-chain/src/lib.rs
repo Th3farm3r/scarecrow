@@ -42,7 +42,7 @@ pub mod transition;
 pub use block_index::{BlockIndex, StoredBlock};
 pub use block_rules::{BlockError, apply_block};
 pub use chain::{Chain, ChainError};
-pub use payout::{PayoutError, divide_miner_pool};
+pub use payout::{PayoutError, Payouts, divide_miner_pool};
 pub use runtime::{NativeRuntime, Runtime};
 /// Why the runtime rejects a transfer, for the transaction pool's checks.
 pub use sc_runtime::Rejection;
@@ -51,6 +51,6 @@ pub use state_diff::StateDiff;
 pub use storage::{Storage, StorageError};
 pub use template::{Template, TemplateError, build_template};
 pub use transition::{
-    RewardError, TransactionError, apply_transaction, credit_rewards, host_settings,
-    release_matured_buckets,
+    RewardError, TransactionError, apply_transaction, credit_rewards, credit_rewards_and_burn,
+    host_settings, release_matured_buckets,
 };
