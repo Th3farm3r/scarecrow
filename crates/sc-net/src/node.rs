@@ -68,7 +68,7 @@ use crate::clock::Clock;
 use crate::codec::Codec;
 use crate::headers::{
     HeaderError, HeaderJob, SideHeaders, check_headers_on, check_newer_headers,
-    header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer, locator,
+    header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer, locator, lowest_fork,
 };
 use crate::lead::Lead;
 use crate::peers::{
@@ -312,6 +312,8 @@ pub struct NodeStats {
     /// headers with nothing new while it claimed more blocks, or let a
     /// request run out.
     pub no_help: u64,
+    /// Shares and blocks of deep forks with less work, not taken (Q176).
+    pub left_out: u64,
     /// Deep forks with less work dropped when they grew too long (Q159).
     pub side_forks_dropped: u64,
 }
@@ -550,6 +552,20 @@ struct SideFork {
     asked_last: usize,
 }
 
+/// A deep fork whose headers hold more work than the best chain: its blocks
+/// and shares are taken (Q176).
+#[derive(Debug)]
+struct HeavierFork {
+    /// Its blocks, and the one they build on.
+    blocks: BTreeSet<Hash256>,
+    work: u128,
+}
+
+/// How many shares and blocks of deep forks a node remembers having left
+/// out, and after how many ticks it forgets them all (Q176).
+const MAX_LEFT_OUT: usize = 16_384;
+const LEFT_OUT_TICKS: u64 = 600;
+
 /// The most blocks of a side fork asked for at once, once it holds more
 /// work than the best chain (Q159).
 const SIDE_BLOCKS_AT_ONCE: usize = 64;
@@ -637,6 +653,12 @@ pub struct Node {
     sync_blocks: BTreeSet<Hash256>,
     /// The headers of a deep fork with less work (Q159).
     side: Option<SideFork>,
+    /// The deep fork whose blocks are being fetched, until the best chain
+    /// holds as much work.
+    heavier: Option<HeavierFork>,
+    /// Shares and blocks of deep forks that were not taken, so that what
+    /// builds on them is not asked for down to the fork again (Q176).
+    left_out: BTreeSet<Hash256>,
     /// The checked headers of blocks whose rules this node does not know
     /// (Q170).
     newer: Option<SideHeaders>,
@@ -832,6 +854,8 @@ impl Node {
             headers_from: None,
             share_chain_from: None,
             sync_blocks: BTreeSet::new(),
+            heavier: None,
+            left_out: BTreeSet::new(),
             side: None,
             newer: None,
             lead: Lead::default(),
@@ -1629,6 +1653,13 @@ impl Node {
             }
         }
 
+        if !matches!(source, Source::Local)
+            && self.is_on_a_deep_fork(&id, item.header(), item.candidate())
+        {
+            self.leave_out(id);
+            return Ok(Outcome::Dropped);
+        }
+
         let job = match item {
             Item::Share(share) => self.chain.precheck_share(share, now),
             Item::Block(block) => match self.chain.precheck_block(block, now) {
@@ -1684,6 +1715,49 @@ impl Node {
             },
         );
         Ok(Outcome::Checking)
+    }
+
+    /// Whether a share or block belongs to a fork that leaves the best chain
+    /// more than [`DEEP_FORK_BLOCKS`] below the best block, and whose
+    /// headers don't hold more work. Such a fork is followed by its headers
+    /// alone (Q159), so its shares are not taken either: they would bring
+    /// its blocks with them (Q176).
+    ///
+    /// [`DEEP_FORK_BLOCKS`]: crate::headers::DEEP_FORK_BLOCKS
+    fn is_on_a_deep_fork(
+        &self,
+        id: &Hash256,
+        header: &ShareHeader,
+        candidate: &BlockCandidate,
+    ) -> bool {
+        let on = &candidate.prev_block;
+        if let Some(fork) = &self.heavier
+            && (fork.blocks.contains(id) || fork.blocks.contains(on))
+        {
+            return false;
+        }
+        if self.left_out.contains(id) || self.left_out.contains(&header.prev_share) {
+            return true;
+        }
+        if self.chain.blocks().get(on).is_some() {
+            return is_deep_fork(&self.chain, on);
+        }
+        // Its block is unknown, but the fork leaves below it.
+        candidate.height <= lowest_fork(&self.chain)
+    }
+
+    /// Remembers an item of a deep fork, and takes out what waits for it:
+    /// that belongs to the fork as well.
+    fn leave_out(&mut self, id: Hash256) {
+        let mut queue = vec![id];
+        while let Some(id) = queue.pop() {
+            self.stats.left_out += 1;
+            if self.left_out.len() < MAX_LEFT_OUT {
+                self.left_out.insert(id);
+            }
+            let above = self.waiting.take_lacking(&id);
+            queue.extend(above.iter().map(|entry| entry.item.id()));
+        }
     }
 
     /// Sends a job to the workers.
@@ -2513,15 +2587,16 @@ impl Node {
                             .is_some_and(|side| side.headers.contains(&id))
                 }),
                 Response::Blocks(blocks) => blocks.iter().any(|block| {
-                    self.chain
-                        .blocks()
-                        .get(&share_id(&block.share_header))
-                        .is_none()
+                    let id = share_id(&block.share_header);
+                    self.chain.blocks().get(&id).is_none()
+                        && !self.is_on_a_deep_fork(&id, &block.share_header, &block.candidate)
                 }),
                 Response::Shares(shares) | Response::ShareChain(shares) => {
                     shares.iter().any(|share| {
+                        let id = share_id(&share.header);
                         !is_newer(&share.header)
-                            && !self.chain.shares().contains(&share_id(&share.header))
+                            && !self.chain.shares().contains(&id)
+                            && !self.is_on_a_deep_fork(&id, &share.header, &share.candidate)
                     })
                 }
                 _ => false,
@@ -2926,13 +3001,44 @@ impl Node {
             return false;
         };
         if side.headers.work() <= self.chain.best_block().cumulative_difficulty() {
+            // Once all its blocks are here, it is no side fork any more.
+            if self.chain.blocks().get(&side.headers.tip()).is_none() {
+                self.side = Some(side);
+            }
+            return false;
+        }
+        if self
+            .heavier
+            .as_ref()
+            .is_none_or(|fork| !fork.blocks.contains(&side.headers.tip()))
+        {
+            let mut blocks: BTreeSet<Hash256> = side.headers.ids().iter().copied().collect();
+            blocks.insert(side.headers.start());
+            self.heavier = Some(HeavierFork {
+                blocks,
+                work: side.headers.work(),
+            });
+            self.left_out.clear();
+        }
+        // The blocks asked for last may be here and wait for the shares
+        // between them. Until those have come, nothing more is asked for, and
+        // the peer has done its part (Q176).
+        let last = &side.headers.ids()[side.asked_last..side.asked];
+        let is_here = |id: &Hash256| self.chain.blocks().get(id).is_some();
+        if last.iter().any(|id| {
+            !is_here(id)
+                && (self.waiting.contains(id)
+                    || self.in_check.contains(id)
+                    || self.requested.contains(id))
+        }) {
             self.side = Some(side);
             return false;
         }
-        // A peer that sent none of the blocks asked for last has not
-        // helped, and the fork is dropped.
-        let last = &side.headers.ids()[side.asked_last..side.asked];
-        if !last.is_empty() && !last.iter().any(|id| self.chain.blocks().get(id).is_some()) {
+        // A peer that sent none of them has not helped, and the fork is
+        // dropped. So it is once all were asked for and nothing more comes,
+        // though the best chain is not on it: a block was left out, or broke
+        // a rule.
+        if (!last.is_empty() && !last.iter().any(is_here)) || side.asked == side.headers.len() {
             self.no_help(side.peer);
             return false;
         }
@@ -2959,9 +3065,7 @@ impl Node {
             side.asked += chunk.len();
             asked = true;
         }
-        if side.asked < side.headers.len() {
-            self.side = Some(side);
-        }
+        self.side = Some(side);
         asked
     }
 
@@ -3429,6 +3533,14 @@ impl Node {
             .remove_stale(UNASKED_WAIT_TICKS, |entry| unasked(&entry.source));
         self.waiting
             .remove_stale(ASKED_WAIT_TICKS, |entry| !unasked(&entry.source));
+
+        if self.ticks.is_multiple_of(LEFT_OUT_TICKS) {
+            self.left_out.clear();
+        }
+        let work = self.chain.best_block().cumulative_difficulty();
+        if self.heavier.as_ref().is_some_and(|fork| fork.work <= work) {
+            self.heavier = None;
+        }
 
         let waiting = &self.waiting;
         self.ahead_after.retain(|_, shares| {

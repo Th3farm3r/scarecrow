@@ -296,9 +296,26 @@ pub fn fork_height(chain: &Chain, base: &Hash256) -> Option<u64> {
 
 /// Whether a fork that builds on `base` leaves the best chain more than
 /// [`DEEP_FORK_BLOCKS`] below the best block.
+///
+/// It looks at the two chains [`DEEP_FORK_BLOCKS`] below the best block and
+/// no further down, so it costs the same for a base of any age (Q176).
 pub fn is_deep_fork(chain: &Chain, base: &Hash256) -> bool {
-    fork_height(chain, base)
-        .is_some_and(|fork| chain.best_block().height().saturating_sub(fork) > DEEP_FORK_BLOCKS)
+    let lowest = lowest_fork(chain);
+    let blocks = chain.blocks();
+    let at_lowest = |id: &Hash256| {
+        blocks
+            .ancestor_at_height(id, lowest)
+            .map(|block| *block.id())
+    };
+    blocks
+        .get(base)
+        .is_some_and(|_| at_lowest(base) != at_lowest(chain.best_block().id()))
+}
+
+/// The lowest height at which a fork may leave the best chain and not be a
+/// deep one.
+pub fn lowest_fork(chain: &Chain) -> u64 {
+    chain.best_block().height().saturating_sub(DEEP_FORK_BLOCKS)
 }
 
 /// The checked headers of a deep fork with less work than the best chain:

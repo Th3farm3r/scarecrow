@@ -4,11 +4,13 @@
 mod common;
 
 use common::fake_pow::FakePow;
-use common::{ALICE, Net};
+use common::{ALICE, BOB, Net};
+use sc_crypto::{block_candidate_id, share_id};
 use sc_net::headers::{
-    HeaderError, check_headers, check_headers_before_pow, headers_after, locator,
+    HeaderError, check_headers, check_headers_before_pow, fork_height, headers_after, is_deep_fork,
+    locator,
 };
-use sc_primitives::Share;
+use sc_primitives::{Block, Share};
 
 /// A network of two nodes that never connect: node 0 mines `blocks`
 /// blocks, and node 1 stays at the genesis block.
@@ -133,4 +135,50 @@ fn the_checks_before_the_proof_of_work_compute_no_hash_and_give_one_job_a_header
     assert!(net.call(1, move |node| {
         check_headers_before_pow(node.chain(), &weak).is_ok()
     }));
+}
+
+/// A fork is deep if it leaves the best chain more than 720 blocks below
+/// the best block, whether it is asked for the block where it leaves or for
+/// one on it (DECISIONS.md, Q159, Q176).
+#[test]
+fn a_fork_is_deep_from_721_blocks_below_the_best_block_on() {
+    use sc_chain::template::{candidate_on, share_header_on};
+    use sc_chain::{Chain, NativeRuntime};
+    let dir = std::env::temp_dir().join(format!("scarecrow-test-deep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = common::build_chain_in(&dir, *ALICE, 730);
+    let mut chain = Chain::open(Box::new(NativeRuntime), &dir).unwrap();
+    let best = *chain.best_block().id();
+    let mut pow = FakePow::new();
+    for height in 7..=13 {
+        let base = *chain
+            .blocks()
+            .ancestor_at_height(&best, height)
+            .unwrap()
+            .id();
+        let (parent, share) = (chain.blocks().get(&base), chain.shares().get(&base));
+        let mut share_header = share_header_on(&chain, share.unwrap(), *BOB, now).unwrap();
+        let candidate = candidate_on(&chain, parent.unwrap(), &share_header, &[]).unwrap();
+        share_header.block_commitment = block_candidate_id(&candidate);
+        let quality = candidate
+            .block_difficulty
+            .max(share_header.share_difficulty);
+        share_header.nonce = u64::try_from(quality).unwrap();
+        let side = share_id(&share_header);
+        let block = Block {
+            share_header,
+            candidate,
+            transactions: Vec::new(),
+        };
+        chain.add_block(&block, now, &mut pow).unwrap();
+        assert_eq!(*chain.best_block().id(), best);
+        let deep = 730 - height > 720;
+        for id in [base, side] {
+            assert_eq!(is_deep_fork(&chain, &id), deep, "leaves at {height}");
+            assert_eq!(fork_height(&chain, &id), Some(height));
+        }
+    }
+    drop(chain);
+    let _ = std::fs::remove_dir_all(&dir);
 }

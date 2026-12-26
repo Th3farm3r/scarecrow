@@ -3955,3 +3955,57 @@ longest. It only makes a restart no better a moment for them than any other.
 **A ban by hand,** and lifting one, are on disk when the call returns. They
 were written with the peer list, every 10 seconds, so a stop soon after lost
 them, as a test of rc.4 showed. The node's own bans are still written with the peer list.
+
+### Q176. A deep fork: its shares wait like its blocks, and the node does switch once it is heavier (2026-12-26)
+
+Two faults in what Q159 says about a fork that leaves the best chain more than
+720 blocks below the best block. Both are in 0.1.0.
+
+**1. A lighter deep fork was fetched after all, by way of its shares.** A node
+asks its peers for their newest shares every 5 seconds. Shares of a fork lack
+their parents and blocks, and each was asked for in turn, down to where the
+fork leaves. A peer that stated a cheap fork of 2,100 blocks from genesis as it
+was, claiming nothing false, had all of it fetched, hashed and kept. The test of
+Q159 met this only when its peer's claim came late, and failed then.
+
+- **What it is now:** a share or block of such a fork isn't taken, whoever sends
+  it, while the fork's headers don't hold more work. If its block isn't known,
+  the block's height tells: a fork leaves below its own blocks.
+- **What waits for it goes too,** and the node remembers up to 16,384 IDs it
+  left out (`MAX_LEFT_OUT`), so that the next newest share of that fork isn't
+  followed down again. It forgets them every 600 ticks (10 minutes), and when a
+  deep fork turns out heavier.
+- **Nobody is blamed.** An honest node on a lighter fork states it too. Such an
+  answer brings nothing new, so the peer rests as in Q148.
+- `NodeStats::left_out` counts them.
+
+**2. A node on the lighter side of a deep fork didn't switch, if plain shares
+lie between the blocks, as they do on a real chain.** It asked for 64 blocks of
+the heavier fork. They came, and waited for the shares between them. The next
+look, a moment later, found none of the 64 added, took that for a peer that
+sent nothing, and dropped the fork. In the test it stopped after 122 of 900
+blocks and stayed on the lighter chain. Two halves of a network apart for more
+than a day would not have come together again. The tests of Q159 have chains of
+blocks only.
+
+- **What it is now:** blocks that are asked for, being checked or waiting count
+  as on their way. The next 64 are asked for once those are added.
+- **The fork is dropped** if none of the last blocks came, or if all were asked
+  for, nothing is on its way, and the best chain still isn't on it.
+- While they are fetched, the blocks of the heavier fork and the shares on them
+  are taken, though they are deep (`HeavierFork`).
+
+`is_deep_fork` now looks at both chains 720 blocks below the best block, not
+for the block where they meet. The answer is the same, and a base from long ago
+costs no more than a new one.
+
+Tested:
+- A node with 2,000 blocks beside a peer that states a cheap fork of 2,100 from
+  genesis: none of its blocks or shares are taken, and the node sends fewer than
+  100 requests in 100 ticks. The first 128 shares of the fork, each with its
+  parent, are left out without a hash. Before, all 2,100 were kept after about
+  2,000 requests.
+- A node on a chain of 900 blocks with 12 shares before each meets a heavier one
+  with 11: it switches, shares and all.
+- A fork that leaves 720 blocks below the best block is not deep, and one that
+  leaves 721 below is.

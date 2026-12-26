@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{ALICE, BOB, Net, local_config, wait_until};
-use sc_net::Multiaddr;
 use sc_net::protocol::{Request, Response};
+use sc_net::{Multiaddr, PeerId};
 use sc_primitives::{Hash256, Share};
 
 /// A cheap fork of `cheap` blocks two minutes apart, so that its difficulty
@@ -219,6 +219,99 @@ fn a_lighter_fork_from_genesis_is_not_fetched() {
     assert!(received > 2_100 * 200, "{received} bytes received");
     let now_held = net.call(node, |node| node.chain().blocks().len());
     assert_eq!(now_held, held, "blocks of the fork fetched and kept");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The same fork, from a peer that claims nothing false: it states its
+/// lighter chain as it is. A node asks its peers for their newest shares,
+/// and each of those asked for its parent and its block, down to where the
+/// fork leaves. So all of it was fetched and kept, past the rule for the
+/// headers (DECISIONS.md, Q176).
+#[test]
+fn a_lighter_fork_from_genesis_is_not_fetched_by_way_of_its_shares() {
+    let (base, end) = two_chains("cheap-fork-shares", 2_100);
+    let mut net = Net::start_at(0, common::TestClock::at(end));
+    let node = node_on(&mut net, &base, "honest", "node", Vec::new());
+    let held = net.call(node, |node| {
+        (node.chain().blocks().len(), node.chain().shares().len())
+    });
+    // A rogue that never switches to the node's chain: it asks for nothing.
+    let seeds = vec![net.address_of(node)];
+    let rogue = node_on(&mut net, &base, "cheap", "rogue", seeds);
+    answer_with_own_fork(&net, rogue);
+    let fork_tip = net.best_share(rogue);
+    let fork: Vec<Share> = net.call(rogue, move |node| {
+        let genesis = *node.chain().shares().genesis_id();
+        let mut fork: Vec<Share> = node
+            .chain()
+            .shares()
+            .chain_from(&fork_tip)
+            .take_while(|share| *share.id() != genesis)
+            .map(|share| share.share().clone())
+            .collect();
+        fork.reverse();
+        fork
+    });
+    net.wait_fully_connected(&[node, rogue]);
+    // A tick is 100 ms here, so this is 100 of them, and the newest shares
+    // are asked for every 5.
+    std::thread::sleep(Duration::from_secs(10));
+    let (blocks, shares, left_out, asked) = net.call(node, |node| {
+        let stats = node.stats();
+        (
+            node.chain().blocks().len(),
+            node.chain().shares().len(),
+            stats.left_out,
+            stats.catch_up_requests,
+        )
+    });
+    eprintln!("left out {left_out}, asked {asked}");
+    assert!(left_out > 0, "the node met the fork's shares");
+    assert_eq!(
+        (blocks, shares),
+        held,
+        "taken of the fork, asked for newest"
+    );
+    // Once down to the fork's limit, and then hardly any more.
+    assert!(asked < 100, "{asked} requests to catch up");
+
+    // From its start upwards, where each share has its parent.
+    let from = PeerId::random();
+    let (hashed, shares) = net.call(node, move |node| {
+        let before = node.stats().pow_checks;
+        node.take_share_chain_from(fork[..128].to_vec(), from)
+            .expect("taken");
+        (
+            node.stats().pow_checks - before,
+            node.chain().shares().len(),
+        )
+    });
+    assert_eq!((hashed, shares), (0, held.1), "taken from its start");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A deep fork that does hold more work is taken with the shares between
+/// its blocks.
+#[test]
+fn a_heavier_deep_fork_is_taken_with_its_shares() {
+    let base =
+        std::env::temp_dir().join(format!("scarecrow-test-deep-heavy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for chain in ["light", "heavy"] {
+        std::fs::create_dir_all(base.join(chain)).unwrap();
+    }
+    let light_end = common::build_chain_with_shares(&base.join("light"), *BOB, 900, 12);
+    let heavy_end = common::build_chain_with_shares(&base.join("heavy"), *ALICE, 900, 11);
+    let mut net = Net::start_at(0, common::TestClock::at(light_end.max(heavy_end)));
+    let heavy = node_on(&mut net, &base, "heavy", "seed", Vec::new());
+    let seeds = vec![net.address_of(heavy)];
+    let light = node_on(&mut net, &base, "light", "node", seeds);
+    assert!(work(&net, heavy) > work(&net, light));
+    assert_eq!(net.best_height(light), 900);
+    let tip = net.best_share(heavy);
+    wait_until(180, "the node takes the heavier fork", || {
+        net.best_share(light) == tip
+    });
     let _ = std::fs::remove_dir_all(&base);
 }
 
