@@ -3822,7 +3822,29 @@ not. It only stops mining, and only once it is left behind.
 **The stated difficulty has a floor:** half of what LWMA-1 gives after the
 same headers. Without one, headers that state a difficulty of 1 would cost
 nothing. A change that lowers the block difficulty by more than half, or
-changes the proof of work itself, is not seen by this version.
+changes the proof of work itself, doesn't count for the lead.
+
+**A change of the proof of work** (2026-12-26, to-agent/0118) is a case of its
+own. A node that doesn't know it hashes the new headers the old way, they miss
+their difficulty, and it can't tell them from headers without any work. Without
+more it would mine on alone and say nothing (to-designer/0163). So there is a
+hint (`Node::may_be_outdated`):
+- **It is on** while more than half of the peers the node dialed itself, and at
+  least two, offer blocks of a higher share version whose work it can't confirm
+  and claim more work than its own chain has. Peers that dialed in don't count:
+  anybody can do that.
+- **It goes away** once that is no longer so: the peers leave, offer blocks of
+  rules it knows or work it can confirm, or its own chain has more work than
+  they claim.
+- **It brings** a line in the log every 10 minutes, "Your peers may run newer
+  rules. Look for a new release.", and `maybe_outdated` in `get_info`. A node
+  that is outdated for sure says only that.
+- **It pauses nothing and blames nobody.** Such headers cost nothing to make,
+  so whoever runs most of the peers a node dialed can switch the hint on, and
+  nothing else.
+
+A header that this node refuses before its hash, because it states less than
+the floor, counts for the hint too.
 
 After a restart the times start from zero, so a node left behind mines again
 for up to two hours.

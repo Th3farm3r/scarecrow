@@ -352,12 +352,33 @@ impl Net {
     /// Makes node `index` answer as one that holds `headers`, blocks of
     /// newer rules, on top of the blocks it shares with the others.
     pub fn serve_newer(&self, index: usize, headers: Vec<Share>) {
+        self.serve_newer_claiming(index, headers, |node, block, share, _| {
+            node.claim_heights(block, share);
+        });
+    }
+
+    /// [`Net::serve_newer`] that claims just the work those blocks have.
+    pub fn serve_newer_honestly(&self, index: usize, headers: Vec<Share>) {
+        self.serve_newer_claiming(index, headers, Node::claim);
+    }
+
+    fn serve_newer_claiming(
+        &self,
+        index: usize,
+        headers: Vec<Share>,
+        claim: impl FnOnce(&mut Node, u64, u64, u128) + Send + 'static,
+    ) {
         let last = headers.last().unwrap();
         let (block, share) = (last.candidate.height, last.header.share_height + 1_000);
         let base = headers[0].candidate.prev_block;
         self.call(index, move |node| {
-            assert!(node.chain().blocks().get(&base).is_some());
-            node.claim_heights(block, share);
+            let work = node.chain().blocks().get(&base).unwrap();
+            let work = headers
+                .iter()
+                .fold(work.cumulative_difficulty(), |work, share| {
+                    work + share.candidate.block_difficulty
+                });
+            claim(node, block, share, work);
             // Its chain, oldest first: the blocks it shares, then `headers`.
             let blocks = node.chain().blocks();
             let mut chain: Vec<Share> = blocks

@@ -288,3 +288,106 @@ fn newer_blocks_count_only_beyond_the_nodes_own_work() {
     assert_eq!(net.best_height(0), 15);
     nobody_is_blamed(&net);
 }
+
+/// An old node that dialed `dialed` others, the first of which are asked to
+/// play newer ones, and the headers they'd give, whose work it can't confirm:
+/// so a change of the proof of work itself looks to it.
+fn beside(dialed: usize) -> (Net, usize, Vec<Share>) {
+    let mut net = Net::start(dialed);
+    for _ in 0..5 {
+        net.mine_block_now(0, *ALICE, BLOCK_GAP);
+    }
+    net.wait_agree(&(0..dialed).collect::<Vec<_>>(), 30);
+    let seeds = (0..dialed).map(|index| net.address_of(index)).collect();
+    let old = net.add_node_with(common::local_config(seeds));
+    net.wait_agree(&[0, old], 30);
+    wait_until(30, "it dialed them all", || {
+        net.call(old, |node| {
+            (node.connection_counts().0, node.network_peers())
+        }) == (dialed, dialed)
+    });
+    let headers = net.newer_headers(0, 5, 8);
+    let unworked = changed(&headers, |share| share.header.nonce /= 2);
+    (net, old, unworked)
+}
+
+fn hints(net: &Net, node: usize) -> bool {
+    net.call(node, |node| node.may_be_outdated())
+}
+
+/// Waits until `node` has looked at what `peers` peers give it.
+fn wait_for_looks(net: &Net, node: usize, peers: u64) {
+    wait_until(60, "it looked", || {
+        net.call(node, |node| node.stats().no_help) >= 2 * peers
+    });
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+#[test]
+fn most_dialed_peers_with_newer_work_it_cannot_confirm_are_a_hint_and_no_more() {
+    let (net, old, headers) = beside(4);
+    for peer in 0..2 {
+        net.serve_newer_honestly(peer, headers.clone());
+    }
+    wait_for_looks(&net, old, 2);
+    assert!(!hints(&net, old), "two of four");
+    net.serve_newer_honestly(2, headers);
+    wait_until(60, "three of four", || hints(&net, old));
+
+    // However long it lasts, it stays a hint: nothing pauses, and nobody is
+    // blamed.
+    net.pass_minutes(old, 180);
+    assert!(hints(&net, old));
+    let (outdated, behind, offences, bans, peers) = net.call(old, |node| {
+        let stats = node.stats();
+        (
+            node.is_outdated(),
+            node.is_left_behind(),
+            stats.offences,
+            stats.bans,
+            node.network_peers(),
+        )
+    });
+    assert_eq!(
+        (outdated, behind, offences, bans, peers),
+        (false, false, 0, 0, 4)
+    );
+
+    // It goes away once the node's own chain has more work than they claim.
+    let mut blocks = 0;
+    while hints(&net, old) {
+        net.mine_block_now(old, *CAROL, BLOCK_GAP);
+        blocks += 1;
+        assert!(blocks < 40, "the hint stays");
+    }
+    assert!((6..=10).contains(&blocks), "{blocks}");
+}
+
+#[test]
+fn the_hint_goes_away_when_the_peers_no_longer_give_such_blocks() {
+    let (net, old, headers) = beside(2);
+    for peer in 0..2 {
+        net.serve_newer(peer, headers.clone());
+    }
+    wait_until(60, "both", || hints(&net, old));
+    // One still claims as much, and has only blocks this node knows.
+    net.call(0, |node| {
+        node.answer_headers_with(Box::new(|_| Vec::new()));
+    });
+    wait_until(90, "the hint is gone", || !hints(&net, old));
+}
+
+/// Only peers that a node chose itself count: anybody can dial it.
+#[test]
+fn peers_that_dialed_in_give_no_hint_and_neither_does_a_single_one() {
+    let (mut net, old, headers) = beside(1);
+    let dialers: Vec<usize> = (0..3)
+        .map(|_| net.add_node_with(common::local_config(vec![net.address_of(old)])))
+        .collect();
+    net.wait_agree(&[old, dialers[0], dialers[1], dialers[2]], 30);
+    for peer in [0].into_iter().chain(dialers) {
+        net.serve_newer(peer, headers.clone());
+    }
+    wait_for_looks(&net, old, 4);
+    assert!(!hints(&net, old));
+}

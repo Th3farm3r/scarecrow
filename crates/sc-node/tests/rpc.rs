@@ -589,7 +589,10 @@ fn an_outdated_node_says_so_and_one_left_behind_does_not_mine() {
     });
     assert_eq!(served.ok("get_info", vec![])["outdated"], false);
     net.pass_minutes(0, 31);
-    assert_eq!(served.ok("get_info", vec![])["outdated"], true);
+    let info = served.ok("get_info", vec![]);
+    assert_eq!(info["outdated"], true);
+    // It knows for sure, so there is no hint.
+    assert_eq!(info["maybe_outdated"], false);
     net.pass_minutes(0, 90);
     // Switched on only now: before, it would have begun.
     served.ok("start_mining", vec![text(&net, &ALICE).into(), 2.into()]);

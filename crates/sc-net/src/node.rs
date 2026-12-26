@@ -106,6 +106,13 @@ const CLOCK_SAMPLES: usize = 20;
 pub const OUTDATED: &str = "The network has moved on to rules this version doesn't know. \
                             Get the newest release.";
 
+/// What a node says whose peers offer blocks of newer rules with work it can't
+/// confirm (DECISIONS.md, Q170). The wallet shows the same words.
+pub const MAYBE_OUTDATED: &str = "Your peers may run newer rules. Look for a new release.";
+
+/// How many of the peers a node dialed must offer such blocks, at least.
+const HINTING_PEERS: usize = 2;
+
 /// How long between two warnings that the node is outdated, in seconds.
 const OUTDATED_WARNING_EVERY: u64 = 600;
 
@@ -705,6 +712,8 @@ pub struct Node {
     lead: Lead,
     /// Whether this node said it is outdated, and when last.
     said_outdated: Option<u64>,
+    /// The same for [`MAYBE_OUTDATED`].
+    said_maybe: Option<u64>,
     clock_samples: VecDeque<bool>,
     last_clock_warning: Option<u64>,
     last_best_block: Hash256,
@@ -901,6 +910,7 @@ impl Node {
             newer: None,
             lead: Lead::default(),
             said_outdated: None,
+            said_maybe: None,
             clock_samples: VecDeque::new(),
             last_clock_warning: None,
             last_best_block,
@@ -1010,6 +1020,24 @@ impl Node {
     /// (DECISIONS.md, Q170). The node goes on taking what it can.
     pub fn is_outdated(&self) -> bool {
         self.lead.is_outdated()
+    }
+
+    /// Whether the peers may run newer rules, which this node can't tell for
+    /// sure: more than half of the peers it dialed itself, and at least two,
+    /// claim more work than it has, and what they offer are blocks of a higher
+    /// share version whose proof of work it can't confirm. A change of the
+    /// proof of work looks like this to it (DECISIONS.md, Q170). It is a hint
+    /// and pauses nothing: such headers cost nothing to make.
+    pub fn may_be_outdated(&self) -> bool {
+        let ours = self.chain.best_block().cumulative_difficulty();
+        let (mut dialed, mut hinting) = (0, 0);
+        for peer in self.peers.values().filter(|peer| peer.outbound) {
+            if let Some(handshake) = &peer.handshake {
+                dialed += 1;
+                hinting += usize::from(peer.unconfirmed && handshake.best_block_work > ours);
+            }
+        }
+        !self.is_outdated() && hinting >= HINTING_PEERS && 2 * hinting > dialed
     }
 
     /// Whether that chain is so far ahead, and has been for so long, that
@@ -1268,6 +1296,12 @@ impl Node {
         } else {
             u128::from(block) << 64
         };
+        self.claim(block, share, work);
+    }
+
+    /// Claims these heights and this work in handshakes. For tests.
+    #[doc(hidden)]
+    pub fn claim(&mut self, block: u64, share: u64, work: u128) {
         self.claimed = Some((block, share, work));
     }
 
@@ -2830,6 +2864,8 @@ impl Node {
                 self.on_newer_headers(peer, newer);
                 return;
             }
+        } else {
+            self.set_unconfirmed(peer, false);
         }
         let side = self
             .side
@@ -2925,8 +2961,20 @@ impl Node {
                 self.check_header_hashes(peer, jobs, new, false, true);
             }
             // The peer is left alone for a while, and no more.
-            Err(_) => self.no_help(peer),
+            Err(_) => {
+                self.set_unconfirmed(peer, true);
+                self.no_help(peer);
+            }
         }
+    }
+
+    /// Notes whether a peer offers blocks of newer rules whose work this node
+    /// can't confirm.
+    fn set_unconfirmed(&mut self, peer: PeerId, unconfirmed: bool) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.unconfirmed = unconfirmed;
+        }
+        self.watch_hint();
     }
 
     /// Every hash of a batch of newer headers is back. They count only if
@@ -2942,6 +2990,7 @@ impl Node {
                     header_pow_meets_block_difficulty(job, computed).is_ok()
                 })
             });
+        self.set_unconfirmed(entry.peer, !worked);
         let base = entry.headers[0].candidate.prev_block;
         let start = self
             .newer
@@ -2988,6 +3037,25 @@ impl Node {
             (false, Some(_)) => {
                 self.said_outdated = None;
                 tracing::info!("this node's own chain has caught up again: it is not outdated");
+            }
+            _ => {}
+        }
+    }
+
+    /// Says that the peers may run newer rules, again every
+    /// [`OUTDATED_WARNING_EVERY`] seconds, and when it no longer looks so.
+    fn watch_hint(&mut self) {
+        let now = self.clock.now();
+        match (self.may_be_outdated(), self.said_maybe) {
+            (true, said)
+                if said.is_none_or(|at| now >= at.saturating_add(OUTDATED_WARNING_EVERY)) =>
+            {
+                self.said_maybe = Some(now);
+                tracing::warn!("{MAYBE_OUTDATED}");
+            }
+            (false, Some(_)) => {
+                self.said_maybe = None;
+                tracing::info!("the peers no longer look as if they ran newer rules");
             }
             _ => {}
         }
@@ -3590,6 +3658,7 @@ impl Node {
         }
         self.open_extra_workers();
         self.watch_lead();
+        self.watch_hint();
         for peer in self.bans.expire(now) {
             self.swarm.behaviour_mut().blocked.unblock_peer(peer);
             self.peers_dirty = true;
