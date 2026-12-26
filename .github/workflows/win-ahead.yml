@@ -1,0 +1,36 @@
+name: Windows catch-up, hashed ahead
+on:
+  push:
+    branches: [try-win-ahead]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: windows-2025
+    timeout-minutes: 340
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install NASM
+        run: ci/install-nasm.sh
+      - name: Build both nodes
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          python measure/patch.py .
+          cargo build --release --locked -p sc-node
+          cp target/release/scarecrowd.exe "$RUNNER_TEMP/out/after.exe"
+          git checkout -q -f 1bb4c1f -- crates
+          python measure/patch.py .
+          touch crates/sc-net/src/*.rs
+          cargo build --release --locked -p sc-node
+          cp target/release/scarecrowd.exe "$RUNNER_TEMP/out/before.exe"
+          sha256sum "$RUNNER_TEMP"/out/*.exe
+      - name: Measure
+        run: python measure/ahead.py "$RUNNER_TEMP/out/before.exe" "$RUNNER_TEMP/out/after.exe"
