@@ -1,0 +1,38 @@
+name: Windows node of the first update, for PC2
+on:
+  push:
+    branches: [try-win-update]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install NASM
+        run: ci/install-nasm.sh
+      - name: Build the node
+        run: |
+          cargo build --release --locked -p sc-node
+          mkdir "$RUNNER_TEMP/out"
+          cp target/release/scarecrowd.exe measure/catch-up-check.ps1 "$RUNNER_TEMP/out/"
+          sha256sum "$RUNNER_TEMP/out/scarecrowd.exe"
+      - name: Try the check
+        shell: pwsh
+        run: |
+          cd "$env:RUNNER_TEMP\out"
+          powershell -ExecutionPolicy Bypass -File .\catch-up-check.ps1
+          Get-Content catch-up-result.txt
+      - name: Keep the node and the script
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: update-test
+          path: ${{ runner.temp }}/out
