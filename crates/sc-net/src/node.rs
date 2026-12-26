@@ -59,7 +59,7 @@ use sc_crypto::{sha3_256, share_id};
 use sc_primitives::constants::{
     DEFAULT_P2P_PORT, GENESIS_TIMESTAMP, TIMESTAMP_FUTURE_LIMIT_SECS, TRANSACTION_VERSION,
 };
-use sc_primitives::{Block, Hash256, Network, Share, ShareHeader, Transaction};
+use sc_primitives::{Block, BlockCandidate, Hash256, Network, Share, ShareHeader, Transaction};
 use sc_sharechain::{ComputedPow, KnownBlocks, PowJob, ShareError};
 use tokio::sync::mpsc;
 
@@ -370,6 +370,13 @@ impl Item {
         match self {
             Item::Share(share) => &share.header,
             Item::Block(block) => &block.share_header,
+        }
+    }
+
+    fn candidate(&self) -> &BlockCandidate {
+        match self {
+            Item::Share(share) => &share.candidate,
+            Item::Block(block) => &block.candidate,
         }
     }
 
@@ -1822,7 +1829,8 @@ impl Node {
             Outcome::Missing(missing) => {
                 if let Some(peer) = source.peer() {
                     let for_sync = matches!(source, Source::Sync { .. });
-                    self.fetch(missing, peer, for_sync);
+                    let shares = self.shares_to_ask(&item);
+                    self.fetch(missing, shares, peer, for_sync);
                 }
                 self.keep_waiting(item, source, missing.id());
                 false
@@ -1866,11 +1874,30 @@ impl Node {
         }
     }
 
+    /// How many shares an item may lack behind it: those above the block it
+    /// builds on, if this node has that block or it waits. That block brings
+    /// or asks for what lies below itself. Without it, as many as one
+    /// request may ask for (Q174).
+    fn shares_to_ask(&self, item: &Item) -> u16 {
+        let on = &item.candidate().prev_block;
+        let block_height = match self.chain.blocks().get(on) {
+            Some(block) => Some(block.block().share_header.share_height),
+            None => self.waiting.get(on).map(|entry| entry.item.share_height()),
+        };
+        block_height
+            .and_then(|height| item.share_height().checked_sub(height)?.checked_sub(1))
+            .and_then(|count| u16::try_from(count).ok())
+            .map_or(MAX_SHARES_PER_REQUEST, |count| {
+                count.clamp(1, MAX_SHARES_PER_REQUEST)
+            })
+    }
+
     /// Asks a peer for something an item needs, unless it was asked for
     /// already, is being checked, or waits itself. What waits is asked for
     /// by the end of its own chain of waiting items, and the tick asks again
-    /// for it once it is dropped (Q147).
-    fn fetch(&mut self, missing: Missing, from: PeerId, for_sync: bool) {
+    /// for it once it is dropped (Q147). `shares` is how many to ask for if
+    /// a share chain is missing.
+    fn fetch(&mut self, missing: Missing, shares: u16, from: PeerId, for_sync: bool) {
         let id = missing.id();
         if self.requested.contains(&id)
             || self.in_check.contains(&id)
@@ -1900,7 +1927,7 @@ impl Node {
         let request = match missing {
             Missing::ShareChain(id) => Request::ShareChain {
                 tip: Some(id),
-                max: MAX_SHARES_PER_REQUEST,
+                max: shares,
             },
             Missing::Share(id) => Request::Shares(vec![id]),
             Missing::Block(id) => Request::Blocks(vec![id]),
@@ -3340,21 +3367,22 @@ impl Node {
         // item that lacks something else now, or nothing, is tried again;
         // the others are not, so that no block is encoded again at every
         // tick (Q153).
-        let mut needs: Vec<(Missing, PeerId, bool)> = Vec::new();
+        let mut needs: Vec<(Missing, u16, PeerId, bool)> = Vec::new();
         let mut changed = Vec::new();
         for entry in self.waiting.iter() {
             match self.missing_for(&entry.item) {
                 Some(missing) if missing.id() == *entry.lacks() => {
                     if let Some(peer) = self.whom_to_ask(&entry.source, entry.item.share_height()) {
                         let for_sync = matches!(entry.source, Source::Sync { .. });
-                        needs.push((missing, peer, for_sync));
+                        let shares = self.shares_to_ask(&entry.item);
+                        needs.push((missing, shares, peer, for_sync));
                     }
                 }
                 _ => changed.push(entry.item.id()),
             }
         }
-        for (missing, from, for_sync) in needs {
-            self.fetch(missing, from, for_sync);
+        for (missing, shares, from, for_sync) in needs {
+            self.fetch(missing, shares, from, for_sync);
         }
         self.retry_waiting(changed)?;
         // Sync asks one peer for headers at a time. One that leaves the

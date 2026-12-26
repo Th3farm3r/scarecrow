@@ -2890,7 +2890,7 @@ rc.3, 22.5 s and 4.5 MB with the repair, before the one-at-a-time pass.
 
 - **A block asks for 128 shares behind its parent,** though only about 12 lie
   between it and the block before. The two share heights give the right
-  number, and that is most of what is still received twice.
+  number, and that is most of what is still received twice. Done in Q174.
 - **Shares that wait for a block could be hashed ahead as soon as that block
   is added.** Done in Q172. Before, only answers to requests started that, so the rest
   were hashed one after the other, and on a busy computer each one waited its
@@ -3897,3 +3897,29 @@ thread. The computer is shared, so single runs differ.
 | Idle, 3 workers | 178 / 195 s | 98 / 127 s | 93 / 123 s |
 | Busy, 2 workers | 254 s | 250 s | 271 s |
 | Busy, 16 workers | 354 / 461 s | 294 s | 198 / 245 s |
+
+### Q174. A block asks only for the shares it can lack (2026-12-26)
+
+An item whose parent is unknown asked for the parent and the 127 shares behind
+it. While a node catches up, 16 blocks come at once and each of them asked, so
+most shares came several times: in a test chain of 301 shares, 2,466 were
+received.
+
+- **What it is now:** it asks for the shares above the block it builds on, when
+  the node has that block or it waits. The two share heights give their number,
+  at most 128 as before. What lies below that block is asked for by the block
+  itself.
+- **If that block is unknown,** it asks for 128 as before.
+- **The number is only how much to ask for.** An answer is still checked
+  against its request (Q151), and nothing about what is accepted changes. If
+  more than 128 shares lie between, the oldest of an answer asks on.
+
+**Measured** as in Q173, both with Q172 and Q173. The data is everything that
+went over the computer's own network, so it includes a little of the measuring.
+
+| | Before | Q174 |
+| --- | --- | --- |
+| Test chain of 301 shares, received | 2,466 | 301 |
+| 12,275 shares, data | 21 / 22 MB | 5.3 / 5.4 MB |
+| The same, idle, 3 workers | 111 / 115 s | 98 / 98 s |
+| The same, busy, 16 workers | 239 s | 229 s |
