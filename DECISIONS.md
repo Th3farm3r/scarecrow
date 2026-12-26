@@ -3846,3 +3846,8 @@ that is right above the old shares. Blocks are found the same way already
 **What is kept and what is removed stays the same.** A test compares the plan
 with the walk over the whole chain, on random trees with side branches and
 uncles. No rule changes, and neither does anything a node stores or sends.
+
+This rests on two things: an uncle is at most `MAX_UNCLE_DEPTH` below the
+share that lists it, and the store holds every ancestor of its shares. A
+change to either, such as deeper uncles, has to change `Retention::plan` and
+its test in the same commit.
