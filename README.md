@@ -127,8 +127,9 @@ once, and replaces the public seeds. The node listens for peers on TCP port 2828
 `--listen <ip:port>`, which may be repeated, chooses other addresses, such
 as `--listen [::]:28280` for IPv6. A node that listens on one address of a
 machine also opens its connections from it. It keeps at most 8 outbound and 64
-inbound connections, checks proof of work on half the cores, at most four,
-and logs to standard error.
+inbound connections, with one outbound slot for a peer it was connected to
+earlier. It checks proof of work on half the cores, at most four, and logs to
+standard error.
 
 ### Mining
 

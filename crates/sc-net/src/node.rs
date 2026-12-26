@@ -72,8 +72,8 @@ use crate::headers::{
 };
 use crate::lead::Lead;
 use crate::peers::{
-    AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_OFFENCES, Peer, Slot, book_group,
-    inbound_allowed, ip_of, to_evict,
+    ANCHOR_AFTER, AddressBook, AddressRecord, BanRecord, BanTarget, Bans, MAX_DIAL_FAILURES,
+    MAX_OFFENCES, Peer, Slot, book_group, inbound_allowed, ip_of, to_evict,
 };
 use crate::pool::{PoolError, TxPool};
 use crate::protocol::{
@@ -782,9 +782,7 @@ impl Node {
             .peers()?
             .into_iter()
             .filter_map(|(address, record)| {
-                sc_primitives::decode::<AddressRecord>(&record)
-                    .ok()
-                    .map(|record| (address, record))
+                AddressRecord::decode(&record).map(|record| (address, record))
             })
             .collect();
         let book = AddressBook::new(&config.seeds, &config.listen, stored_peers);
@@ -1026,6 +1024,12 @@ impl Node {
             .collect()
     }
 
+    /// The anchor's address (Q175).
+    #[doc(hidden)]
+    pub fn anchor(&self) -> Option<Multiaddr> {
+        self.book.anchor().map(|(address, _)| address)
+    }
+
     /// The connected peers, for the person who runs the node.
     pub fn peer_views(&self) -> Vec<PeerView> {
         let seeds: Vec<_> = self
@@ -1082,6 +1086,7 @@ impl Node {
             return false;
         }
         self.ban_with(*peer, true);
+        self.write_bans_out();
         tracing::info!(%peer, "banned for 24 hours by hand");
         true
     }
@@ -1094,8 +1099,22 @@ impl Node {
         if let Some(peer) = self.bans.lift(target) {
             self.swarm.behaviour_mut().blocked.unblock_peer(peer);
         }
-        self.peers_dirty = true;
+        self.write_bans_out();
         true
+    }
+
+    /// Writes what was done to the bans by hand to disk at once, so that it
+    /// holds after a stop or a crash right after (Q175). If that
+    /// fails, the next tick that saves the peers tries again, and stops the
+    /// node if it fails too.
+    fn write_bans_out(&mut self) {
+        let written = self
+            .save_peers()
+            .and_then(|()| Ok(self.chain.storage().write_out()?));
+        if let Err(error) = written {
+            tracing::error!(%error, "cannot write the bans now");
+            self.peers_dirty = true;
+        }
     }
 
     /// Closes the connection to a peer, which may connect again. Returns
@@ -3243,6 +3262,42 @@ impl Node {
 
     // ---- Housekeeping ----
 
+    /// Chooses the anchor: of the outbound peers that are not on the machine
+    /// of a seed, have been connected for [`ANCHOR_AFTER`] and brought
+    /// something new, the one connected the longest. It stays the anchor
+    /// until it is banned, or has failed [`MAX_DIAL_FAILURES`] dials while
+    /// such a peer is there to follow it (Q175).
+    fn choose_anchor(&mut self, now: u64) {
+        // With a single slot, it would keep the node from the seeds.
+        if self.config.max_outbound < 2 {
+            self.book.set_anchor(None);
+            return;
+        }
+        if let Some((address, record)) = self.book.anchor() {
+            if ip_of(&address).is_some_and(|ip| self.bans.is_address_banned(ip, now)) {
+                self.book.set_anchor(None);
+                self.peers_dirty = true;
+            } else if record.failures < MAX_DIAL_FAILURES || self.is_in_use(&address) {
+                return;
+            }
+        }
+        let longest = self
+            .peers
+            .values()
+            .filter(|state| {
+                state.outbound
+                    && state.brought > 0
+                    && now.saturating_sub(state.connected_at) >= ANCHOR_AFTER
+                    && self.book.may_be_anchor(&state.address)
+            })
+            .min_by_key(|state| state.connected_at)
+            .map(|state| state.address.clone());
+        if let Some(address) = longest {
+            self.book.set_anchor(Some(&address));
+            self.peers_dirty = true;
+        }
+    }
+
     fn tick(&mut self) -> Result<(), NetError> {
         self.ticks += 1;
         let now = self.clock.now();
@@ -3274,7 +3329,20 @@ impl Node {
                 .filter_map(ip_of)
                 .map(book_group)
                 .collect();
-            let candidates: Vec<Multiaddr> = self
+            // One slot is kept for the anchor while it is away, and it is
+            // dialed first (Q175).
+            self.choose_anchor(now);
+            let mut free = free;
+            let mut anchor = None;
+            if let Some((address, _)) = self.book.anchor()
+                && !self.is_in_use(&address)
+                && ip_of(&address).is_some_and(|ip| groups.insert(book_group(ip)))
+                && free > 0
+            {
+                free -= 1;
+                anchor = Some(address).filter(|address| self.book.may_dial(address, self.ticks));
+            }
+            let others: Vec<Multiaddr> = self
                 .book
                 .dialable(self.ticks)
                 .into_iter()
@@ -3285,7 +3353,7 @@ impl Node {
                 .filter(|address| ip_of(address).is_none_or(|ip| groups.insert(book_group(ip))))
                 .take(free)
                 .collect();
-            for address in candidates {
+            for address in anchor.into_iter().chain(others) {
                 let options = DialOpts::unknown_peer_id().address(address.clone()).build();
                 let connection = options.connection_id();
                 if self.swarm.dial(options).is_ok() {

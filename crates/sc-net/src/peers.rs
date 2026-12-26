@@ -111,7 +111,32 @@ pub struct AddressRecord {
     pub last_connected: u64,
     /// Failed dials since the last success.
     pub failures: u32,
+    /// Whether it is the anchor: see [`AddressBook::set_anchor`]. Addresses
+    /// stored before this was kept have only the first two fields: see
+    /// [`AddressRecord::decode`].
+    pub anchor: bool,
 }
+
+impl AddressRecord {
+    /// A stored address, in either form.
+    pub fn decode(bytes: &[u8]) -> Option<AddressRecord> {
+        sc_primitives::decode::<AddressRecord>(bytes)
+            .ok()
+            .or_else(|| {
+                sc_primitives::decode::<(u64, u32)>(bytes)
+                    .ok()
+                    .map(|(last_connected, failures)| AddressRecord {
+                        last_connected,
+                        failures,
+                        anchor: false,
+                    })
+            })
+    }
+}
+
+/// How long an outbound peer has been connected before it can become the
+/// anchor, in seconds (Q175).
+pub const ANCHOR_AFTER: u64 = 60 * 60;
 
 /// How many housekeeping ticks to wait before dialing an address again,
 /// for each failure in a row, up to 20.
@@ -173,7 +198,8 @@ impl AddressBook {
             if let Ok(address) = text.parse::<Multiaddr>()
                 && book.may_learn(&address, None)
             {
-                book.insert(&address, record, None);
+                let anchor = record.anchor && book.may_be_anchor(&address);
+                book.insert(&address, AddressRecord { anchor, ..record }, None);
             }
         }
         book
@@ -238,7 +264,9 @@ impl AddressBook {
             self.addresses
                 .iter()
                 .filter(|(text, record)| {
-                    !self.seeds.contains(text) && (!never || record.last_connected == 0)
+                    !self.seeds.contains(text)
+                        && !record.anchor
+                        && (!never || record.last_connected == 0)
                 })
                 .min_by_key(|(text, _)| self.key.hash_one(text))
                 .map(|(text, _)| text.clone())
@@ -246,6 +274,46 @@ impl AddressBook {
         if let Some(text) = choice(true).or_else(|| choice(false)) {
             self.remove(&text);
         }
+    }
+
+    /// The anchor, if there is one: the address of an earlier peer that this
+    /// node goes back to after a restart, and keeps an outbound slot for
+    /// while it is away (Q175).
+    pub fn anchor(&self) -> Option<(Multiaddr, AddressRecord)> {
+        self.addresses
+            .iter()
+            .find(|(_, record)| record.anchor)
+            .and_then(|(text, record)| Some((text.parse().ok()?, *record)))
+    }
+
+    /// Whether an address could be the anchor: not one on the machine of a
+    /// seed, whose slots are for newcomers.
+    pub fn may_be_anchor(&self, address: &Multiaddr) -> bool {
+        let seeds = self
+            .seeds
+            .iter()
+            .filter_map(|seed| ip_of(&seed.parse().ok()?));
+        ip_of(address).is_some_and(|ip| {
+            seeds
+                .into_iter()
+                .all(|seed| seed.to_canonical() != ip.to_canonical())
+        })
+    }
+
+    /// Makes an address of the book the only anchor, or with `None` has none.
+    pub fn set_anchor(&mut self, address: Option<&Multiaddr>) {
+        let anchor = address.map(ToString::to_string);
+        for (text, record) in &mut self.addresses {
+            record.anchor = Some(text) == anchor.as_ref();
+        }
+    }
+
+    /// Whether an address may be dialed at housekeeping tick `tick`: it did
+    /// not fail too short a time ago.
+    pub fn may_dial(&self, address: &Multiaddr, tick: u64) -> bool {
+        self.retry_at
+            .get(&address.to_string())
+            .is_none_or(|at| *at <= tick)
     }
 
     /// Every address with its record, in address order.
@@ -289,7 +357,7 @@ impl AddressBook {
 
     /// Records a failed dial at housekeeping tick `tick`. The wait before
     /// the next try grows with each failure, and an address that is not a
-    /// seed is dropped after [`MAX_DIAL_FAILURES`].
+    /// seed or the anchor is dropped after [`MAX_DIAL_FAILURES`].
     pub fn failed(&mut self, address: &Multiaddr, tick: u64) {
         let text = address.to_string();
         let is_seed = self.seeds.contains(&text);
@@ -300,7 +368,7 @@ impl AddressBook {
         let wait = RETRY_TICKS_PER_FAILURE * u64::from(record.failures.min(20));
         self.retry_at
             .insert(text.clone(), tick.saturating_add(wait));
-        if record.failures >= MAX_DIAL_FAILURES && !is_seed {
+        if record.failures >= MAX_DIAL_FAILURES && !is_seed && !record.anchor {
             self.remove(&text);
         }
     }
@@ -1141,6 +1209,63 @@ mod tests {
         }
         let kept: Vec<_> = book.records().map(|(text, _)| text.clone()).collect();
         assert_eq!(kept, vec![address(1).to_string()]);
+    }
+
+    #[test]
+    fn the_anchor_is_kept_while_it_fails_and_is_stored() {
+        let mut book = book_with(&[address(1)]);
+        book.learn(&address(2), None);
+        book.learn(&address(3), None);
+        book.set_anchor(Some(&address(2)));
+        for _ in 0..2 * MAX_DIAL_FAILURES {
+            book.failed(&address(2), 0);
+            book.failed(&address(3), 0);
+        }
+        let (anchor, record) = book.anchor().unwrap();
+        assert_eq!(anchor, address(2));
+        assert_eq!(record.failures, 2 * MAX_DIAL_FAILURES);
+        assert!(!book.may_dial(&address(2), 1) && book.may_dial(&address(1), 1));
+
+        let stored: Vec<_> = book
+            .records()
+            .map(|(text, record)| {
+                let bytes = sc_primitives::encode(record);
+                (text.clone(), AddressRecord::decode(&bytes).unwrap())
+            })
+            .collect();
+        let again = AddressBook::new(&[address(1)], &[address(9_999)], stored.clone());
+        assert_eq!(again.anchor().unwrap().0, address(2));
+        // An anchor that is a seed now is one no longer.
+        let seeded = AddressBook::new(&[address(2)], &[address(9_999)], stored);
+        assert!(seeded.anchor().is_none());
+
+        book.set_anchor(Some(&address(1)));
+        assert_eq!(book.anchor().unwrap().0, address(1), "one at a time");
+        book.set_anchor(None);
+        assert!(book.anchor().is_none());
+    }
+
+    #[test]
+    fn an_address_on_the_machine_of_a_seed_is_no_anchor() {
+        let book = book_with(&[address(1)]);
+        let other_port = address(1).to_string().replace("28280", "28281");
+        assert!(!book.may_be_anchor(&address(1)));
+        assert!(!book.may_be_anchor(&other_port.parse().unwrap()));
+        assert!(book.may_be_anchor(&address(2)));
+    }
+
+    #[test]
+    fn an_address_stored_before_anchors_is_read() {
+        let old = sc_primitives::encode(&(7u64, 3u32));
+        assert_eq!(
+            AddressRecord::decode(&old),
+            Some(AddressRecord {
+                last_connected: 7,
+                failures: 3,
+                anchor: false
+            })
+        );
+        assert_eq!(AddressRecord::decode(&old[..5]), None);
     }
 
     #[test]

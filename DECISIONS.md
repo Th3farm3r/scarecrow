@@ -3323,7 +3323,7 @@ node could be made to dial third parties or a local network.
 Not done here: the audit's last point, one outbound slot always kept for a
 seed or an earlier peer. Item 7 did not ask for it, and it would keep the
 seeds' inbound slots full. The designer put it on the list for after the
-start, as "one earlier peer, never a seed" (to-agent/0084).
+start, as "one earlier peer, never a seed" (to-agent/0084). Done in Q175.
 
 Tested:
 - A peer lists 64 ports of one IP: 2 are learned.
@@ -3923,3 +3923,34 @@ went over the computer's own network, so it includes a little of the measuring.
 | 12,275 shares, data | 21 / 22 MB | 5.3 / 5.4 MB |
 | The same, idle, 3 workers | 111 / 115 s | 98 / 98 s |
 | The same, busy, 16 workers | 239 s | 229 s |
+
+### Q175. One slot for an earlier peer, and a ban by hand written at once (2026-12-26)
+
+**The anchor.** After a restart a node fills its outbound slots from its peer
+list, most recently connected first. Someone who gets a node to connect to
+their addresses shortly before it restarts could take all its slots then, and
+show it a chain of their own. So one slot is for a peer it has known for
+longer.
+
+- **Which peer:** an outbound one, connected for an hour (`ANCHOR_AFTER`), that
+  brought a share or block this node lacked. Of those, the one connected the
+  longest. Never an address on the machine of a seed: the seeds' slots are for
+  newcomers.
+- **What it gets:** it is dialed first. While it is away, one outbound slot
+  stays free for it, and nobody else of its group is dialed.
+- **How long it stays:** its address is stored with the peer list, and is not
+  dropped after 10 failed dials as others are, since this node's own connection
+  may be what failed. Another peer follows it once it has failed 10 dials in a
+  row and such a peer is there, or at once if it is banned.
+- **A node with a single outbound slot** has none.
+- **The stored record** has one byte more. The old form is still read. A node
+  put back to 0.1.0 doesn't read the new form, and learns its peers again from
+  the seeds.
+
+One slot of eight doesn't stop somebody who holds the other seven, and the
+anchor itself could be theirs, if it was useful for an hour and connected
+longest. It only makes a restart no better a moment for them than any other.
+
+**A ban by hand,** and lifting one, are on disk when the call returns. They
+were written with the peer list, every 10 seconds, so a stop soon after lost
+them, as a test of rc.4 showed. The node's own bans are still written with the peer list.
