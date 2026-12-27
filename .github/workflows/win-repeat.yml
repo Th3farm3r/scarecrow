@@ -1,0 +1,47 @@
+# Test only: builds the Windows release again and again, and keeps every part
+# of a build whose programs differ from the known ones.
+name: Windows builds, again and again
+on:
+  push:
+    branches: [try-win-repeat]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install NASM
+        run: ci/install-nasm.sh
+      - name: The machine
+        shell: pwsh
+        run: Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors
+      - name: Build again and again
+        run: |
+          end=$(( $(date +%s) + 110 * 60 )); n=0; odd=0
+          while [ "$(date +%s)" -lt "$end" ] && [ "$odd" -lt 2 ]; do
+            n=$((n + 1)); out="$RUNNER_TEMP/builds/$n"
+            release/build-windows.sh "$out" >"$RUNNER_TEMP/log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/log"; exit 1; }
+            if [ -d "$out/parts" ]; then odd=$((odd + 1)); echo "build $n DIFFERS"; cp "$RUNNER_TEMP/log" "$out/"; else
+              echo "build $n is the known one"; [ "$n" = 1 ] || rm -rf "$out"; fi
+          done
+          echo "builds $n, different $odd"
+      - name: Keep the parts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: builds-${{ matrix.machine }}
+          path: ${{ runner.temp }}/builds
+          retention-days: 7

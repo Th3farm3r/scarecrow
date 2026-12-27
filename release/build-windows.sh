@@ -53,6 +53,14 @@ target=x86_64-pc-windows-msvc
 cd "$root/source"
 cargo fetch --locked --target $target
 cargo build --frozen --release --target $target --package sc-node --package sc-wallet --package sc-release --bins
+# Trial only: the checksums of every part, and the parts themselves if a
+# program differs from the known ones.
+(cd "$root/target" && find . -type f \( -name '*.rlib' -o -name '*.lib' -o -name '*.obj' -o -name '*.o' -o -name '*.exe' -o -name '*.dll' -o -name '*.rmeta' \) -print0 | sort -z | xargs -0 sha256sum) >"$out/parts.txt"
+if ! (cd "$root/target/$target/release" && sha256sum --check --quiet "$repository/measure/known.txt"); then
+    echo "DIFFERENT"
+    mkdir -p "$out/parts"
+    (cd "$root/target" && tar -czf "$out/parts/target.tar.gz" --exclude=incremental "$target/release" release)
+fi
 # Named in the log, because another version may give other bytes.
 cmake --version | head -n 1
 nasm --version
