@@ -1,5 +1,5 @@
-# Test only: builds the Windows release again and again, and keeps every part
-# of a build whose programs differ from the known ones.
+# Test only: unpacks the packages again and again, and names the short name of
+# aws-lc-sys after the first fetch and after the second one.
 name: Windows builds, again and again
 on:
   push:
@@ -7,13 +7,41 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
+  names:
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        machine: [1, 2, 3, 4, 5, 6]
     runs-on: windows-2025
-    timeout-minutes: 150
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: recursive
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Fetch again and again
+        run: |
+          end=$(( $(date +%s) + 50 * 60 )); n=0; first=0; second=0
+          root=/c/scarecrow-build; export CARGO_HOME='C:\scarecrow-build\cargo'
+          name() { cygpath --dos "$root"/cargo/registry/src/*/aws-lc-sys-*; }
+          while [ "$(date +%s)" -lt "$end" ]; do
+            n=$((n + 1)); rm -rf "$root"; mkdir "$root"
+            cargo fetch --quiet --locked --target x86_64-pc-windows-msvc
+            a=$(name); rm -rf "$root/cargo/registry/src"
+            cargo fetch --quiet --frozen --target x86_64-pc-windows-msvc
+            b=$(name); [ "$n" != 1 ] || echo "names $a $b"
+            case "$a" in *'\AWS-LC~2.0') ;; *) first=$((first + 1)); echo "fetch $n first $a second $b" ;; esac
+            case "$b" in *'\AWS-LC~2.0') ;; *) second=$((second + 1)); echo "fetch $n WRONG $b" ;; esac
+          done
+          rm -rf "$root"
+          echo "fetches $n, other name after the first $first, after the second $second"
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -25,23 +53,8 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install NASM
         run: ci/install-nasm.sh
-      - name: The machine
-        shell: pwsh
-        run: Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors
-      - name: Build again and again
+      - name: The fixed script gives the known programs
         run: |
-          end=$(( $(date +%s) + 110 * 60 )); n=0; odd=0
-          while [ "$(date +%s)" -lt "$end" ] && [ "$odd" -lt 2 ]; do
-            n=$((n + 1)); out="$RUNNER_TEMP/builds/$n"
-            release/build-windows.sh "$out" >"$RUNNER_TEMP/log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/log"; exit 1; }
-            if [ -d "$out/parts" ]; then odd=$((odd + 1)); echo "build $n DIFFERS"; cp "$RUNNER_TEMP/log" "$out/"; else
-              echo "build $n is the known one"; [ "$n" = 1 ] || rm -rf "$out"; fi
-          done
-          echo "builds $n, different $odd"
-      - name: Keep the parts
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: builds-${{ matrix.machine }}
-          path: ${{ runner.temp }}/builds
-          retention-days: 7
+          release/build-windows.sh "$RUNNER_TEMP/one" >"$RUNNER_TEMP/log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/log"; exit 1; }
+          if [ -d "$RUNNER_TEMP/one/parts" ]; then echo "build DIFFERS"; exit 1; fi
+          echo "build is the known one"

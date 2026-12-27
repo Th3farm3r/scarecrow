@@ -52,6 +52,20 @@ export MSYS2_ARG_CONV_EXCL='*'
 target=x86_64-pc-windows-msvc
 cd "$root/source"
 cargo fetch --locked --target $target
+# Cargo unpacks packages as their downloads finish, and Windows numbers the
+# short names of folders in the order they are made. aws-lc-sys writes the
+# short name of its folder into the library, and shares it with aws-lc-rs. So
+# everything is unpacked once more, from the downloads, in a fixed order.
+rm -rf "$root/cargo/registry/src"
+cargo fetch --frozen --target $target
+short=$(cygpath --dos "$root"/cargo/registry/src/*/aws-lc-sys-*)
+case "$short" in
+    'C:\SCAREC~1\cargo\registry\src\INDEXC~1.IO-\AWS-LC~2.0') ;;
+    *)
+        echo "the folder of aws-lc-sys has the short name $short, not the one of the release" >&2
+        exit 1
+        ;;
+esac
 cargo build --frozen --release --target $target --package sc-node --package sc-wallet --package sc-release --bins
 # Trial only: the checksums of every part, and the parts themselves if a
 # program differs from the known ones.
