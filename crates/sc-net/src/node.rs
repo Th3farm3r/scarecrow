@@ -1166,6 +1166,12 @@ impl Node {
         self.book.anchor().map(|(address, _)| address)
     }
 
+    /// How many dials of the anchor failed in a row. For tests.
+    #[doc(hidden)]
+    pub fn anchor_failures(&self) -> Option<u32> {
+        self.book.anchor().map(|(_, record)| record.failures)
+    }
+
     /// The connected peers, for the person who runs the node.
     pub fn peer_views(&self) -> Vec<PeerView> {
         let seeds: Vec<_> = self

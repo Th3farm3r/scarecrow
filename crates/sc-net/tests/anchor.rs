@@ -138,6 +138,37 @@ fn a_banned_peer_is_the_anchor_no_longer() {
     assert_eq!(anchor(&node), None);
 }
 
+/// An anchor that this node doesn't know to listen is let go (Q181), and that
+/// is no failed dial: ten of those would give its slot away. The two are
+/// connected again every time, by whichever dials first.
+#[test]
+fn a_deaf_anchor_is_let_go_and_stays_the_anchor() {
+    let mut net = Net::start(1);
+    let earlier = net.add_node_with(local_config(Vec::new()));
+    let address = net.address_of(earlier);
+    let peer = net.node(earlier).peer_id();
+    let node = common::start_node(local_config(vec![net.address_of(0)]), &net.clock);
+    make_anchor(&net, &node, earlier);
+    net.call(earlier, |node| node.stop_listening());
+    for time in 1..=2 {
+        wait_until(20, "the anchor is let go", || {
+            let (let_go, failures) = node
+                .call(|node| (node.stats().not_listening, node.anchor_failures()))
+                .unwrap();
+            assert_eq!(failures, Some(0), "it counts as a failed dial");
+            let_go >= time
+        });
+        wait_until(20, "the anchor is connected again", || {
+            let (peers, failures) = node
+                .call(|node| (node.connected_peers(), node.anchor_failures()))
+                .unwrap();
+            assert_eq!(failures, Some(0), "it counts as a failed dial");
+            peers.contains(&peer)
+        });
+        assert_eq!(anchor(&node).as_ref(), Some(&address));
+    }
+}
+
 /// A seed never becomes the anchor, however long it is connected.
 #[test]
 fn a_seed_is_never_the_anchor() {

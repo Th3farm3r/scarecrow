@@ -4285,6 +4285,15 @@ nodes must be reachable and dial at the same moment.
   not blamed. A new connection says it again. This also heals a connection to a
   node of an older version, which still closes at once. `not_listening` in the
   node's counters says how often it happened.
+- **It is no failed dial.** Only a dial that never connects counts against an
+  address, so a deaf anchor (Q175) stays the anchor. The two are connected again
+  within a tick, by whichever dials first
+  (`a_deaf_anchor_is_let_go_and_stays_the_anchor`).
+
+**Known limit.** Every peer must listen for both shares and blocks. A later kind
+of peer that listens to only one of them, or to neither, as a light wallet
+might, would be cut every 30 seconds. The rule has to change when such a peer is
+built (to-agent/0120).
 
 Tested (`crates/sc-net/tests/protection.rs`): twelve networks of four nodes that
 start at once, in which everybody hears everybody long before the 30 seconds;
