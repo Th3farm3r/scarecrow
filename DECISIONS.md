@@ -2414,6 +2414,23 @@ build therefore prints the versions it used. To repeat a release, someone
 needs the same ones. The folder is always `C:\scarecrow-build`. Default: the
 release notes name the version of Visual Studio.
 
+Added 2026-12-27, a second condition, found and removed. 4 of about 330 builds
+of version 0.1.1 came out different, all four with the same bytes. On Windows,
+`aws-lc-sys` compiles its C code under the short name of its folder.
+`aws-lc-rs` and `aws-lc-sys` both shorten to `AWS-LC~`, and Windows numbers
+such names in the order the folders are made. Cargo makes them as the downloads
+finish, so the library's error texts named `AWS-LC~2.0` in most builds and
+`AWS-LC~1.0` in a few. The programs' code was the same in all of them. What
+version 0.1.1 publishes is what all the other builds gave.
+
+Default: `release/build-windows.sh` maps the short name to the same text as the
+long one, so the number no longer matters, and neither does a volume without
+short names. `release/check-short-names.py` stops the build if a short name is
+in a program all the same, or if the library's folder is not named as expected.
+Making the folders in a fixed order was the other way. It rests on how cargo
+works inside, which may change. Switching short names off worked too, but needs
+an administrator and changes a setting of the machine.
+
 `scarecrow-release` is not in the Windows archive, because the page names
 `scarecrowd` and `scarecrow-cli` only. It can be built from source there.
 (Changed by Q162: it is in the archive now, and the archive is in the signed

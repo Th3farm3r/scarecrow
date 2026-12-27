@@ -52,7 +52,20 @@ export MSYS2_ARG_CONV_EXCL='*'
 target=x86_64-pc-windows-msvc
 cd "$root/source"
 cargo fetch --locked --target $target
+
+# aws-lc-sys compiles its C code under the short name of its folder, such as
+# AWS-LC~2.0. Windows numbers short names in the order the folders are made,
+# and cargo makes them as the downloads finish. So the short name is mapped to
+# the same text as the long one (Q129). Where Windows keeps no short names,
+# this is the long name once more.
+for folder in "$root"/cargo/registry/src/*/aws-lc-sys-*; do
+    name=${folder#"$root"/}
+    CFLAGS="$CFLAGS -pathmap:$(cygpath --dos "$folder")=$(echo "$name" | tr / '\\')"
+done
+export CFLAGS CXXFLAGS="$CFLAGS"
+
 cargo build --frozen --release --target $target --package sc-node --package sc-wallet --package sc-release --bins
+python -I release/check-short-names.py "$(windows "$root/target/$target/release")"
 # Named in the log, because another version may give other bytes.
 cmake --version | head -n 1
 nasm --version
