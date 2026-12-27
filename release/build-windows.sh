@@ -51,30 +51,33 @@ export MSYS2_ARG_CONV_EXCL='*'
 
 target=x86_64-pc-windows-msvc
 cd "$root/source"
+if [ "${WAY:-}" = names ]; then
+    fsutil 8dot3name query C: || true
+    fsutil 8dot3name set C: 1
+fi
 cargo fetch --locked --target $target
-# Cargo unpacks packages as their downloads finish, and Windows numbers the
-# short names of folders in the order they are made. aws-lc-sys writes the
-# short name of its folder into the library, and shares it with aws-lc-rs. So
-# everything is unpacked once more, from the downloads, in a fixed order.
-rm -rf "$root/cargo/registry/src"
-cargo fetch --frozen --target $target
-short=$(cygpath --dos "$root"/cargo/registry/src/*/aws-lc-sys-*)
-case "$short" in
-    'C:\SCAREC~1\cargo\registry\src\INDEXC~1.IO-\AWS-LC~2.0') ;;
-    *)
-        echo "the folder of aws-lc-sys has the short name $short, not the one of the release" >&2
-        exit 1
-        ;;
-esac
+# Trial: WAY is names (no short names on the volume) or map (the short form is
+# mapped too). SWAP makes the folders again in the order that gave other bytes.
+crates=$(echo "$root"/cargo/registry/src/*)
+if [ "${SWAP:-0}" = 1 ]; then
+    mv "$crates"/aws-lc-rs-* "$root/held-rs"; mv "$crates"/aws-lc-sys-* "$root/held-sys"
+    rs=aws-lc-rs-1.20.0; sys=aws-lc-sys-0.48.0
+    mv "$root/held-sys" "$crates/$sys"; mv "$root/held-rs" "$crates/$rs"
+fi
+short=$(cygpath --dos "$crates"/aws-lc-sys-*)
+echo "TRIAL short name $short"
+if [ "${WAY:-}" = map ]; then
+    long=$(basename "$crates"/aws-lc-sys-*)
+    CFLAGS="$CFLAGS -pathmap:$short=cargo\\registry\\src\\$(basename "$crates")\\$long"
+    export CFLAGS CXXFLAGS="$CFLAGS"
+    echo "TRIAL flags $CFLAGS"
+fi
 cargo build --frozen --release --target $target --package sc-node --package sc-wallet --package sc-release --bins
 # Trial only: the checksums of every part, and the parts themselves if a
 # program differs from the known ones.
 (cd "$root/target" && find . -type f \( -name '*.rlib' -o -name '*.lib' -o -name '*.obj' -o -name '*.o' -o -name '*.exe' -o -name '*.dll' -o -name '*.rmeta' \) -print0 | sort -z | xargs -0 sha256sum) >"$out/parts.txt"
-if ! (cd "$root/target/$target/release" && sha256sum --check --quiet "$repository/measure/known.txt"); then
-    echo "DIFFERENT"
-    mkdir -p "$out/parts"
-    (cd "$root/target" && tar -czf "$out/parts/target.tar.gz" --exclude=incremental "$target/release" release)
-fi
+(cd "$root/target/$target/release" && sha256sum scarecrowd.exe scarecrow-cli.exe scarecrow-release.exe | sed "s/^/TRIAL /")
+python -I "$repository/measure/paths.py" "$(windows "$root/target/$target/release")"
 # Named in the log, because another version may give other bytes.
 cmake --version | head -n 1
 nasm --version
