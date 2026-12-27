@@ -146,6 +146,17 @@ const RATE_TICKS: u64 = 5;
 
 /// How many housekeeping ticks a new peer has to send its handshake.
 const HANDSHAKE_DEADLINE_TICKS: u64 = 30;
+
+/// How long the connection that is not kept stays open after two nodes dialed
+/// each other at once. Gossip says what it listens to once, on the first
+/// connection to a peer: closed too soon, that is lost for good (DECISIONS.md,
+/// Q181).
+const SPARE_CONNECTION_TICKS: u64 = 5;
+
+/// A peer that this node doesn't know to listen for shares and blocks after so
+/// many ticks is disconnected: it gets nothing by gossip, and a new connection
+/// says it again (Q181).
+const LISTEN_DEADLINE_TICKS: u64 = 30;
 /// How many ticks an item sent by gossip waits for a block's body before it
 /// is dropped (DECISIONS.md, Q149).
 const BLOCK_WAIT_TICKS: u64 = 60;
@@ -331,6 +342,9 @@ pub struct NodeStats {
     /// headers with nothing new while it claimed more blocks, or let a
     /// request run out.
     pub no_help: u64,
+    /// Peers disconnected because this node did not know them to listen for
+    /// shares and blocks (Q181).
+    pub not_listening: u64,
     /// Shares and blocks of deep forks with less work, not taken (Q176).
     pub left_out: u64,
     /// Deep forks with less work dropped when they grew too long (Q159).
@@ -677,6 +691,9 @@ pub struct Node {
     book: AddressBook,
     bans: Bans,
     dialing: BTreeMap<ConnectionId, Multiaddr>,
+    /// Connections to peers that have another one, and the tick at which each
+    /// is closed (Q181).
+    spare: Vec<(u64, ConnectionId)>,
     requests: BTreeMap<OutboundRequestId, (PeerId, Pending)>,
     requested: BTreeSet<Hash256>,
     waiting: WaitingList<Item, Source>,
@@ -889,6 +906,7 @@ impl Node {
             book,
             bans,
             dialing: BTreeMap::new(),
+            spare: Vec::new(),
             requests: BTreeMap::new(),
             requested: BTreeSet::new(),
             waiting: WaitingList::with_limits(WAITING_LIMITS),
@@ -967,6 +985,31 @@ impl Node {
             .values()
             .filter(|peer| peer.handshake.is_some())
             .count()
+    }
+
+    /// How many peers this node knows to listen for shares and blocks. For
+    /// tests.
+    #[doc(hidden)]
+    pub fn listening_peers(&self) -> usize {
+        self.listeners().len()
+    }
+
+    /// Stops listening for shares and blocks. For tests of a peer whose word
+    /// that it listens was lost.
+    #[doc(hidden)]
+    pub fn stop_listening(&mut self) {
+        let gossip = &mut self.swarm.behaviour_mut().gossip;
+        gossip.unsubscribe(&self.shares_topic);
+        gossip.unsubscribe(&self.blocks_topic);
+    }
+
+    /// Listens again after [`Node::stop_listening`]. For tests.
+    #[doc(hidden)]
+    pub fn listen_again(&mut self) {
+        let gossip = &mut self.swarm.behaviour_mut().gossip;
+        for topic in [&self.shares_topic, &self.blocks_topic] {
+            gossip.subscribe(topic).expect("a topic of its own");
+        }
     }
 
     /// How many connections this node dialed, and how many it accepted.
@@ -3480,7 +3523,7 @@ impl Node {
             let local = self.peer_id();
             let dialer_of_new = if outbound { local } else { peer };
             if dialer_of_new >= if existing.outbound { local } else { peer } {
-                self.swarm.close_connection(connection);
+                self.close_later(connection);
                 return;
             }
             replaced = Some((existing.connection, existing.outbound));
@@ -3495,7 +3538,7 @@ impl Node {
             return;
         }
         if let Some((old, _)) = replaced {
-            self.swarm.close_connection(old);
+            self.close_later(old);
         }
         let meter = self
             .traffic
@@ -3508,6 +3551,24 @@ impl Node {
         self.peers.insert(peer, state);
         let handshake = self.our_handshake();
         self.send_request(peer, Request::Handshake(handshake));
+    }
+
+    /// Closes a connection to a peer that has another one, once gossip on both
+    /// sides had the time to say what it listens to.
+    fn close_later(&mut self, connection: ConnectionId) {
+        let at = self.ticks + SPARE_CONNECTION_TICKS;
+        self.spare.push((at, connection));
+    }
+
+    /// The peers this node knows to listen for shares and blocks: what it
+    /// sends by gossip reaches these, and no others.
+    fn listeners(&self) -> BTreeSet<PeerId> {
+        let topics = [self.shares_topic.hash(), self.blocks_topic.hash()];
+        let peers = self.swarm.behaviour().gossip.all_peers();
+        peers
+            .filter(|(_, listens)| topics.iter().all(|topic| listens.contains(&topic)))
+            .map(|(peer, _)| *peer)
+            .collect()
     }
 
     /// Whether a newcomer that dialed from `address` may have an inbound
@@ -3546,6 +3607,8 @@ impl Node {
             .get(&peer)
             .is_some_and(|state| state.connection == connection)
         {
+            // A spare one may still be open. The peer goes with the one kept.
+            let _ = self.swarm.disconnect_peer_id(peer);
             self.on_disconnected(peer);
         }
     }
@@ -3752,6 +3815,27 @@ impl Node {
             .map(|(peer, _)| *peer)
             .collect();
         for peer in silent {
+            let _ = self.swarm.disconnect_peer_id(peer);
+        }
+
+        // Connections that are not needed any more (Q181).
+        let ticks = self.ticks;
+        for (_, connection) in self.spare.extract_if(.., |(at, _)| *at <= ticks) {
+            self.swarm.close_connection(connection);
+        }
+        let listeners = self.listeners();
+        let deaf: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(peer, state)| {
+                self.ticks.saturating_sub(state.connected_tick) > LISTEN_DEADLINE_TICKS
+                    && !listeners.contains(peer)
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in deaf {
+            self.stats.not_listening += 1;
+            tracing::debug!(%peer, "disconnected: it does not listen for shares and blocks");
             let _ = self.swarm.disconnect_peer_id(peer);
         }
 

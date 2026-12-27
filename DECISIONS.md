@@ -1545,7 +1545,7 @@ node stops.
 libp2p allows a second connection to the same peer. Default: up to two
 connections per peer are allowed, so that both of a crossed pair are made.
 Then both nodes keep the connection dialed by the node with the smaller peer
-ID, and close the other. A request that fails because its connection was the
+ID, and close the other. (Since Q181 it is closed 5 seconds later.) A request that fails because its connection was the
 one closed does not count against the peer.
 
 ### Q81. No option for the peer-to-peer listen address (milestone 6, 2026-12-14)
@@ -4259,3 +4259,41 @@ Tested (`crates/sc-node/tests/switch.rs`), with machines that take 20 ms a hash:
 After the second update the uncles are counted again over a day, by miner. If
 they don't fall to about a quarter, the 0.2 s assumed for the network is wrong
 and is measured.
+
+### Q181. Two nodes that dial each other at once both hear each other (2026-12-27)
+
+**What was wrong,** since the first version and in 0.1.0. When two nodes dial
+each other at once, both keep one connection and close the other (Q80), and they
+did so within a millisecond. Gossip says what it listens to once, on the first
+connection to a peer (`libp2p-gossipsub` 0.50.1, `on_connection_established`).
+If that was the one closed, and the word had not got through, the other node
+never learnt that its peer listens, and sent it no share and no block again, for
+as long as the connection lasted. The deaf node got them from other peers, or
+by sync some seconds later.
+
+In tests that start four nodes at once it was so for 13 of 360 directions. A
+test failed by it on GitHub's Windows machine: a node waited 30 seconds for a
+block that was sent once. How often it happens on the network isn't known. Both
+nodes must be reachable and dial at the same moment.
+
+- **The connection that is not kept stays open for 5 seconds**
+  (`SPARE_CONNECTION_TICKS`). By then both sides have both connections, and
+  gossip keeps what it heard on the first. If the kept one closes meanwhile, the
+  other goes with it.
+- **A peer that this node doesn't know to listen for shares and blocks 30
+  seconds after it connected is disconnected** (`LISTEN_DEADLINE_TICKS`), and
+  not blamed. A new connection says it again. This also heals a connection to a
+  node of an older version, which still closes at once. `not_listening` in the
+  node's counters says how often it happened.
+
+Tested (`crates/sc-net/tests/protection.rs`): twelve networks of four nodes that
+start at once, in which everybody hears everybody long before the 30 seconds;
+and a peer that seems deaf, which is let go and heard again after. The tests'
+`wait_fully_connected` now waits until all have the others' handshake and are
+heard. Before, it slept for 0.6 seconds and hoped.
+
+`a_node_that_catches_up_gets_nearly_every_share_once` (Q174) failed once
+meanwhile, with 417 shares received for 301. It does so in 3 of 100 runs, with
+this change and without it: once a node has all blocks it may ask for the newest
+128 shares though they are on their way already. That is one answer more in a
+whole catch-up, so the test allows for it.

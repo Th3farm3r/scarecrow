@@ -212,7 +212,15 @@ impl Net {
                 want.iter().all(|peer| peers.contains(peer))
             });
         }
-        // Let the handshakes and gossip subscriptions settle.
+        // A node ignores what a peer sends by gossip before its handshake, and
+        // reaches only the peers it knows to listen.
+        for &index in indices {
+            wait_until(30, "each has the others' handshake, and is heard", || {
+                let ready = |node: &mut Node| node.network_peers().min(node.listening_peers());
+                self.call(index, ready) >= indices.len() - 1
+            });
+        }
+        // Let the gossip mesh settle.
         std::thread::sleep(Duration::from_millis(600));
     }
 
