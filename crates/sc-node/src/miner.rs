@@ -6,15 +6,18 @@
 //! share otherwise. The chain checks it like anything else it receives, with
 //! its own hash in light mode.
 //!
-//! The search is deterministic. It returns the lowest nonce that meets the
-//! difficulty, whatever the number of threads, so a run can be repeated.
+//! [`Miner::search`] is deterministic. It returns the lowest nonce that meets
+//! the difficulty, whatever the number of threads, so a run can be repeated.
+//! A miner on a running node uses [`Miner::search_while`] instead, which goes
+//! on until there is something else to do.
 
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use sc_chain::{Chain, ChainError, Template, TemplateError, build_template};
-use sc_pow::randomx::{Cache, Dataset, FastVm, RandomxError};
+use sc_pow::randomx::{Cache, Dataset, FastVm, HASH_LEN, RandomxError};
 use sc_pow::{ProofOfWork, meets_difficulty};
 use sc_primitives::{Address, Hash256, Share, ShareHeader, Transaction, encode};
 
@@ -83,6 +86,32 @@ pub enum Step {
     },
 }
 
+/// What a mining thread hashes with: a RandomX machine in fast mode, or a
+/// stand-in in tests.
+pub trait Machine: Send {
+    /// The hash of `input`.
+    fn hash(&mut self, input: &[u8]) -> [u8; HASH_LEN];
+}
+
+impl Machine for FastVm {
+    fn hash(&mut self, input: &[u8]) -> [u8; HASH_LEN] {
+        FastVm::hash(self, input)
+    }
+}
+
+/// Makes the machines for a key, one for each thread.
+pub type MakeMachines =
+    dyn FnMut(&Hash256, usize) -> Result<Vec<Box<dyn Machine>>, RandomxError> + Send;
+
+/// How a search ended that went on until something else was to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Searched {
+    /// A nonce that meets the share difficulty, with its hash.
+    pub found: Option<(u64, Hash256)>,
+    /// The hashes computed since the last look.
+    pub hashes: u64,
+}
+
 /// Searches for nonces with RandomX in fast mode.
 ///
 /// The dataset for a key takes about 2 GB and a few seconds to build. The
@@ -92,12 +121,27 @@ pub struct Miner {
     /// The key of the machines below.
     key: Option<Hash256>,
     /// One machine for each thread.
-    machines: Vec<FastVm>,
+    machines: Vec<Box<dyn Machine>>,
+    make: Box<MakeMachines>,
+}
+
+/// The machines of a real miner. They share one dataset.
+fn fast_machines(key: &Hash256, threads: usize) -> Result<Vec<Box<dyn Machine>>, RandomxError> {
+    let cache = Cache::new(key.as_bytes())?;
+    let dataset = Arc::new(Dataset::new(&cache, threads)?);
+    let machine = |_| Ok(Box::new(FastVm::new(Arc::clone(&dataset))?) as Box<dyn Machine>);
+    (0..threads).map(machine).collect()
 }
 
 impl Miner {
     /// A miner that hashes on `threads` threads.
     pub fn new(threads: usize) -> Result<Miner, MinerError> {
+        Miner::with_machines(threads, Box::new(fast_machines))
+    }
+
+    /// A miner whose machines `make` makes. For tests: a real one comes from
+    /// [`Miner::new`].
+    pub fn with_machines(threads: usize, make: Box<MakeMachines>) -> Result<Miner, MinerError> {
         if threads == 0 {
             return Err(MinerError::NoThreads);
         }
@@ -105,6 +149,7 @@ impl Miner {
             threads,
             key: None,
             machines: Vec::new(),
+            make,
         })
     }
 
@@ -126,13 +171,71 @@ impl Miner {
         // Release the old dataset before building the new one.
         self.machines.clear();
         self.key = None;
-        let cache = Cache::new(key.as_bytes())?;
-        let dataset = Arc::new(Dataset::new(&cache, self.threads)?);
-        for _ in 0..self.threads {
-            self.machines.push(FastVm::new(Arc::clone(&dataset))?);
-        }
+        self.machines = (self.make)(key, self.threads)?;
         self.key = Some(*key);
         Ok(())
+    }
+
+    /// Searches until a hash under `key` meets the header's share difficulty,
+    /// or `look` says to stop.
+    ///
+    /// `look` runs every `look_every`, beside the threads, with the number of
+    /// hashes computed since it last ran. The threads don't wait for it, nor
+    /// for each other: if they met after every batch of hashes, each would
+    /// stand still until the slowest is there. Each thread ends with the hash
+    /// it is at.
+    pub fn search_while<E>(
+        &mut self,
+        header: &ShareHeader,
+        look_every: Duration,
+        mut look: impl FnMut(u64) -> Result<bool, E>,
+    ) -> Result<Searched, E> {
+        let (stop, hashes) = (AtomicBool::new(false), AtomicU64::new(0));
+        let threads = self.machines.len();
+        let (found, finds) = mpsc::channel();
+        let looked = std::thread::scope(|scope| {
+            for (first, machine) in self.machines.iter_mut().enumerate() {
+                let (stop, hashes, found) = (&stop, &hashes, found.clone());
+                let mut header = header.clone();
+                scope.spawn(move || {
+                    // Thread 2 of 16 tries 2, 18, 34 and so on.
+                    for nonce in (first as u64..=u64::MAX).step_by(threads) {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        header.nonce = nonce;
+                        let hash = Hash256(machine.hash(&encode(&header)));
+                        hashes.fetch_add(1, Ordering::Relaxed);
+                        if meets_difficulty(&hash, header.share_difficulty) {
+                            stop.store(true, Ordering::Relaxed);
+                            // The search may be over already.
+                            let _ = found.send((nonce, hash));
+                            return;
+                        }
+                    }
+                });
+            }
+            drop(found);
+            let looked = loop {
+                match finds.recv_timeout(look_every) {
+                    Ok(find) => break Ok(Some(find)),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(None),
+                }
+                match look(hashes.swap(0, Ordering::Relaxed)) {
+                    Ok(true) => {}
+                    Ok(false) => break Ok(None),
+                    Err(error) => break Err(error),
+                }
+            };
+            stop.store(true, Ordering::Relaxed);
+            looked
+        })?;
+        Ok(Searched {
+            // One found while the look said to stop is not thrown away.
+            found: looked.or_else(|| finds.try_recv().ok()),
+            hashes: hashes.into_inner(),
+        })
     }
 
     /// Searches the nonces from `first_nonce` on, at most `max_hashes` of

@@ -2,18 +2,19 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-
 use common::{START, World, miner};
 use proptest::prelude::*;
 use sc_primitives::constants::PAYOUT_WINDOW_SHARES;
 use sc_primitives::{Address, Hash256};
 use sc_sharechain::uncles::choose_uncles;
 use sc_sharechain::weights::uncle_weight_split;
-use sc_sharechain::{WeightError, miner_weights, payout_window_weights};
+use sc_sharechain::{WeightError, Weights, miner_weights, payout_window_weights};
 
-fn weights_of(pairs: &[(Address, u128)]) -> BTreeMap<Address, u128> {
-    pairs.iter().copied().collect()
+fn weights_of(pairs: &[(Address, u128)]) -> Weights {
+    Weights {
+        miners: pairs.iter().copied().collect(),
+        burned: 0,
+    }
 }
 
 // --- The uncle split ---------------------------------------------------------------
@@ -91,12 +92,12 @@ fn the_genesis_share_carries_no_weight() {
     // an address like any other.
     assert_eq!(
         miner_weights(&world.store, &genesis, 100),
-        Ok(BTreeMap::new())
+        Ok(Weights::default())
     );
     let first = world.extend(&genesis, miner(1));
     let weights = miner_weights(&world.store, &first, 100).unwrap();
     assert_eq!(weights, weights_of(&[(miner(1), 5_000)]));
-    assert!(!weights.contains_key(&miner(0)));
+    assert!(!weights.miners.contains_key(&miner(0)));
 }
 
 #[test]
@@ -115,7 +116,7 @@ fn the_window_holds_at_most_the_given_number_of_shares() {
         miner_weights(&world.store, &tip, 1),
         Ok(weights_of(&[(miner(3), 5_000)]))
     );
-    assert_eq!(miner_weights(&world.store, &tip, 0), Ok(BTreeMap::new()));
+    assert_eq!(miner_weights(&world.store, &tip, 0), Ok(Weights::default()));
     // A window longer than the chain uses the shares there are.
     assert_eq!(
         miner_weights(&world.store, &tip, u64::MAX),
@@ -196,7 +197,7 @@ fn the_payout_window_ends_at_the_parent_of_the_blocks_own_share() {
     let first = world.child_of(&genesis, miner(3), START + 10);
     assert_eq!(
         payout_window_weights(&world.store, &first.header),
-        Ok(BTreeMap::new())
+        Ok(Weights::default())
     );
 }
 
@@ -213,7 +214,7 @@ fn the_payout_window_is_2160_direct_ancestors() {
     // of reach by one: the window is shares 2 to 2,161.
     let on_middle = world.child_of(&middle[2_159], miner(4), START + 100_000);
     let weights = payout_window_weights(&world.store, &on_middle.header).unwrap();
-    assert!(!weights.contains_key(&miner(1)));
+    assert!(!weights.miners.contains_key(&miner(1)));
     let expected: u128 = middle
         .iter()
         .map(|id| world.store.get(id).unwrap().header().share_difficulty)
@@ -223,7 +224,7 @@ fn the_payout_window_is_2160_direct_ancestors() {
     // One share earlier, miner 1's share is the oldest in the window.
     let on_earlier = world.child_of(&middle[2_158], miner(4), START + 100_000);
     let weights = payout_window_weights(&world.store, &on_earlier.header).unwrap();
-    assert_eq!(weights[&miner(1)], 5_000);
+    assert_eq!(weights.miners[&miner(1)], 5_000);
 
     // One share later, miner 3's share has pushed out one of miner 2's.
     let on_last = world.child_of(&last, miner(4), START + 100_000);
@@ -234,8 +235,8 @@ fn the_payout_window_is_2160_direct_ancestors() {
         .unwrap()
         .header()
         .share_difficulty;
-    assert_eq!(weights[&miner(2)], expected - oldest);
-    assert!(weights.contains_key(&miner(3)));
+    assert_eq!(weights.miners[&miner(2)], expected - oldest);
+    assert!(weights.miners.contains_key(&miner(3)));
 }
 
 // --- The miner's choice of uncles -----------------------------------------------------

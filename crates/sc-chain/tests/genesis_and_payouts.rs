@@ -9,10 +9,11 @@ use common::hex;
 use proptest::prelude::*;
 use sc_chain::genesis::{NETWORK, genesis_block, genesis_candidate, genesis_id, genesis_share};
 use sc_chain::state_root::state_root;
-use sc_chain::{Chain, NativeRuntime, PayoutError, State, divide_miner_pool};
+use sc_chain::{Chain, NativeRuntime, PayoutError, Payouts, State, divide_miner_pool};
 use sc_crypto::{block_candidate_id, block_id, sha3_256, treasury_address};
 use sc_primitives::constants::{GENESIS_NOTE, GENESIS_TIMESTAMP};
 use sc_primitives::{Address, Hash256, Network, Wisps, encode};
+use sc_sharechain::Weights;
 
 fn vector(name: &str) -> &'static str {
     include_str!("vectors/chain_vectors.txt")
@@ -93,6 +94,21 @@ fn miner(index: usize) -> Address {
     }
 }
 
+/// Divides a pool among miners, with nothing to burn.
+fn divide(
+    pool: Wisps,
+    miners: &BTreeMap<Address, u128>,
+    block_miner: Address,
+) -> Result<Vec<(Address, Wisps)>, PayoutError> {
+    let weights = Weights {
+        miners: miners.clone(),
+        burned: 0,
+    };
+    let payouts = divide_miner_pool(pool, &weights, block_miner)?;
+    assert_eq!(payouts.burned, 0);
+    Ok(payouts.miners)
+}
+
 fn numbers(list: &str) -> Vec<u128> {
     if list == "-" {
         return Vec::new();
@@ -125,7 +141,7 @@ fn payouts_match_the_independent_vectors() {
             .map(|(index, wisps)| (miner(index), Wisps::try_from(wisps).unwrap()))
             .collect();
         assert_eq!(
-            divide_miner_pool(pool, &weights, miner(block_miner)),
+            divide(pool, &weights, miner(block_miner)),
             Ok(expected),
             "{name}"
         );
@@ -137,11 +153,11 @@ fn payouts_match_the_independent_vectors() {
 #[test]
 fn an_empty_window_pays_the_whole_pool_to_the_blocks_miner() {
     assert_eq!(
-        divide_miner_pool(41_667, &BTreeMap::new(), miner(3)),
+        divide(41_667, &BTreeMap::new(), miner(3)),
         Ok(vec![(miner(3), 41_667)])
     );
     // A pool of nothing pays nobody.
-    assert_eq!(divide_miner_pool(0, &BTreeMap::new(), miner(3)), Ok(vec![]));
+    assert_eq!(divide(0, &BTreeMap::new(), miner(3)), Ok(vec![]));
 }
 
 #[test]
@@ -149,12 +165,12 @@ fn rounding_dust_goes_to_the_blocks_miner() {
     let weights: BTreeMap<Address, u128> = [(miner(0), 1), (miner(1), 1), (miner(2), 1)].into();
     // 1,000 in thirds is 333 each, and 1 is left.
     assert_eq!(
-        divide_miner_pool(1_000, &weights, miner(1)),
+        divide(1_000, &weights, miner(1)),
         Ok(vec![(miner(0), 333), (miner(1), 334), (miner(2), 333)])
     );
     // The block's miner need not be in the window.
     assert_eq!(
-        divide_miner_pool(1_000, &weights, miner(9)),
+        divide(1_000, &weights, miner(9)),
         Ok(vec![
             (miner(0), 333),
             (miner(1), 333),
@@ -169,13 +185,13 @@ fn weights_past_the_128_bit_limit_are_refused() {
     // The total overflows.
     let weights: BTreeMap<Address, u128> = [(miner(0), u128::MAX), (miner(1), 1)].into();
     assert_eq!(
-        divide_miner_pool(1_000, &weights, miner(0)),
+        divide(1_000, &weights, miner(0)),
         Err(PayoutError::Overflow)
     );
     // The total fits, and the pool times a weight does not.
     let weights: BTreeMap<Address, u128> = [(miner(0), u128::MAX / 2)].into();
     assert_eq!(
-        divide_miner_pool(1_000, &weights, miner(0)),
+        divide(1_000, &weights, miner(0)),
         Err(PayoutError::Overflow)
     );
     // With every weight below 2^64 and a pool below 2^64, nothing can.
@@ -184,10 +200,74 @@ fn weights_past_the_128_bit_limit_are_refused() {
         (miner(1), u128::from(u64::MAX)),
     ]
     .into();
-    assert!(divide_miner_pool(u64::MAX, &weights, miner(0)).is_ok());
+    assert!(divide(u64::MAX, &weights, miner(0)).is_ok());
+}
+
+/// A weight that is burned counts in the total, so everybody gets as much as
+/// if a miner had it who is not paid (Q177).
+#[test]
+fn a_burned_weight_is_paid_to_nobody() {
+    let weights = Weights {
+        miners: [(miner(0), 700), (miner(1), 200)].into(),
+        burned: 100,
+    };
+    assert_eq!(
+        divide_miner_pool(1_000, &weights, miner(0)),
+        Ok(Payouts {
+            miners: vec![(miner(0), 700), (miner(1), 200)],
+            burned: 100,
+        })
+    );
+    // 999 wisps: 699.3, 199.8 and 99.9. All are rounded down, and the dust of
+    // 2 goes to the block's miner, not into the fire.
+    assert_eq!(
+        divide_miner_pool(999, &weights, miner(9)),
+        Ok(Payouts {
+            miners: vec![(miner(0), 699), (miner(1), 199), (miner(9), 2)],
+            burned: 99,
+        })
+    );
+    // The total may pass the limit by the burned weight alone.
+    let weights = Weights {
+        miners: [(miner(0), 1)].into(),
+        burned: u128::MAX,
+    };
+    assert_eq!(
+        divide_miner_pool(1_000, &weights, miner(0)),
+        Err(PayoutError::Overflow)
+    );
 }
 
 proptest! {
+    /// Burning takes from nobody: the others are paid as if a miner outside
+    /// had the burned weight, and that miner's part is what is burned.
+    #[test]
+    fn what_is_burned_is_a_miners_part_without_the_miner(
+        pool in any::<u64>(),
+        weights in prop::collection::btree_map(0usize..20, 1u128..1_000_000_000_000, 0..12),
+        burned in 1u128..1_000_000_000_000,
+        block_miner in 0usize..25,
+    ) {
+        let mut miners: BTreeMap<Address, u128> =
+            weights.into_iter().map(|(index, weight)| (miner(index), weight)).collect();
+        let payouts = divide_miner_pool(
+            pool,
+            &Weights { miners: miners.clone(), burned },
+            miner(block_miner),
+        )
+        .unwrap();
+        miners.insert(miner(99), burned);
+        let mut with_a_miner = divide(pool, &miners, miner(block_miner)).unwrap();
+        let part: Wisps = with_a_miner
+            .iter()
+            .filter(|(address, _)| *address == miner(99))
+            .map(|(_, wisps)| *wisps)
+            .sum();
+        with_a_miner.retain(|(address, _)| *address != miner(99));
+        prop_assert_eq!(payouts.burned, part);
+        prop_assert_eq!(payouts.miners, with_a_miner);
+    }
+
     /// The payouts add up to the pool exactly, nobody outside the window but
     /// the block's miner is paid, and no miner is paid more than their
     /// weight earns plus the dust.
@@ -199,7 +279,7 @@ proptest! {
     ) {
         let weights: BTreeMap<Address, u128> =
             weights.into_iter().map(|(index, weight)| (miner(index), weight)).collect();
-        let payouts = divide_miner_pool(pool, &weights, miner(block_miner)).unwrap();
+        let payouts = divide(pool, &weights, miner(block_miner)).unwrap();
         let total: u128 = payouts.iter().map(|(_, wisps)| u128::from(*wisps)).sum();
         prop_assert_eq!(total, u128::from(pool));
 

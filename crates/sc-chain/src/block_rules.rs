@@ -20,7 +20,7 @@ use crate::runtime::Runtime;
 use crate::state::{State, StateError};
 use crate::state_root::state_root;
 use crate::transition::{
-    RewardError, TransactionError, apply_transaction, credit_rewards, host_settings,
+    RewardError, TransactionError, apply_transaction, credit_rewards_and_burn, host_settings,
     release_matured_buckets,
 };
 
@@ -226,7 +226,8 @@ pub fn cumulative_difficulty_after(
 ///    half: one invalid transaction makes the block invalid.
 /// 3. The host credits the block's rewards. The miner pool is divided by the
 ///    weights of the payout window, which ends at the parent of the block's
-///    own share.
+///    own share. The part of uncles across a lost block that nobody earns is
+///    burned (Q177).
 ///
 /// The parent state is not changed.
 pub fn apply_block(
@@ -256,7 +257,14 @@ pub fn apply_block(
     let rewards = block_rewards(height, total_fees);
     let payouts = divide_miner_pool(rewards.miner_pool, &weights, share_header.miner)
         .map_err(BlockError::Payout)?;
-    credit_rewards(&mut state, height, total_fees, &payouts).map_err(BlockError::Rewards)?;
+    credit_rewards_and_burn(
+        &mut state,
+        height,
+        total_fees,
+        &payouts.miners,
+        payouts.burned,
+    )
+    .map_err(BlockError::Rewards)?;
 
     Ok(state)
 }

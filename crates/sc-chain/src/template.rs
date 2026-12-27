@@ -5,7 +5,6 @@ use std::fmt;
 
 use sc_crypto::{block_candidate_id, tx_root};
 use sc_pow::difficulty::DifficultyError;
-use sc_primitives::constants::SHARE_VERSION;
 use sc_primitives::{Address, Block, BlockCandidate, Hash256, ShareHeader, Transaction};
 use sc_sharechain::StoredShare;
 use sc_sharechain::uncles::choose_uncles;
@@ -65,13 +64,14 @@ pub fn share_header_on(
     now: u64,
 ) -> Result<ShareHeader, TemplateError> {
     let median = median_timestamp_after(chain.shares(), parent);
+    let share_height = parent
+        .height()
+        .checked_add(1)
+        .ok_or(TemplateError::HeightOverflows)?;
     Ok(ShareHeader {
-        version: SHARE_VERSION,
+        version: chain.rule_heights().share_version(share_height),
         chain_id: chain.network().chain_id(),
-        share_height: parent
-            .height()
-            .checked_add(1)
-            .ok_or(TemplateError::HeightOverflows)?,
+        share_height,
         prev_share: *parent.id(),
         uncles: choose_uncles(chain.shares(), parent),
         miner,

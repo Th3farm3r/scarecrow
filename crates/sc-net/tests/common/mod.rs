@@ -212,7 +212,15 @@ impl Net {
                 want.iter().all(|peer| peers.contains(peer))
             });
         }
-        // Let the handshakes and gossip subscriptions settle.
+        // A node ignores what a peer sends by gossip before its handshake, and
+        // reaches only the peers it knows to listen.
+        for &index in indices {
+            wait_until(30, "each has the others' handshake, and is heard", || {
+                let ready = |node: &mut Node| node.network_peers().min(node.listening_peers());
+                self.call(index, ready) >= indices.len() - 1
+            });
+        }
+        // Let the gossip mesh settle.
         std::thread::sleep(Duration::from_millis(600));
     }
 
@@ -352,12 +360,33 @@ impl Net {
     /// Makes node `index` answer as one that holds `headers`, blocks of
     /// newer rules, on top of the blocks it shares with the others.
     pub fn serve_newer(&self, index: usize, headers: Vec<Share>) {
+        self.serve_newer_claiming(index, headers, |node, block, share, _| {
+            node.claim_heights(block, share);
+        });
+    }
+
+    /// [`Net::serve_newer`] that claims just the work those blocks have.
+    pub fn serve_newer_honestly(&self, index: usize, headers: Vec<Share>) {
+        self.serve_newer_claiming(index, headers, Node::claim);
+    }
+
+    fn serve_newer_claiming(
+        &self,
+        index: usize,
+        headers: Vec<Share>,
+        claim: impl FnOnce(&mut Node, u64, u64, u128) + Send + 'static,
+    ) {
         let last = headers.last().unwrap();
         let (block, share) = (last.candidate.height, last.header.share_height + 1_000);
         let base = headers[0].candidate.prev_block;
         self.call(index, move |node| {
-            assert!(node.chain().blocks().get(&base).is_some());
-            node.claim_heights(block, share);
+            let work = node.chain().blocks().get(&base).unwrap();
+            let work = headers
+                .iter()
+                .fold(work.cumulative_difficulty(), |work, share| {
+                    work + share.candidate.block_difficulty
+                });
+            claim(node, block, share, work);
             // Its chain, oldest first: the blocks it shares, then `headers`.
             let blocks = node.chain().blocks();
             let mut chain: Vec<Share> = blocks
@@ -594,6 +623,100 @@ pub fn build_chain_timed(
             .expect("a block on the best block is taken");
     }
     now
+}
+
+/// The heights of rules under which uncles across a lost block count from
+/// `share_height` on.
+pub fn deep_uncles_from(share_height: u64) -> sc_primitives::RuleHeights {
+    sc_primitives::RuleHeights {
+        deep_uncles: Some(share_height),
+    }
+}
+
+/// A chain on disk that a test builds share by share, on any share it likes.
+pub struct Builder {
+    pub chain: sc_chain::Chain,
+    pow: FakePow,
+    pub now: u64,
+}
+
+impl Builder {
+    /// A chain in `dir` whose rules change at `heights`. It goes on with what
+    /// is there.
+    pub fn open(dir: &std::path::Path, heights: sc_primitives::RuleHeights) -> Builder {
+        use sc_chain::{Chain, NativeRuntime, Storage};
+        let storage = Storage::open(dir).expect("a data dir opens");
+        let chain = Chain::with_rule_heights(Box::new(NativeRuntime), storage, heights)
+            .expect("the chain loads");
+        let now = chain.best_share().header().timestamp;
+        let pow = FakePow::new();
+        Builder { chain, pow, now }
+    }
+
+    pub fn best_share(&self) -> Hash256 {
+        *self.chain.best_share().id()
+    }
+
+    /// Adds a share on `parent`, ten seconds later: a block if asked. It
+    /// lists the uncles a miner would.
+    pub fn add(&mut self, parent: &Hash256, miner: Address, is_block: bool) -> Hash256 {
+        self.now += 10;
+        let chain = &self.chain;
+        let share = chain.shares().get(parent).expect("the parent is here");
+        let on = chain.blocks().get(share.newest_block());
+        let on = on.expect("its block is here");
+        let mut header = share_header_on(chain, share, miner, self.now).unwrap();
+        let candidate = candidate_on(chain, on, &header, &[]).unwrap();
+        header.block_commitment = block_candidate_id(&candidate);
+        let needs = if is_block {
+            candidate.block_difficulty.max(header.share_difficulty)
+        } else {
+            header.share_difficulty
+        };
+        header.nonce = u64::try_from(needs).unwrap();
+        if is_block {
+            let block = Block {
+                share_header: header,
+                candidate,
+                transactions: Vec::new(),
+            };
+            let added = self.chain.add_block(&block, self.now, &mut self.pow);
+            added.expect("a valid block is taken")
+        } else {
+            let share = Share { header, candidate };
+            let added = self.chain.add_share(&share, self.now, &mut self.pow);
+            added.expect("a valid share is taken")
+        }
+    }
+
+    /// Adds `blocks` blocks on the best share, each after `shares` plain
+    /// shares. With none, they are two minutes apart, so that the difficulty
+    /// stays where it is.
+    pub fn extend(&mut self, miner: Address, blocks: u64, shares: u64) {
+        for _ in 0..blocks {
+            for _ in 0..shares {
+                self.add(&self.best_share(), miner, false);
+            }
+            if shares == 0 {
+                self.now += BLOCK_GAP;
+            }
+            self.add(&self.best_share(), miner, true);
+        }
+    }
+
+    /// `loser` finds a block and two shares on it, and `winner` two blocks
+    /// beside them, so that the first branch loses. The next shares can list
+    /// it. Returns the lost block and the last share on it.
+    pub fn lose_a_block(&mut self, winner: Address, loser: Address) -> (Hash256, Hash256) {
+        let fork = self.best_share();
+        let block = self.add(&fork, loser, true);
+        let second = self.add(&block, loser, false);
+        let last = self.add(&second, loser, false);
+        let won = self.add(&fork, winner, true);
+        let won = self.add(&won, winner, true);
+        assert_eq!(*self.chain.best_block().id(), won);
+        (block, last)
+    }
 }
 
 /// Copies a data directory, which holds files only.

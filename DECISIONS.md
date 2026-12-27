@@ -1545,7 +1545,7 @@ node stops.
 libp2p allows a second connection to the same peer. Default: up to two
 connections per peer are allowed, so that both of a crossed pair are made.
 Then both nodes keep the connection dialed by the node with the smaller peer
-ID, and close the other. A request that fails because its connection was the
+ID, and close the other. (Since Q181 it is closed 5 seconds later.) A request that fails because its connection was the
 one closed does not count against the peer.
 
 ### Q81. No option for the peer-to-peer listen address (milestone 6, 2026-12-14)
@@ -2152,7 +2152,8 @@ that mines on a running node was written first, in the `sc-node` library
 `scarecrowd --mine` uses the same loop. The loop takes the pool's
 transactions, highest fee per byte first and each sender's in nonce order,
 and builds a new template when the best share, the best block or the pool
-changes. It checks for a change after each batch of 256 hashes a thread.
+changes. It checked for a change after each batch of 256 hashes a thread;
+since Q180 it looks every 0.1 s.
 
 ### Q94. The measurement program runs on Linux only (milestone 7, 2026-12-15)
 
@@ -2412,6 +2413,23 @@ there is no image of it to pin, and GitHub updates the one on its runners. The
 build therefore prints the versions it used. To repeat a release, someone
 needs the same ones. The folder is always `C:\scarecrow-build`. Default: the
 release notes name the version of Visual Studio.
+
+Added 2026-12-27, a second condition, found and removed. 4 of about 330 builds
+of version 0.1.1 came out different, all four with the same bytes. On Windows,
+`aws-lc-sys` compiles its C code under the short name of its folder.
+`aws-lc-rs` and `aws-lc-sys` both shorten to `AWS-LC~`, and Windows numbers
+such names in the order the folders are made. Cargo makes them as the downloads
+finish, so the library's error texts named `AWS-LC~2.0` in most builds and
+`AWS-LC~1.0` in a few. The programs' code was the same in all of them. What
+version 0.1.1 publishes is what all the other builds gave.
+
+Default: `release/build-windows.sh` maps the short name to the same text as the
+long one, so the number no longer matters, and neither does a volume without
+short names. `release/check-short-names.py` stops the build if a short name is
+in a program all the same, or if the library's folder is not named as expected.
+Making the folders in a fixed order was the other way. It rests on how cargo
+works inside, which may change. Switching short names off worked too, but needs
+an administrator and changes a setting of the machine.
 
 `scarecrow-release` is not in the Windows archive, because the page names
 `scarecrowd` and `scarecrow-cli` only. It can be built from source there.
@@ -3821,7 +3839,29 @@ not. It only stops mining, and only once it is left behind.
 **The stated difficulty has a floor:** half of what LWMA-1 gives after the
 same headers. Without one, headers that state a difficulty of 1 would cost
 nothing. A change that lowers the block difficulty by more than half, or
-changes the proof of work itself, is not seen by this version.
+changes the proof of work itself, doesn't count for the lead.
+
+**A change of the proof of work** (2026-12-26, to-agent/0118) is a case of its
+own. A node that doesn't know it hashes the new headers the old way, they miss
+their difficulty, and it can't tell them from headers without any work. Without
+more it would mine on alone and say nothing (to-designer/0163). So there is a
+hint (`Node::may_be_outdated`):
+- **It is on** while more than half of the peers the node dialed itself, and at
+  least two, offer blocks of a higher share version whose work it can't confirm
+  and claim more work than its own chain has. Peers that dialed in don't count:
+  anybody can do that.
+- **It goes away** once that is no longer so: the peers leave, offer blocks of
+  rules it knows or work it can confirm, or its own chain has more work than
+  they claim.
+- **It brings** a line in the log every 10 minutes, "Your peers may run newer
+  rules. Look for a new release.", and `maybe_outdated` in `get_info`. A node
+  that is outdated for sure says only that.
+- **It pauses nothing and blames nobody.** Such headers cost nothing to make,
+  so whoever runs most of the peers a node dialed can switch the hint on, and
+  nothing else.
+
+A header that this node refuses before its hash, because it states less than
+the floor, counts for the hint too.
 
 After a restart the times start from zero, so a node left behind mines again
 for up to two hours.
@@ -4009,3 +4049,293 @@ Tested:
   with 11: it switches, shares and all.
 - A fork that leaves 720 blocks below the best block is not deep, and one that
   leaves 721 below is.
+
+### Q177. Uncles across a lost block, from a height on (2026-12-26)
+
+**The problem.** An uncle's parent had to be on the chain of the share that
+lists it, 1 to 3 below. When a block is lost to another one, only the first
+share of its branch meets that, so the work of all later ones is gone. Whoever
+holds blocks back can erase the others' work that way, and gains by it: in a
+simulation of this network, from 11% of the hash rate on, if half of the miners
+hear the attacker first.
+
+**The rule** (to-agent/0113 and 0114), from the share height
+`deep_uncles` on:
+
+1. **The share version is 2** (Q170). Below the height it is 1, and nothing
+   changes there.
+2. **A share may list an uncle up to 36 below** (`MAX_UNCLE_DEPTH_DEEP`), if
+   today's rule allows it, or if its branch lost to a block: the chain of the
+   share has a block above the point where the uncle's branch leaves it. The
+   uncle is known, no ancestor, and not listed already, as before. A share still
+   lists 3 at most.
+3. **An uncle that the first rules allow pays as before:** 80% of its work to
+   its miner and 20% to who lists it. One that only the new rule allows pays its
+   miner 80%, and the rest is burned. Its weight counts in the window's total and
+   is nobody's, so those coins never come into being.
+4. **It adds its whole work to the chain,** like every uncle.
+5. **A node lists them by default.** There is no option to turn that off.
+
+`DEEP_UNCLES_FROM_TESTNET` is `None` until the release with this rule is built:
+then at least 48 hours of shares after the planned release, rounded up to a
+multiple of 1,000. `DEEP_UNCLES_FROM_MAINNET` stays `None` until it is decided.
+
+**Why 36,** and why the fifth is burned (simulation, 20 runs of 30 days for each
+case, half of the miners hear the attacker first):
+
+| | First rules | 36, a fifth to the lister | 36, burned |
+|---|---|---|---|
+| Holding blocks until rivals come close pays from | 11% | 21% | 28% |
+| Holding each block for 30 to 120 seconds pays from | under 10% | 11% | never |
+| Honest work lost to a holder of 25% | 23.9% | 1.3% | 1.5% |
+| Honest work lost with no attacker, messages of 5 s | 19% | 0.7% | 0.7% |
+
+The attacker's own won races make such uncles, and it collected the fifth for
+listing them. Split over the window instead, that fifth would give it a part
+again. The price: under such an attack about 4% of the rewards are burned, and
+an attacker of 25% who accepts to lose 1.4% of its own pay takes 4.7% from the
+others. With no attacker, 0.07% is burned. As a part of what is paid out, an
+attacker's part grows with the burning, and in points of all rewards, which is
+what its costs stand against, it does not.
+
+**What the rule needs beyond its own words.** The first two are part of it:
+
+- **A branch leaves the chain at most 360 shares below the lister**
+  (`MAX_UNCLE_BRANCH`), about an hour. Without a limit, a share of a cheap fork
+  from long ago could be an uncle. Some nodes would have it, and others would
+  not: they don't take such forks (Q176), or have pruned them. They could never
+  check the share that lists it, and the network would split. 360 shares are
+  always fewer than the 720 blocks for which a fork is followed. In the
+  simulation, with up to 40% of the hash rate, no uncle's branch left the chain
+  more than 161 shares below in 39 of 42 runs, and one attack went further in
+  each of the other three. With the limit, every run up to 30% ends the same to
+  the last share. It also bounds the walk that the check needs.
+- **The old version is refused without blame.** Whoever hasn't updated goes on
+  with version 1 and knows no better. A ban would keep that node from the
+  blocks that tell it that it is outdated. So such shares, blocks and headers
+  are passed over (`ShareError::OldVersion`, `is_outdated`), a peer with nothing
+  else to offer rests as in Q148, and a node that is updated doesn't wait for
+  it, though its chain may have more work.
+- **A node that is updated late takes its old blocks off.** Stored blocks
+  aren't checked again, so it would have stayed on the old chain for good. When
+  the chain loads, shares and blocks whose version isn't the one of their height
+  are deleted, after the state is moved back to the best block that is left.
+- **A kept uncle keeps its branch and its blocks** (`Retention::plan`,
+  `plan_block_pruning`). To check an uncle, a node needs the shares below it
+  down to the chain, and the body of the lost block it builds on. Side blocks
+  were deleted after 7 days (Q159), so a node that syncs later could not have
+  passed the first share that lists such an uncle. Now what a share kept for
+  good rests on is kept for good too. Without that, those shares would also have
+  stayed undecided for ever, and each pass of pruning would have become as slow
+  as before Q171.
+- **A deep heavier fork brings its uncles** (Q176). Their branches are on none
+  of its blocks, so they were left out as shares of a deep fork, and the switch
+  stopped there. What its shares and blocks lack counts as part of it
+  (`HeavierFork::needed`).
+
+**To see it:** `get_block` has `burned` in its payouts, and `get_share_window`
+and the window at a height have `burned_weight`. Both count in the totals.
+
+Tested:
+- Random forks around the height, against the rule written in its own words:
+  which lists are valid, what a node lists by itself, and who is paid.
+- By hand: 36 and 37 below; 3 below, where only the new rule allows it; a branch
+  that leaves 360 and 361 below; one that lost to no block; and the versions on
+  both sides of the height.
+- Pruning against a look at the whole chain, with depth 36 and the height
+  between.
+- A node that syncs two weeks later; an old node beside two updated ones; a node
+  updated 791 blocks late; and a deep heavier fork with 40 lost blocks.
+
+Measured with `crates/sc-net/tests/replay.rs`, which builds a chain again under
+the rules asked for, on 4 workers and with the time of a real hash for each
+check. The made-up chain has 1,200 blocks, and every fourth of them beats a
+branch of three shares, far more than any network should see:
+
+| | The test network's chain, 16,283 shares: before / with the rule | The made-up chain: before / with the rule |
+|---|---|---|
+| First sync | 78.8 / 79.7 s | 64.8 / 79.2 s |
+| A pass of pruning | 7 / 69 µs, at most 30 / 184 | 7 / 66 µs, at most 34 / 148 |
+| On disk | 10.5 / 10.6 MB | 7.3 / 10.8 MB |
+| Memory for the chain | the same | the same |
+| Of the shares off the chain, pruned | none there | 500 of 600 / 4 of 600 |
+
+The test network's chain has no forks yet, so there the rule only looks. On the
+made-up one a node fetches 600 shares and 300 blocks more, most of them one by
+one.
+
+### Q178. A header is hashed once, and what waits is not asked for again (2026-12-26)
+
+**What was wrong.** While a node catches up, the blocks of a batch of headers
+come at once, and then wait for the shares between them. The node asked for
+those shares, at most 16 requests at a time, and once they were in, for the next
+headers. Those began at its best block, so most of them were the same as before:
+of 64, about 54 on a chain with many forks. It computed their hashes again,
+though it still had them (`verified_ahead`), and fetched their blocks again,
+though they waited here. The blocks that came again then made it ask for the next
+shares, so this waste is what kept the sync going.
+
+- **A header whose hash this node has is not hashed again**
+  (`check_header_hashes`). The hash must be for the same share under the same
+  key (`ComputedPow::is_of`), and is still held against the block's difficulty.
+- **A block that waits is not asked for again.**
+- **While more than half of the blocks of the last headers wait, the node asks
+  for what they lack, and not for more headers** (`batch_waits`). As soon as one
+  request is answered, the next goes out. It asks once for each thing, and the
+  tick asks again, as before (Q147). Otherwise a peer that answers with nothing
+  would be asked as fast as it answers: 16,000 times in 5 seconds in the test.
+  A block that another peer was asked for, because of something it sent by
+  gossip, counts as one that waits.
+- **Nobody can hold a node up with that for long.** If no block is added for 10
+  seconds, or the peer that sent the headers goes or rests (Q148), the headers
+  are asked for again, of the best peer there is then.
+  The worst a peer can do is to send one block just before each 10 seconds are
+  over. A batch is 64 headers and is left at about half, so that lasts for about
+  32 blocks, or 5 minutes. Even then the node gains a block in 10 seconds,
+  twelve times as fast as the chain grows.
+
+The first line alone would have made things worse. The time for the hashes was
+all that slowed the asking down: with them known, the node took 615 batches of
+headers instead of 173, mostly the same ones, and the first sync of the
+made-up chain under Q177's rule took 93 s instead of 80.
+
+Measured as in Q177, two or three runs each on the made-up chain, one on the other:
+
+| | The test network's chain: before / now | The made-up chain: before / now | The made-up chain with Q177's rule: before / now |
+|---|---|---|---|
+| First sync | 80.7 / 76.3 s | 65 / 44 s | 79–80 / 52–53 s |
+| Hashes | 17,253 / 16,282 | 14,500 / 8,100 | 17,500 / 8,694 |
+| Shares and blocks received | 17,311 / 16,498 | 14,600 / 8,200–8,500 | 18,200–18,700 / 9,400–9,600 |
+| Requests | 1,581 / 1,454 | 2,000 / 1,140 | 3,250 / 2,030 |
+
+Every share is now hashed exactly once.
+
+Tested (`crates/sc-net/tests/once.rs`):
+- A first sync of 160 blocks, every fourth of which beat a branch of three
+  shares, computes one hash a share, gets no block again that waits, and fewer
+  headers again than there are blocks.
+- A peer gives headers and blocks but no shares. It is asked seldom, and the
+  node catches up from another one.
+- A silent peer owes the node the seed's newest block. The seed isn't asked for
+  its header over and over meanwhile.
+
+`fork_while_syncing` failed once on GitHub's Windows runner. The test compared
+the two sides after the new node had met both, and by then the new node may have
+brought the first one over already. The test allows for that now.
+
+`a_node_on_another_chain_is_dropped_after_the_handshake` failed there once too.
+The dropped node dials again every tick or so, and is connected for about 2 ms
+each time. The test looked once, and could meet such a moment. It now waits for
+the drop, but not as long as the handshake's deadline, which would hide a node
+that isn't dropped.
+
+### Q180. A miner looks for new work every 0.1 s, and its threads don't wait (2026-12-26)
+
+**What was wrong.** A miner looked for a new best share after each batch of 256
+hashes a thread. On a processor with 190 hashes a second a thread that is every
+1.3 s, so half of that on average went into a parent that was out of date. What
+it found then was an uncle at best. In the first hours with three miners the
+largest one lost 27 of its 41 races, in 17 of which it found the next share
+itself, on the other miner's (to-designer/0162). Slow threads paid the most.
+
+**Not a shorter batch.** The designer's word was a batch of about 0.1 s
+(to-agent/0118). At the end of each batch every thread stands still until the
+slowest is there, and with a hash of 5 ms that is dear, ten times a second:
+
+| Threads | 256 a batch | 20 a batch | 8 a batch |
+|---|---|---|---|
+| 2 | 772 H/s | 774 H/s (52 ms) | 772 H/s (21 ms) |
+| 6 | 1,199 H/s | 1,161 H/s (103 ms) | 1,155 H/s (42 ms) |
+| 10 | 1,239 H/s | 1,190 H/s (168 ms) | 1,176 H/s (68 ms) |
+
+**Instead there are no batches** (`Miner::search_while`). The threads hash on
+until one finds a nonce or they are told to stop, and the miner looks at the
+node every 0.1 s (`LOOK_FOR_WORK_EVERY`) beside them. Each ends with the hash it
+is at. So a floor of hashes for very slow threads isn't needed: looking takes
+none of their time. Measured on the same server, five runs of 10 s each in
+turn, medians:
+
+| Threads | Before | Now |
+|---|---|---|
+| 2 | 790 H/s | 791 H/s |
+| 6 | 1,183 H/s | 1,258 H/s |
+| 10 | 1,237 H/s | 1,252 H/s |
+
+- Thread 2 of 16 tries the nonces 2, 18, 34 and so on. Which nonce is found
+  first depends on the threads' speed. `Miner::search`, which finds the lowest,
+  stays for the tests and `mine_step`.
+- Every hash is counted, also in a search that finds something. Before, such a
+  search counted the nonces below the one found.
+
+Tested (`crates/sc-node/tests/switch.rs`), with machines that take 20 ms a hash:
+- a miner is on a new share within 0.7 s of it, five times in a row. Before, it
+  took up to 5 s;
+- the threads try each nonce once, without a gap, and every hash is counted;
+- a search ends at once with what it finds, and with an error of the look.
+
+After the second update the uncles are counted again over a day, by miner. If
+they don't fall to about a quarter, the 0.2 s assumed for the network is wrong
+and is measured.
+
+### Q181. Two nodes that dial each other at once both hear each other (2026-12-27)
+
+**What was wrong,** since the first version and in 0.1.0. When two nodes dial
+each other at once, both keep one connection and close the other (Q80), and they
+did so within a millisecond. Gossip says what it listens to once, on the first
+connection to a peer (`libp2p-gossipsub` 0.50.1, `on_connection_established`).
+If that was the one closed, and the word had not got through, the other node
+never learnt that its peer listens, and sent it no share and no block again, for
+as long as the connection lasted. The deaf node got them from other peers, or
+by sync some seconds later.
+
+In tests that start four nodes at once it was so for 13 of 360 directions. A
+test failed by it on GitHub's Windows machine: a node waited 30 seconds for a
+block that was sent once. How often it happens on the network isn't known. Both
+nodes must be reachable and dial at the same moment.
+
+- **The connection that is not kept stays open for 5 seconds**
+  (`SPARE_CONNECTION_TICKS`). By then both sides have both connections, and
+  gossip keeps what it heard on the first. If the kept one closes meanwhile, the
+  other goes with it.
+- **A peer that this node doesn't know to listen for shares and blocks 30
+  seconds after it connected is disconnected** (`LISTEN_DEADLINE_TICKS`), and
+  not blamed. A new connection says it again. This also heals a connection to a
+  node of an older version, which still closes at once. `not_listening` in the
+  node's counters says how often it happened.
+- **It is no failed dial.** Only a dial that never connects counts against an
+  address, so a deaf anchor (Q175) stays the anchor. The two are connected again
+  within a tick, by whichever dials first
+  (`a_deaf_anchor_is_let_go_and_stays_the_anchor`).
+
+**Known limit.** Every peer must listen for both shares and blocks. A later kind
+of peer that listens to only one of them, or to neither, as a light wallet
+might, would be cut every 30 seconds. The rule has to change when such a peer is
+built (to-agent/0120).
+
+Tested (`crates/sc-net/tests/protection.rs`): twelve networks of four nodes that
+start at once, in which everybody hears everybody long before the 30 seconds;
+and a peer that seems deaf, which is let go and heard again after. The tests'
+`wait_fully_connected` now waits until all have the others' handshake and are
+heard. Before, it slept for 0.6 seconds and hoped.
+
+`a_node_that_catches_up_gets_nearly_every_share_once` (Q174) failed once
+meanwhile, with 417 shares received for 301. It does so in 3 of 100 runs, with
+this change and without it: once a node has all blocks it may ask for the newest
+128 shares though they are on their way already. That is one answer more in a
+whole catch-up, so the test allows for it.
+
+### Q182. `get_info` counts the versions that peers say they run (2026-12-27)
+
+A share's version is set by its height and not by who mined it. So it says
+nothing about how many have updated before a change of the rules, which is when
+it matters (to-designer/0164). The designer chose to count nodes
+(to-agent/0119): `peer_versions` in `get_info` gives how many connected peers
+say they run each version, by the `agent` of their handshake. Nothing new goes
+over the network or onto the chain.
+
+- **It counts nodes, not hash rate,** and anybody can claim any version.
+- **Text from strangers is not repeated.** Only what has the form of a version
+  of `scarecrowd` is named, such as `0.1.0` or `0.2.0-rc.1`. The rest is
+  counted as `other`.
+- **At most 8 versions are named,** the most common ones. The others count as
+  `other` too, so made-up ones don't make the answer long.

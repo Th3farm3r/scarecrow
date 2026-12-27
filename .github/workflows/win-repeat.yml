@@ -1,5 +1,5 @@
-# Test only: two ways to keep short folder names out of the Windows build, each
-# with the folders made in the usual order and in the other one.
+# Test only: builds the Windows release again and again, with the two folders of
+# the crypto library made in either order, and compares every archive.
 name: Windows builds, again and again
 on:
   push:
@@ -11,13 +11,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        way: [names, map]
-        swap: [0, 1]
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     runs-on: windows-2025
-    timeout-minutes: 60
-    env:
-      WAY: ${{ matrix.way }}
-      SWAP: ${{ matrix.swap }}
+    timeout-minutes: 150
     defaults:
       run:
         shell: bash
@@ -29,11 +25,12 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install NASM
         run: ci/install-nasm.sh
-      - name: Build
-        run: release/build-windows.sh "$RUNNER_TEMP/one"
-      - name: Keep the parts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: way-${{ matrix.way }}-${{ matrix.swap }}
-          path: ${{ runner.temp }}/one
-          retention-days: 7
+      - name: Build again and again
+        run: |
+          end=$(( $(date +%s) + 110 * 60 )); n=0
+          while [ "$(date +%s)" -lt "$end" ]; do
+            n=$((n + 1)); out="$RUNNER_TEMP/builds/$n"
+            SWAP=$((n % 2)) release/build-windows.sh "$out" >"$RUNNER_TEMP/log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/log"; exit 1; }
+            echo "BUILD $n $(cut -c1-64 "$out/SHA256SUMS-windows") $(grep '^SHORT' "$RUNNER_TEMP/log") $(grep '^no short' "$RUNNER_TEMP/log")"
+            rm -rf "$out"
+          done

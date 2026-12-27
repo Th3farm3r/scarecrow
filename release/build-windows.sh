@@ -51,33 +51,30 @@ export MSYS2_ARG_CONV_EXCL='*'
 
 target=x86_64-pc-windows-msvc
 cd "$root/source"
-if [ "${WAY:-}" = names ]; then
-    fsutil 8dot3name query C: || true
-    fsutil 8dot3name set C: 1
-fi
 cargo fetch --locked --target $target
-# Trial: WAY is names (no short names on the volume) or map (the short form is
-# mapped too). SWAP makes the folders again in the order that gave other bytes.
-crates=$(echo "$root"/cargo/registry/src/*)
+
+# Trial only: every other build makes the two folders in the other order.
 if [ "${SWAP:-0}" = 1 ]; then
-    mv "$crates"/aws-lc-rs-* "$root/held-rs"; mv "$crates"/aws-lc-sys-* "$root/held-sys"
-    rs=aws-lc-rs-1.20.0; sys=aws-lc-sys-0.48.0
+    crates=$(echo "$root"/cargo/registry/src/*)
+    rs=$(basename "$crates"/aws-lc-rs-*); sys=$(basename "$crates"/aws-lc-sys-*)
+    mv "$crates/$rs" "$root/held-rs"; mv "$crates/$sys" "$root/held-sys"
     mv "$root/held-sys" "$crates/$sys"; mv "$root/held-rs" "$crates/$rs"
 fi
-short=$(cygpath --dos "$crates"/aws-lc-sys-*)
-echo "TRIAL short name $short"
-if [ "${WAY:-}" = map ]; then
-    long=$(basename "$crates"/aws-lc-sys-*)
-    CFLAGS="$CFLAGS -pathmap:$short=cargo\\registry\\src\\$(basename "$crates")\\$long"
-    export CFLAGS CXXFLAGS="$CFLAGS"
-    echo "TRIAL flags $CFLAGS"
-fi
+echo "SHORT $(cygpath --dos "$root"/cargo/registry/src/*/aws-lc-sys-*)"
+
+# aws-lc-sys compiles its C code under the short name of its folder, such as
+# AWS-LC~2.0. Windows numbers short names in the order the folders are made,
+# and cargo makes them as the downloads finish. So the short name is mapped to
+# the same text as the long one (Q129). Where Windows keeps no short names,
+# this is the long name once more.
+for folder in "$root"/cargo/registry/src/*/aws-lc-sys-*; do
+    name=${folder#"$root"/}
+    CFLAGS="$CFLAGS -pathmap:$(cygpath --dos "$folder")=$(echo "$name" | tr / '\\')"
+done
+export CFLAGS CXXFLAGS="$CFLAGS"
+
 cargo build --frozen --release --target $target --package sc-node --package sc-wallet --package sc-release --bins
-# Trial only: the checksums of every part, and the parts themselves if a
-# program differs from the known ones.
-(cd "$root/target" && find . -type f \( -name '*.rlib' -o -name '*.lib' -o -name '*.obj' -o -name '*.o' -o -name '*.exe' -o -name '*.dll' -o -name '*.rmeta' \) -print0 | sort -z | xargs -0 sha256sum) >"$out/parts.txt"
-(cd "$root/target/$target/release" && sha256sum scarecrowd.exe scarecrow-cli.exe scarecrow-release.exe | sed "s/^/TRIAL /")
-python -I "$repository/measure/paths.py" "$(windows "$root/target/$target/release")"
+python -I release/check-short-names.py "$(windows "$root/target/$target/release")"
 # Named in the log, because another version may give other bytes.
 cmake --version | head -n 1
 nasm --version

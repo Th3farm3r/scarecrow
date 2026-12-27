@@ -200,6 +200,61 @@ fn assert_status(answer: &str, status: u16) {
 }
 
 #[test]
+fn the_versions_of_peers_are_counted_and_no_other_text_is_repeated() {
+    let count = |agents: &[&str]| -> Vec<(String, usize)> {
+        sc_node::rpc::peer_versions(agents.iter().copied())
+            .into_iter()
+            .collect()
+    };
+    let named = |name: &str, count| (name.to_string(), count);
+    assert_eq!(count(&[]), vec![]);
+    assert_eq!(
+        count(&[
+            "scarecrowd/0.1.0",
+            "scarecrowd/0.2.0-rc.1",
+            "scarecrowd/0.1.0"
+        ]),
+        vec![named("0.1.0", 2), named("0.2.0-rc.1", 1)]
+    );
+    for strange in [
+        "",
+        "scarecrowd/",
+        "scarecrowd/0.1",
+        "scarecrowd/0.1.0.0",
+        "scarecrowd/0.1.0-rc.",
+        "scarecrowd/0.1.0-beta",
+        "scarecrowd/0.1.00000",
+        "scarecrowd/0.1.0 <b>",
+        "scarecrowd/buy.my.coin",
+        "Scarecrowd/0.1.0",
+        "0.1.0",
+    ] {
+        assert_eq!(count(&[strange]), vec![named("other", 1)], "{strange}");
+    }
+    // Made-up versions don't make the list long, nor push real ones out.
+    let mut many: Vec<String> = (0..60).map(|n| format!("scarecrowd/9.9.{n}")).collect();
+    many.extend([
+        "scarecrowd/0.1.0".to_string(),
+        "scarecrowd/0.1.0".to_string(),
+    ]);
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let counted = count(&many);
+    assert_eq!(counted.len(), 9);
+    assert!(counted.contains(&named("0.1.0", 2)) && counted.contains(&named("other", 53)));
+}
+
+#[test]
+fn get_info_counts_the_versions_of_connected_peers() {
+    let net = Net::start(3);
+    net.wait_fully_connected(&[0, 1, 2]);
+    let served = Served::local(&net, 0, cookie("versions"));
+    let own = env!("CARGO_PKG_VERSION");
+    wait_until(10, "both have shaken hands", || {
+        served.ok("get_info", vec![])["peer_versions"][own] == 2
+    });
+}
+
+#[test]
 fn the_read_methods_report_the_chain() {
     let net = Net::start(1);
     net.mine_blocks(0, *ALICE, 3, &[0]);
@@ -589,7 +644,10 @@ fn an_outdated_node_says_so_and_one_left_behind_does_not_mine() {
     });
     assert_eq!(served.ok("get_info", vec![])["outdated"], false);
     net.pass_minutes(0, 31);
-    assert_eq!(served.ok("get_info", vec![])["outdated"], true);
+    let info = served.ok("get_info", vec![]);
+    assert_eq!(info["outdated"], true);
+    // It knows for sure, so there is no hint.
+    assert_eq!(info["maybe_outdated"], false);
     net.pass_minutes(0, 90);
     // Switched on only now: before, it would have begun.
     served.ok("start_mining", vec![text(&net, &ALICE).into(), 2.into()]);

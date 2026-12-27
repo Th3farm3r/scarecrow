@@ -29,17 +29,18 @@ use jsonrpsee::types::{ErrorObjectOwned, Params};
 use jsonrpsee::{PendingSubscriptionSink, SubscriptionMessage};
 use sc_chain::emission::block_rewards;
 use sc_chain::lock_schedule::{bucket_day, maturity_height};
-use sc_chain::payout::divide_miner_pool;
+use sc_chain::payout::{Payouts, divide_miner_pool};
 use sc_chain::{Chain, StoredBlock};
 use sc_crypto::{decode_address, encode_address, transaction_id};
 use sc_net::{Node, NodeClient, NodeEvent};
 use sc_primitives::constants::PAYOUT_WINDOW_SHARES;
 use sc_primitives::{Address, Hash256, Network, Share, Transaction};
 use sc_sharechain::StoredShare;
-use sc_sharechain::weights::{miner_weights, payout_window_weights};
+use sc_sharechain::weights::{WeightError, miner_weights, payout_window_weights};
 use sc_sharechain::window::share_difficulty_after;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::memory;
 use crate::mining::wallet_can_sign_for;
@@ -122,6 +123,8 @@ pub struct Info {
     /// Connected peers on this network: those that have sent their
     /// handshake. A node of another chain or protocol version is not one.
     pub peers: usize,
+    /// How many of them say they run each version: see [`peer_versions`].
+    pub peer_versions: BTreeMap<String, usize>,
     /// Whether the node is catching up with its peers.
     pub syncing: bool,
     /// Whether this machine's clock seems slow: most recent shares from peers
@@ -130,6 +133,10 @@ pub struct Info {
     /// Whether the network has moved on to rules this version does not know:
     /// it needs the newest release.
     pub outdated: bool,
+    /// Whether most peers this node dialed offer blocks of newer rules whose
+    /// proof of work it can't confirm. It may need a new release, and can't
+    /// tell for sure.
+    pub maybe_outdated: bool,
     /// The RandomX mode in use: `fast` while the node mines, and `light`
     /// while it only verifies.
     pub randomx_mode: String,
@@ -240,6 +247,9 @@ pub struct PayoutsView {
     pub fees: Amount,
     /// What the treasury receives, unlocked.
     pub treasury: Amount,
+    /// What nobody receives: a fifth of each uncle across a lost block in the
+    /// window. The reward and the fees hold it.
+    pub burned: Amount,
     /// The height at which the miners' payouts unlock.
     pub unlocks_at_height: u64,
     /// Each miner's payout, locked, in address order.
@@ -305,8 +315,10 @@ pub struct ShareWindowView {
     /// The share the window ends at: the best share, which the next block
     /// builds on.
     pub ends_at: Tip,
-    /// The sum of the weights.
+    /// The sum of the weights, what is burned included.
     pub total_weight: String,
+    /// The weight whose part of the pool nobody receives.
+    pub burned_weight: String,
     /// The next block's miner pool before fees, in wisps.
     pub next_block_miner_pool: Amount,
     /// The miners, in address order.
@@ -594,8 +606,8 @@ fn block_payouts(chain: &Chain, stored: &StoredBlock) -> Option<PayoutsView> {
             total.checked_add(transaction.body.fee)
         })?;
     let rewards = block_rewards(stored.height(), fees);
-    let miners = if stored.height() == 0 {
-        Vec::new()
+    let payouts = if stored.height() == 0 {
+        Payouts::default()
     } else {
         let weights = payout_window_weights(chain.shares(), &block.share_header).ok()?;
         divide_miner_pool(rewards.miner_pool, &weights, block.share_header.miner).ok()?
@@ -604,8 +616,10 @@ fn block_payouts(chain: &Chain, stored: &StoredBlock) -> Option<PayoutsView> {
         reward: Amount(rewards.reward),
         fees: Amount(fees),
         treasury: Amount(rewards.treasury),
+        burned: Amount(payouts.burned),
         unlocks_at_height: maturity_height(bucket_day(stored.height())),
-        miners: miners
+        miners: payouts
+            .miners
             .into_iter()
             .map(|(address, amount)| Payout {
                 address: encode_address(chain.network(), &address),
@@ -639,6 +653,53 @@ fn enough_memory_to_mine(mining: &MiningControl) -> Option<bool> {
     memory::enough_to_mine()
 }
 
+/// The most versions that [`peer_versions`] names.
+const VERSIONS_NAMED: usize = 8;
+
+/// How many peers say they run each version of `scarecrowd`, by what they
+/// send in their handshake (DECISIONS.md, Q182).
+///
+/// It counts nodes and not hash rate, and anybody can claim any version. What
+/// is no version of `scarecrowd` is counted as `other` and not repeated, for
+/// it is text from strangers. So are the rarest ones past [`VERSIONS_NAMED`].
+pub fn peer_versions<'a>(agents: impl Iterator<Item = &'a str>) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut other = 0;
+    for agent in agents {
+        match agent.strip_prefix("scarecrowd/") {
+            Some(version) if is_version(version) => {
+                *counts.entry(version.to_string()).or_default() += 1;
+            }
+            _ => other += 1,
+        }
+    }
+    let mut named: Vec<(String, usize)> = counts.into_iter().collect();
+    named.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    other += named
+        .drain(VERSIONS_NAMED.min(named.len())..)
+        .map(|(_, count)| count)
+        .sum::<usize>();
+    let mut all: BTreeMap<String, usize> = named.into_iter().collect();
+    if other > 0 {
+        all.insert("other".to_string(), other);
+    }
+    all
+}
+
+/// Whether this is a version such as `0.1.0` or `0.1.0-rc.5`.
+fn is_version(text: &str) -> bool {
+    let is_number = |part: &str| {
+        (1..=4).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let (release, candidate) = match text.split_once("-rc.") {
+        Some((release, candidate)) => (release, Some(candidate)),
+        None => (text, None),
+    };
+    release.split('.').count() == 3
+        && release.split('.').all(is_number)
+        && candidate.is_none_or(is_number)
+}
+
 /// `get_info`. `mines` says whether the node mines, and `enough_memory`
 /// whether it could: neither is asked of the machine on the node's thread.
 pub fn info(node: &Node, mines: bool, enough_memory: Option<bool>) -> Info {
@@ -662,9 +723,15 @@ pub fn info(node: &Node, mines: bool, enough_memory: Option<bool>) -> Info {
         share_difficulty: share_difficulty_after(chain.shares(), best_share)
             .map_or_else(|_| "unknown".to_string(), |d| d.to_string()),
         peers: node.network_peers(),
+        peer_versions: peer_versions(
+            node.peer_views()
+                .iter()
+                .filter_map(|peer| peer.agent.as_deref()),
+        ),
         syncing: node.is_syncing(),
         clock_warning: node.clock_seems_slow(),
         outdated: node.is_outdated(),
+        maybe_outdated: node.may_be_outdated(),
         randomx_mode: if mines { "fast" } else { "light" }.to_string(),
         randomx_jit: sc_pow::randomx::default_engine() == sc_pow::randomx::Engine::Jit,
         enough_memory_to_mine: enough_memory,
@@ -746,8 +813,10 @@ pub fn account(node: &Node, address: Address) -> AccountView {
 struct WindowPayouts {
     /// That block's miner pool before fees.
     pool: u64,
-    /// The sum of the weights.
+    /// The sum of the weights, what is burned included.
     total: u128,
+    /// The weight whose part of the pool nobody receives.
+    burned: u128,
     /// Each miner, its weight and its share of the pool, in address order.
     rows: Vec<(Address, u128, u64)>,
 }
@@ -760,37 +829,48 @@ fn window_payouts(chain: &Chain) -> Result<WindowPayouts, ErrorObjectOwned> {
         .map_err(|error| ErrorObjectOwned::owned(-32603, error.to_string(), None::<()>))?;
     let next_height = chain.best_block().height().saturating_add(1);
     let pool = block_rewards(next_height, 0).miner_pool;
-    let total: u128 = weights.values().sum();
+    let total = weights.total().ok_or_else(|| {
+        ErrorObjectOwned::owned(-32603, WeightError::WeightOverflows.to_string(), None::<()>)
+    })?;
     // Dust and an empty window go to the block's miner; no one in
     // particular here, so the treasury address stands in and is left out.
     let payouts = divide_miner_pool(pool, &weights, sc_crypto::treasury_address())
         .map_err(|error| ErrorObjectOwned::owned(-32603, error.to_string(), None::<()>))?;
     let rows = weights
+        .miners
         .iter()
         .map(|(miner, weight)| {
             let paid = payouts
+                .miners
                 .iter()
                 .find(|(address, _)| address == miner)
                 .map_or(0, |(_, amount)| *amount);
             (*miner, *weight, paid)
         })
         .collect();
-    Ok(WindowPayouts { pool, total, rows })
+    Ok(WindowPayouts {
+        pool,
+        total,
+        burned: weights.burned,
+        rows,
+    })
 }
 
 /// `get_share_window`.
 pub fn share_window(node: &Node) -> Result<ShareWindowView, ErrorObjectOwned> {
     let chain = node.chain();
-    let WindowPayouts { pool, total, rows } = window_payouts(chain)?;
+    let window = window_payouts(chain)?;
     let best = chain.best_share();
     Ok(ShareWindowView {
         ends_at: Tip {
             height: best.height(),
             id: best.id().to_string(),
         },
-        total_weight: total.to_string(),
-        next_block_miner_pool: Amount(pool),
-        miners: rows
+        total_weight: window.total.to_string(),
+        burned_weight: window.burned.to_string(),
+        next_block_miner_pool: Amount(window.pool),
+        miners: window
+            .rows
             .into_iter()
             .map(|(address, weight, payout)| WindowMiner {
                 address: encode_address(chain.network(), &address),

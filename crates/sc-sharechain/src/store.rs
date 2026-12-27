@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use borsh::{BorshDeserialize, BorshSerialize};
 use sc_crypto::share_id;
 use sc_pow::meets_difficulty;
-use sc_primitives::{Hash256, Hashes, Share, ShareHeader};
+use sc_primitives::{Hash256, Hashes, RuleHeights, Share, ShareHeader};
 
 use crate::check::CheckedShare;
 
@@ -123,6 +123,8 @@ pub struct ShareStore {
     /// The IDs of the shares at each height, in order of arrival.
     by_height: BTreeMap<u64, Hashes>,
     genesis_id: Hash256,
+    /// The heights from which the share rules change.
+    heights: RuleHeights,
     /// The arrival number the next share gets. It only grows, so pruning
     /// never makes two shares share a number.
     next_arrival: u64,
@@ -131,13 +133,14 @@ pub struct ShareStore {
 impl ShareStore {
     /// A store that holds only the genesis share. The genesis share is not
     /// checked: it has no parent and no proof of work, and it is a constant.
-    pub fn new(genesis: Share) -> ShareStore {
+    pub fn new(genesis: Share, heights: RuleHeights) -> ShareStore {
         let genesis_id = share_id(&genesis.header);
         let mut store = ShareStore {
             shares: BTreeMap::new(),
             children: BTreeMap::new(),
             by_height: BTreeMap::new(),
             genesis_id,
+            heights,
             next_arrival: 1,
         };
         store.place(StoredShare {
@@ -174,8 +177,8 @@ impl ShareStore {
     /// A store that holds the genesis share and the shares this node stored
     /// earlier, as [`StoredShare::record`] gave them. They were checked when
     /// they arrived and are not checked again.
-    pub fn load(genesis: Share, mut records: Vec<ShareRecord>) -> ShareStore {
-        let mut store = ShareStore::new(genesis);
+    pub fn load(genesis: Share, heights: RuleHeights, mut records: Vec<ShareRecord>) -> ShareStore {
+        let mut store = ShareStore::new(genesis, heights);
         // Parents first, so that each share finds its parent's newest block.
         records.sort_by_key(|record| record.share.header.share_height);
         for record in records {
@@ -262,6 +265,11 @@ impl ShareStore {
             .or_default()
             .push(stored.id);
         self.shares.insert(stored.id, stored);
+    }
+
+    /// The heights from which the share rules change.
+    pub fn rule_heights(&self) -> RuleHeights {
+        self.heights
     }
 
     /// The ID of the genesis share.
