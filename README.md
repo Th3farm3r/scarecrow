@@ -205,7 +205,7 @@ IP address.
 
 | Method | Parameters | Returns |
 | --- | --- | --- |
-| `get_info` | | Best block and share, their difficulties, the number of peers on this network, whether the node is syncing. Also whether the clock seems slow, whether the network has moved on to rules this version does not know (`outdated`), or may have (`maybe_outdated`), the RandomX mode in use, and whether the machine has the memory to mine |
+| `get_info` | | Best block and share, their difficulties, the number of peers on this network and how many say they run each version (`peer_versions`), whether the node is syncing. Also whether the clock seems slow, whether the network has moved on to rules this version does not know (`outdated`), or may have (`maybe_outdated`), the RandomX mode in use, and whether the machine has the memory to mine |
 | `get_block` | height or block ID | The block, its transactions and what it paid |
 | `get_share` | share ID | The share |
 | `get_account` | address | Spendable balance, nonce, the next nonce counting the pool, locked amounts with unlock heights |

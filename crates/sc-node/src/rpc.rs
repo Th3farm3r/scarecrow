@@ -40,6 +40,7 @@ use sc_sharechain::weights::{WeightError, miner_weights, payout_window_weights};
 use sc_sharechain::window::share_difficulty_after;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use crate::memory;
 use crate::mining::wallet_can_sign_for;
@@ -122,6 +123,8 @@ pub struct Info {
     /// Connected peers on this network: those that have sent their
     /// handshake. A node of another chain or protocol version is not one.
     pub peers: usize,
+    /// How many of them say they run each version: see [`peer_versions`].
+    pub peer_versions: BTreeMap<String, usize>,
     /// Whether the node is catching up with its peers.
     pub syncing: bool,
     /// Whether this machine's clock seems slow: most recent shares from peers
@@ -650,6 +653,53 @@ fn enough_memory_to_mine(mining: &MiningControl) -> Option<bool> {
     memory::enough_to_mine()
 }
 
+/// The most versions that [`peer_versions`] names.
+const VERSIONS_NAMED: usize = 8;
+
+/// How many peers say they run each version of `scarecrowd`, by what they
+/// send in their handshake (DECISIONS.md, Q182).
+///
+/// It counts nodes and not hash rate, and anybody can claim any version. What
+/// is no version of `scarecrowd` is counted as `other` and not repeated, for
+/// it is text from strangers. So are the rarest ones past [`VERSIONS_NAMED`].
+pub fn peer_versions<'a>(agents: impl Iterator<Item = &'a str>) -> BTreeMap<String, usize> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut other = 0;
+    for agent in agents {
+        match agent.strip_prefix("scarecrowd/") {
+            Some(version) if is_version(version) => {
+                *counts.entry(version.to_string()).or_default() += 1;
+            }
+            _ => other += 1,
+        }
+    }
+    let mut named: Vec<(String, usize)> = counts.into_iter().collect();
+    named.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    other += named
+        .drain(VERSIONS_NAMED.min(named.len())..)
+        .map(|(_, count)| count)
+        .sum::<usize>();
+    let mut all: BTreeMap<String, usize> = named.into_iter().collect();
+    if other > 0 {
+        all.insert("other".to_string(), other);
+    }
+    all
+}
+
+/// Whether this is a version such as `0.1.0` or `0.1.0-rc.5`.
+fn is_version(text: &str) -> bool {
+    let is_number = |part: &str| {
+        (1..=4).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let (release, candidate) = match text.split_once("-rc.") {
+        Some((release, candidate)) => (release, Some(candidate)),
+        None => (text, None),
+    };
+    release.split('.').count() == 3
+        && release.split('.').all(is_number)
+        && candidate.is_none_or(is_number)
+}
+
 /// `get_info`. `mines` says whether the node mines, and `enough_memory`
 /// whether it could: neither is asked of the machine on the node's thread.
 pub fn info(node: &Node, mines: bool, enough_memory: Option<bool>) -> Info {
@@ -673,6 +723,11 @@ pub fn info(node: &Node, mines: bool, enough_memory: Option<bool>) -> Info {
         share_difficulty: share_difficulty_after(chain.shares(), best_share)
             .map_or_else(|_| "unknown".to_string(), |d| d.to_string()),
         peers: node.network_peers(),
+        peer_versions: peer_versions(
+            node.peer_views()
+                .iter()
+                .filter_map(|peer| peer.agent.as_deref()),
+        ),
         syncing: node.is_syncing(),
         clock_warning: node.clock_seems_slow(),
         outdated: node.is_outdated(),

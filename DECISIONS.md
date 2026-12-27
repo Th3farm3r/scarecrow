@@ -4297,3 +4297,19 @@ meanwhile, with 417 shares received for 301. It does so in 3 of 100 runs, with
 this change and without it: once a node has all blocks it may ask for the newest
 128 shares though they are on their way already. That is one answer more in a
 whole catch-up, so the test allows for it.
+
+### Q182. `get_info` counts the versions that peers say they run (2026-12-27)
+
+A share's version is set by its height and not by who mined it. So it says
+nothing about how many have updated before a change of the rules, which is when
+it matters (to-designer/0164). The designer chose to count nodes
+(to-agent/0119): `peer_versions` in `get_info` gives how many connected peers
+say they run each version, by the `agent` of their handshake. Nothing new goes
+over the network or onto the chain.
+
+- **It counts nodes, not hash rate,** and anybody can claim any version.
+- **Text from strangers is not repeated.** Only what has the form of a version
+  of `scarecrowd` is named, such as `0.1.0` or `0.2.0-rc.1`. The rest is
+  counted as `other`.
+- **At most 8 versions are named,** the most common ones. The others count as
+  `other` too, so made-up ones don't make the answer long.
