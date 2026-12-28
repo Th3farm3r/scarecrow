@@ -55,6 +55,9 @@ step "Licences, sources and bans ($(cargo deny --version))"
 cargo deny check bans licenses sources
 
 step "Advisories ($(cargo audit --version))"
+# cargo-deny takes what crates.io said when each crate was last asked for here,
+# and misses a crate withdrawn since. This asks again, and changes nothing.
+cargo update --dry-run --quiet
 cargo deny check advisories
 cargo audit
 
