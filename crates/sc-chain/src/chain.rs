@@ -19,7 +19,7 @@ use std::path::Path;
 use sc_crypto::share_id;
 use sc_pow::ProofOfWork;
 use sc_primitives::constants::SHARE_PRUNE_AFTER_SECS;
-use sc_primitives::{Block, Hash256, Network, Share};
+use sc_primitives::{Block, Hash256, Network, RuleHeights, Share, ShareHeader};
 use sc_sharechain::{
     ComputedPow, PowJob, PrunePlan, Retention, ShareError, ShareStore, StoredShare, check_share,
     check_share_with_pow, precheck_share, rules as share_rules,
@@ -113,6 +113,9 @@ pub struct Chain {
     /// (timestamp, ID) of each block that is neither kept for good, being
     /// on the best chain, nor pruned yet (Q159).
     undecided_blocks: BTreeSet<(u64, Hash256)>,
+    /// How many blocks of the rules from before a change were taken off when
+    /// this chain was loaded.
+    taken_off: usize,
 }
 
 /// How long a block off the best chain is kept: until the best block is
@@ -144,21 +147,48 @@ impl Chain {
 
     /// The chain held in `storage`. The host takes its runtime as an
     /// argument.
+    pub fn with_storage(
+        runtime: Box<dyn Runtime>,
+        storage: Storage,
+    ) -> Result<Chain, StorageError> {
+        Chain::with_rule_heights(runtime, storage, NETWORK.rule_heights())
+    }
+
+    /// [`Chain::with_storage`] with rules that change at other heights than
+    /// the network's. Tests use it.
     ///
+    /// A node that is updated only after the rules changed has blocks of the
+    /// old rules above that height, maybe many. They are taken off first: a
+    /// stored block isn't checked again, so the node would stay on the old
+    /// chain (DECISIONS.md, Q177).
+    pub fn with_rule_heights(
+        runtime: Box<dyn Runtime>,
+        storage: Storage,
+        heights: RuleHeights,
+    ) -> Result<Chain, StorageError> {
+        let mut chain = Chain::load(runtime, storage, heights)?;
+        if let Some(blocks) = chain.take_off_blocks_of_other_rules()? {
+            chain = Chain::load(chain.runtime, chain.storage, heights)?;
+            chain.taken_off = blocks;
+        }
+        Ok(chain)
+    }
+
     /// The stored shares and blocks were checked when they arrived and are
     /// not checked again. The state of the best block is read back from the
     /// stored tree, and its root must equal both the root of a tree built
     /// from nothing and the block's `state_root`.
-    pub fn with_storage(
+    fn load(
         runtime: Box<dyn Runtime>,
         storage: Storage,
+        heights: RuleHeights,
     ) -> Result<Chain, StorageError> {
         let genesis_share = genesis_share();
         let genesis_id = share_id(&genesis_share.header);
         storage.prepare(&genesis_id)?;
         let loaded = storage.load()?;
 
-        let shares = ShareStore::load(genesis_share, loaded.shares);
+        let shares = ShareStore::load(genesis_share, heights, loaded.shares);
         let retention = Retention::new(&shares);
         let mut blocks = BlockIndex::new(genesis_id, genesis_block());
         let mut next_block_arrival = 1;
@@ -208,7 +238,68 @@ impl Chain {
             next_block_arrival,
             refused: RefusedBlocks::default(),
             undecided_blocks,
+            taken_off: 0,
         })
+    }
+
+    /// How many blocks were taken off when this chain was loaded, because
+    /// the rules had changed below them before this version was started
+    /// (Q177).
+    pub fn taken_off(&self) -> usize {
+        self.taken_off
+    }
+
+    /// Deletes the stored shares and blocks whose version isn't the one of
+    /// their height, after moving the state to the best block that is left.
+    /// Returns how many blocks, if there was anything. What this chain holds
+    /// in memory is not true to the disk afterwards.
+    fn take_off_blocks_of_other_rules(&mut self) -> Result<Option<usize>, StorageError> {
+        let heights = self.rule_heights();
+        let is_other =
+            |header: &ShareHeader| header.version != heights.share_version(header.share_height);
+        let shares: Vec<Hash256> = self
+            .shares
+            .iter()
+            .filter(|share| is_other(share.header()))
+            .map(|share| *share.id())
+            .collect();
+        if shares.is_empty() {
+            return Ok(None);
+        }
+        // A block builds on the newest block below its share, so one that is
+        // left never builds on one that goes.
+        let (gone, left): (Vec<&StoredBlock>, Vec<&StoredBlock>) = self
+            .blocks
+            .iter()
+            .partition(|block| is_other(&block.block().share_header));
+        let best = left
+            .into_iter()
+            .max_by_key(|block| {
+                let earlier = std::cmp::Reverse(block.arrival());
+                (block.cumulative_difficulty(), earlier)
+            })
+            .expect("the genesis block follows the first rules");
+        let batch = self.storage.begin()?;
+        if *best.id() != self.best_block {
+            let state = self.state_after(best.id())?;
+            self.move_tree_to(&batch, best.id(), state)?;
+            batch.set_best_block(best.id())?;
+        }
+        let blocks = gone.len();
+        for block in gone {
+            batch.delete_block(block.id())?;
+            batch.delete_diff(block.id())?;
+        }
+        for share in &shares {
+            batch.delete_share(share)?;
+        }
+        batch.commit()?;
+        Ok(Some(blocks))
+    }
+
+    /// The heights from which the rules change.
+    pub fn rule_heights(&self) -> RuleHeights {
+        self.shares.rule_heights()
     }
 
     /// The network this chain belongs to.
@@ -659,7 +750,7 @@ impl Chain {
             for pruned in &plan.remove {
                 batch.delete_share(pruned)?;
             }
-            let blocks = self.plan_block_pruning(&id);
+            let blocks = self.plan_block_pruning(&id, &plan);
             for (_, pruned) in &blocks.remove {
                 batch.delete_block(pruned)?;
                 batch.delete_diff(pruned)?;
@@ -844,7 +935,12 @@ impl Chain {
     /// before `new_best`, the new best block: one on its chain is kept for
     /// good, and one off it is removed, unless a block that stays builds on
     /// it (Q159). Children go before their parents.
-    fn plan_block_pruning(&self, new_best: &Hash256) -> BlockPrunePlan {
+    ///
+    /// A share that is kept for good keeps the block it builds on as well:
+    /// the branch of an uncle across a lost block has such a block, and
+    /// nobody can check the uncle without its body (Q177). `shares` is what
+    /// happens to the shares in the same pass.
+    fn plan_block_pruning(&self, new_best: &Hash256, shares: &PrunePlan) -> BlockPrunePlan {
         let cutoff = self
             .blocks
             .get(new_best)
@@ -872,6 +968,19 @@ impl Chain {
         let mut removed = BTreeSet::new();
         for (_, timestamp, id) in off_best {
             let block = self.blocks.get(&id).expect("found above");
+            let mut on_it = self
+                .shares
+                .children_of(&id)
+                .iter()
+                .filter(|child| !shares.remove.contains(child))
+                .filter_map(|child| self.shares.get(child))
+                .peekable();
+            if on_it.peek().is_some() {
+                if on_it.any(|child| self.retention.is_kept(child, shares)) {
+                    plan.keep.push((timestamp, id));
+                }
+                continue;
+            }
             if self
                 .blocks
                 .children(block)

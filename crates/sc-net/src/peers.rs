@@ -764,6 +764,9 @@ pub struct Peer {
     /// Shares and blocks it was the first to bring that were added: what
     /// keeps its slot when inbound slots are full (Q152).
     pub brought: u64,
+    /// Whether the last blocks it offered are of newer rules, and this node
+    /// can't confirm their work (Q170).
+    pub unconfirmed: bool,
 }
 
 /// How long a peer that didn't help with catching up rests first. Short,
@@ -836,6 +839,7 @@ impl Peer {
             sampled: None,
             rest: Rest::default(),
             brought: 0,
+            unconfirmed: false,
         }
     }
 

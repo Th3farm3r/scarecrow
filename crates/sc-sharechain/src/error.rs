@@ -9,8 +9,13 @@ use sc_primitives::Hash256;
 /// Why a share is refused. Each rule has its own reasons.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShareError {
-    /// The header's version is not one this node knows.
+    /// The header's version is not one this node knows, or not yet the one
+    /// of its height.
     UnknownVersion(u8),
+    /// The rules have changed below the header's height, and its version is
+    /// the one from before. Its miner runs an old release, and breaks no rule
+    /// that release knows.
+    OldVersion(u8),
     /// The header is for another network.
     WrongChainId {
         /// The chain ID of this network.
@@ -90,7 +95,8 @@ pub enum ShareError {
     UncleUnknown(Hash256),
     /// The header lists the same uncle twice.
     UncleRepeated(Hash256),
-    /// An uncle's height is not one, two or three below the share's.
+    /// An uncle's height is not one, two or three below the share's, or, once
+    /// uncles across a lost block count, not 1 to 36.
     UncleHeightOutOfRange {
         /// The uncle's height.
         uncle_height: u64,
@@ -101,6 +107,11 @@ pub enum ShareError {
     UncleIsAnAncestor(Hash256),
     /// An uncle's parent is not an ancestor of the share that lists it.
     UncleParentNotAnAncestor(Hash256),
+    /// An uncle's branch did not lose to a block of the share's chain.
+    UncleBranchDidNotLose(Hash256),
+    /// An uncle's branch leaves the share's chain more than 360 shares below
+    /// the share.
+    UncleBranchTooLong(Hash256),
     /// An uncle is already an uncle of an ancestor of the share.
     UncleAlreadyIncluded(Hash256),
     /// The chain's cumulative difficulty would pass the 128-bit limit.
@@ -114,6 +125,10 @@ impl fmt::Display for ShareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ShareError::UnknownVersion(version) => write!(f, "unknown share version {version}"),
+            ShareError::OldVersion(version) => write!(
+                f,
+                "share version {version} is from before the rules changed"
+            ),
             ShareError::WrongChainId { expected, actual } => {
                 write!(f, "share is for chain {actual}, this is chain {expected}")
             }
@@ -177,6 +192,12 @@ impl fmt::Display for ShareError {
             ShareError::UncleIsAnAncestor(id) => write!(f, "uncle {id} is an ancestor"),
             ShareError::UncleParentNotAnAncestor(id) => {
                 write!(f, "the parent of uncle {id} is not an ancestor")
+            }
+            ShareError::UncleBranchDidNotLose(id) => {
+                write!(f, "the branch of uncle {id} did not lose to a block")
+            }
+            ShareError::UncleBranchTooLong(id) => {
+                write!(f, "the branch of uncle {id} leaves the chain too far below")
             }
             ShareError::UncleAlreadyIncluded(id) => {
                 write!(f, "uncle {id} is already an uncle in this chain")

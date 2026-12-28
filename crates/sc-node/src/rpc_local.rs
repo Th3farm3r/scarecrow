@@ -28,7 +28,7 @@ use sc_net::peers::BanTarget;
 use sc_net::traffic::{Bytes, SLICE_SECONDS};
 use sc_net::{Multiaddr, Node, PeerId};
 use sc_primitives::constants::PAYOUT_WINDOW_SHARES;
-use sc_sharechain::weights::miner_weights;
+use sc_sharechain::weights::{WeightError, miner_weights};
 use serde::Serialize;
 
 use crate::rpc::{Tip, invalid, not_found};
@@ -165,8 +165,12 @@ pub struct WindowAt {
     pub ends_at: Tip,
     /// That share's time, in seconds since 1970.
     pub timestamp: u64,
-    /// The sum of the weights, a decimal string.
+    /// The sum of the weights, a decimal string. What is burned counts in
+    /// it.
     pub total_weight: String,
+    /// The weight whose part of a miner pool nobody receives, a decimal
+    /// string.
+    pub burned_weight: String,
     /// The miners, in address order.
     pub miners: Vec<WindowPart>,
 }
@@ -317,7 +321,9 @@ pub fn window_at(node: &Node, share_height: u64) -> Result<WindowAt, ErrorObject
         .ok_or_else(|| not_found(format!("share height {share_height}")))?;
     let weights = miner_weights(shares, at.id(), PAYOUT_WINDOW_SHARES)
         .map_err(|error| ErrorObjectOwned::owned(-32603, error.to_string(), None::<()>))?;
-    let total: u128 = weights.values().sum();
+    let total = weights.total().ok_or_else(|| {
+        ErrorObjectOwned::owned(-32603, WeightError::WeightOverflows.to_string(), None::<()>)
+    })?;
     Ok(WindowAt {
         ends_at: Tip {
             height: at.height(),
@@ -325,7 +331,9 @@ pub fn window_at(node: &Node, share_height: u64) -> Result<WindowAt, ErrorObject
         },
         timestamp: at.share().header.timestamp,
         total_weight: total.to_string(),
+        burned_weight: weights.burned.to_string(),
         miners: weights
+            .miners
             .into_iter()
             .map(|(address, weight)| WindowPart {
                 address: encode_address(chain.network(), &address),

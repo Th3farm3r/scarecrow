@@ -54,12 +54,14 @@ use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, Transport, allow_block_list, connection_limits,
     identity, noise, tcp, yamux,
 };
-use sc_chain::{BlockError, Chain, ChainError, NativeRuntime, StorageError};
+use sc_chain::{BlockError, Chain, ChainError, NativeRuntime, Storage, StorageError};
 use sc_crypto::{sha3_256, share_id};
 use sc_primitives::constants::{
     DEFAULT_P2P_PORT, GENESIS_TIMESTAMP, TIMESTAMP_FUTURE_LIMIT_SECS, TRANSACTION_VERSION,
 };
-use sc_primitives::{Block, BlockCandidate, Hash256, Network, Share, ShareHeader, Transaction};
+use sc_primitives::{
+    Block, BlockCandidate, Hash256, Network, RuleHeights, Share, ShareHeader, Transaction,
+};
 use sc_sharechain::{ComputedPow, KnownBlocks, PowJob, ShareError};
 use tokio::sync::mpsc;
 
@@ -68,7 +70,8 @@ use crate::clock::Clock;
 use crate::codec::Codec;
 use crate::headers::{
     HeaderError, HeaderJob, SideHeaders, check_headers_on, check_newer_headers,
-    header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer, locator, lowest_fork,
+    header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer, is_outdated, locator,
+    lowest_fork,
 };
 use crate::lead::Lead;
 use crate::peers::{
@@ -85,7 +88,7 @@ use crate::protocol::{
 use crate::traffic::{Kind, Meter, Traffic};
 use crate::transport::{TcpFromListenAddress, socket_address};
 use crate::verify::{PowDone, PowFactory, PowPool, catch_up_workers, default_workers};
-use crate::waiting::{Kept, Limits, WaitingList};
+use crate::waiting::{Entry, Kept, Limits, WaitingList};
 
 /// How far, in share heights, an unsolicited share may be from the best
 /// share.
@@ -102,6 +105,13 @@ const CLOCK_SAMPLES: usize = 20;
 /// words.
 pub const OUTDATED: &str = "The network has moved on to rules this version doesn't know. \
                             Get the newest release.";
+
+/// What a node says whose peers offer blocks of newer rules with work it can't
+/// confirm (DECISIONS.md, Q170). The wallet shows the same words.
+pub const MAYBE_OUTDATED: &str = "Your peers may run newer rules. Look for a new release.";
+
+/// How many of the peers a node dialed must offer such blocks, at least.
+const HINTING_PEERS: usize = 2;
 
 /// How long between two warnings that the node is outdated, in seconds.
 const OUTDATED_WARNING_EVERY: u64 = 600;
@@ -136,6 +146,17 @@ const RATE_TICKS: u64 = 5;
 
 /// How many housekeeping ticks a new peer has to send its handshake.
 const HANDSHAKE_DEADLINE_TICKS: u64 = 30;
+
+/// How long the connection that is not kept stays open after two nodes dialed
+/// each other at once. Gossip says what it listens to once, on the first
+/// connection to a peer: closed too soon, that is lost for good (DECISIONS.md,
+/// Q181).
+const SPARE_CONNECTION_TICKS: u64 = 5;
+
+/// A peer that this node doesn't know to listen for shares and blocks after so
+/// many ticks is disconnected: it gets nothing by gossip, and a new connection
+/// says it again (Q181).
+const LISTEN_DEADLINE_TICKS: u64 = 30;
 /// How many ticks an item sent by gossip waits for a block's body before it
 /// is dropped (DECISIONS.md, Q149).
 const BLOCK_WAIT_TICKS: u64 = 60;
@@ -198,6 +219,9 @@ pub struct Config {
     pub tick: Duration,
     /// How many worker threads check proof of work.
     pub pow_workers: usize,
+    /// The heights from which the rules change: the network's own. Tests set
+    /// others.
+    pub rule_heights: RuleHeights,
     /// How many check, in all, while the node catches up and its miner is
     /// off: the ones beyond `pow_workers` run at a lower priority.
     pub catch_up_workers: usize,
@@ -220,6 +244,7 @@ impl Config {
             max_inbound: 64,
             tick: Duration::from_secs(1),
             pow_workers: default_workers(),
+            rule_heights: Network::Testnet.rule_heights(),
             catch_up_workers: catch_up_workers(),
         }
     }
@@ -305,6 +330,11 @@ pub struct NodeStats {
     pub transactions_over_budget: u64,
     /// Shares and blocks received in answers to requests.
     pub items_received: u64,
+    /// Of those, blocks that waited here already (Q178).
+    pub blocks_received_again: u64,
+    /// Headers that came again with a later batch while their blocks waited:
+    /// their hashes were known (Q178).
+    pub headers_received_again: u64,
     /// Requests not sent because what they would ask for waits already in
     /// this node's list of waiting items.
     pub fetch_skipped: u64,
@@ -312,6 +342,9 @@ pub struct NodeStats {
     /// headers with nothing new while it claimed more blocks, or let a
     /// request run out.
     pub no_help: u64,
+    /// Peers disconnected because this node did not know them to listen for
+    /// shares and blocks (Q181).
+    pub not_listening: u64,
     /// Shares and blocks of deep forks with less work, not taken (Q176).
     pub left_out: u64,
     /// Deep forks with less work dropped when they grew too long (Q159).
@@ -540,6 +573,19 @@ struct HeaderBatch {
     unavailable: bool,
 }
 
+/// The blocks of the last batch of headers, while they wait for the shares
+/// between them (DECISIONS.md, Q178).
+#[derive(Debug)]
+struct Batch {
+    /// Who sent the headers.
+    peer: PeerId,
+    blocks: Vec<Hash256>,
+    /// The best block when it was last looked at, and since when it is that.
+    best: Option<(Hash256, Instant)>,
+    /// What its blocks lacked and was asked for. The tick asks again.
+    asked: BTreeSet<Hash256>,
+}
+
 /// A deep fork with less work than the best chain, followed by its headers
 /// alone, from one peer (DECISIONS.md, Q159).
 #[derive(Debug)]
@@ -558,7 +604,20 @@ struct SideFork {
 struct HeavierFork {
     /// Its blocks, and the one they build on.
     blocks: BTreeSet<Hash256>,
+    /// What its shares and blocks lack, and what that lacks in turn: the
+    /// branches of its uncles, which build on none of its blocks (Q177).
+    needed: BTreeSet<Hash256>,
     work: u128,
+}
+
+impl HeavierFork {
+    /// Whether the fork has or needs a share or block with this ID, whose
+    /// candidate builds on the block `on`.
+    fn has(&self, id: &Hash256, on: &Hash256) -> bool {
+        [&self.blocks, &self.needed]
+            .iter()
+            .any(|of_it| of_it.contains(id) || of_it.contains(on))
+    }
 }
 
 /// How many shares and blocks of deep forks a node remembers having left
@@ -632,6 +691,9 @@ pub struct Node {
     book: AddressBook,
     bans: Bans,
     dialing: BTreeMap<ConnectionId, Multiaddr>,
+    /// Connections to peers that have another one, and the tick at which each
+    /// is closed (Q181).
+    spare: Vec<(u64, ConnectionId)>,
     requests: BTreeMap<OutboundRequestId, (PeerId, Pending)>,
     requested: BTreeSet<Hash256>,
     waiting: WaitingList<Item, Source>,
@@ -651,6 +713,8 @@ pub struct Node {
     /// The blocks header sync asked for: the next headers wait for these,
     /// and for nothing else that was asked (DECISIONS.md, Q154).
     sync_blocks: BTreeSet<Hash256>,
+    /// The blocks of the last headers (Q178).
+    batch: Option<Batch>,
     /// The headers of a deep fork with less work (Q159).
     side: Option<SideFork>,
     /// The deep fork whose blocks are being fetched, until the best chain
@@ -665,6 +729,8 @@ pub struct Node {
     lead: Lead,
     /// Whether this node said it is outdated, and when last.
     said_outdated: Option<u64>,
+    /// The same for [`MAYBE_OUTDATED`].
+    said_maybe: Option<u64>,
     clock_samples: VecDeque<bool>,
     last_clock_warning: Option<u64>,
     last_best_block: Hash256,
@@ -840,6 +906,7 @@ impl Node {
             book,
             bans,
             dialing: BTreeMap::new(),
+            spare: Vec::new(),
             requests: BTreeMap::new(),
             requested: BTreeSet::new(),
             waiting: WaitingList::with_limits(WAITING_LIMITS),
@@ -854,12 +921,14 @@ impl Node {
             headers_from: None,
             share_chain_from: None,
             sync_blocks: BTreeSet::new(),
+            batch: None,
             heavier: None,
             left_out: BTreeSet::new(),
             side: None,
             newer: None,
             lead: Lead::default(),
             said_outdated: None,
+            said_maybe: None,
             clock_samples: VecDeque::new(),
             last_clock_warning: None,
             last_best_block,
@@ -918,6 +987,31 @@ impl Node {
             .count()
     }
 
+    /// How many peers this node knows to listen for shares and blocks. For
+    /// tests.
+    #[doc(hidden)]
+    pub fn listening_peers(&self) -> usize {
+        self.listeners().len()
+    }
+
+    /// Stops listening for shares and blocks. For tests of a peer whose word
+    /// that it listens was lost.
+    #[doc(hidden)]
+    pub fn stop_listening(&mut self) {
+        let gossip = &mut self.swarm.behaviour_mut().gossip;
+        gossip.unsubscribe(&self.shares_topic);
+        gossip.unsubscribe(&self.blocks_topic);
+    }
+
+    /// Listens again after [`Node::stop_listening`]. For tests.
+    #[doc(hidden)]
+    pub fn listen_again(&mut self) {
+        let gossip = &mut self.swarm.behaviour_mut().gossip;
+        for topic in [&self.shares_topic, &self.blocks_topic] {
+            gossip.subscribe(topic).expect("a topic of its own");
+        }
+    }
+
     /// How many connections this node dialed, and how many it accepted.
     pub fn connection_counts(&self) -> (usize, usize) {
         let outbound = self.peers.values().filter(|peer| peer.outbound).count();
@@ -969,6 +1063,24 @@ impl Node {
     /// (DECISIONS.md, Q170). The node goes on taking what it can.
     pub fn is_outdated(&self) -> bool {
         self.lead.is_outdated()
+    }
+
+    /// Whether the peers may run newer rules, which this node can't tell for
+    /// sure: more than half of the peers it dialed itself, and at least two,
+    /// claim more work than it has, and what they offer are blocks of a higher
+    /// share version whose proof of work it can't confirm. A change of the
+    /// proof of work looks like this to it (DECISIONS.md, Q170). It is a hint
+    /// and pauses nothing: such headers cost nothing to make.
+    pub fn may_be_outdated(&self) -> bool {
+        let ours = self.chain.best_block().cumulative_difficulty();
+        let (mut dialed, mut hinting) = (0, 0);
+        for peer in self.peers.values().filter(|peer| peer.outbound) {
+            if let Some(handshake) = &peer.handshake {
+                dialed += 1;
+                hinting += usize::from(peer.unconfirmed && handshake.best_block_work > ours);
+            }
+        }
+        !self.is_outdated() && hinting >= HINTING_PEERS && 2 * hinting > dialed
     }
 
     /// Whether that chain is so far ahead, and has been for so long, that
@@ -1052,6 +1164,12 @@ impl Node {
     #[doc(hidden)]
     pub fn anchor(&self) -> Option<Multiaddr> {
         self.book.anchor().map(|(address, _)| address)
+    }
+
+    /// How many dials of the anchor failed in a row. For tests.
+    #[doc(hidden)]
+    pub fn anchor_failures(&self) -> Option<u32> {
+        self.book.anchor().map(|(_, record)| record.failures)
     }
 
     /// The connected peers, for the person who runs the node.
@@ -1227,6 +1345,12 @@ impl Node {
         } else {
             u128::from(block) << 64
         };
+        self.claim(block, share, work);
+    }
+
+    /// Claims these heights and this work in handshakes. For tests.
+    #[doc(hidden)]
+    pub fn claim(&mut self, block: u64, share: u64, work: u128) {
         self.claimed = Some((block, share, work));
     }
 
@@ -1641,8 +1765,10 @@ impl Node {
             return Ok(Outcome::Known);
         }
         // Rules this node does not know: it can neither take the item nor
-        // blame its sender (Q170).
-        if is_newer(item.header()) {
+        // blame its sender (Q170). The same goes for the rules from before a
+        // change: their sender doesn't know yet that they changed, and a ban
+        // would keep it from the blocks that tell it (Q177).
+        if self.is_of_other_rules(item.header()) {
             return Ok(Outcome::Ignored);
         }
         if source.unsolicited() {
@@ -1717,6 +1843,13 @@ impl Node {
         Ok(Outcome::Checking)
     }
 
+    /// Whether a header follows newer rules than this node knows, or the ones
+    /// from before a change below its height.
+    fn is_of_other_rules(&self, header: &ShareHeader) -> bool {
+        let heights = self.chain.rule_heights();
+        is_newer(header, heights) || is_outdated(header, heights)
+    }
+
     /// Whether a share or block belongs to a fork that leaves the best chain
     /// more than [`DEEP_FORK_BLOCKS`] below the best block, and whose
     /// headers don't hold more work. Such a fork is followed by its headers
@@ -1732,7 +1865,7 @@ impl Node {
     ) -> bool {
         let on = &candidate.prev_block;
         if let Some(fork) = &self.heavier
-            && (fork.blocks.contains(id) || fork.blocks.contains(on))
+            && fork.has(id, on)
         {
             return false;
         }
@@ -1930,6 +2063,12 @@ impl Node {
                     let for_sync = matches!(source, Source::Sync { .. });
                     let shares = self.shares_to_ask(&item);
                     self.fetch(missing, shares, peer, for_sync);
+                }
+                let on = item.candidate().prev_block;
+                if let Some(fork) = &mut self.heavier
+                    && fork.has(&item.id(), &on)
+                {
+                    fork.needed.extend([missing.id(), on]);
                 }
                 self.keep_waiting(item, source, missing.id());
                 false
@@ -2132,8 +2271,11 @@ impl Node {
         let mut added = Vec::new();
         let mut waits = BTreeSet::new();
         for item in items {
-            let outcome = self.process(&item, &source)?;
             let id = item.id();
+            if matches!(item, Item::Block(_)) && self.waiting.rank_of(&id) == Some(1) {
+                self.stats.blocks_received_again += 1;
+            }
+            let outcome = self.process(&item, &source)?;
             if matches!(outcome, Outcome::Missing(_)) {
                 waits.insert(id);
             }
@@ -2230,7 +2372,13 @@ impl Node {
             match item {
                 // A block of rules this node does not know may hold what it
                 // cannot read. Its header says so (Q170).
-                Err(_) if starts_with_a_newer_header(&message.data, self.network) => {
+                Err(_)
+                    if starts_with_a_newer_header(
+                        &message.data,
+                        self.network,
+                        self.chain.rule_heights(),
+                    ) =>
+                {
                     Some(MessageAcceptance::Ignore)
                 }
                 Err(_) => {
@@ -2573,12 +2721,14 @@ impl Node {
         // while, and the first answer that brings something new ends that
         // (Q148).
         if is_catch_up(&pending) {
+            let heights = self.chain.rule_heights();
             let brings_new = match &response {
                 Response::Headers(headers) => headers.iter().any(|share| {
                     let id = share_id(&share.header);
                     self.chain.blocks().get(&id).is_none()
+                        && !is_outdated(&share.header, heights)
                         // Of newer rules, what it can still hold (Q170).
-                        && !(is_newer(&share.header)
+                        && !(is_newer(&share.header, heights)
                             && (!self.wants_newer()
                                 || self.newer.as_ref().is_some_and(|newer| newer.contains(&id))))
                         && !self
@@ -2588,13 +2738,14 @@ impl Node {
                 }),
                 Response::Blocks(blocks) => blocks.iter().any(|block| {
                     let id = share_id(&block.share_header);
-                    self.chain.blocks().get(&id).is_none()
+                    !self.is_of_other_rules(&block.share_header)
+                        && self.chain.blocks().get(&id).is_none()
                         && !self.is_on_a_deep_fork(&id, &block.share_header, &block.candidate)
                 }),
                 Response::Shares(shares) | Response::ShareChain(shares) => {
                     shares.iter().any(|share| {
                         let id = share_id(&share.header);
-                        !is_newer(&share.header)
+                        !self.is_of_other_rules(&share.header)
                             && !self.chain.shares().contains(&id)
                             && !self.is_on_a_deep_fork(&id, &share.header, &share.candidate)
                     })
@@ -2730,9 +2881,30 @@ impl Node {
     }
 
     fn on_headers(&mut self, peer: PeerId, mut headers: Vec<Share>) {
+        let heights = self.chain.rule_heights();
+        // The peer hasn't heard that the rules changed, and nothing it has
+        // above that height counts (Q177). If that is all it has to offer, it
+        // is left alone for a while.
+        if let Some(at) = headers
+            .iter()
+            .position(|share| is_outdated(&share.header, heights))
+        {
+            headers.truncate(at);
+            let is_here = |share: &Share| {
+                let id = share_id(&share.header);
+                self.chain.blocks().get(&id).is_some()
+            };
+            if headers.iter().all(is_here) {
+                self.no_help(peer);
+                return;
+            }
+        }
         // Headers of newer rules are looked at once this node has every
         // block before them (Q170).
-        if let Some(at) = headers.iter().position(|share| is_newer(&share.header)) {
+        if let Some(at) = headers
+            .iter()
+            .position(|share| is_newer(&share.header, heights))
+        {
             let newer = headers.split_off(at);
             if headers
                 .iter()
@@ -2741,6 +2913,8 @@ impl Node {
                 self.on_newer_headers(peer, newer);
                 return;
             }
+        } else {
+            self.set_unconfirmed(peer, false);
         }
         let side = self
             .side
@@ -2752,30 +2926,59 @@ impl Node {
             Ok(jobs) => {
                 let new = headers[headers.len() - jobs.len()..].to_vec();
                 let on_side = side.is_some_and(|side| side.tip() == new[0].candidate.prev_block);
-                // The hashes are computed on the workers. Sync with this
-                // peer goes on once they are all back.
-                let batch = self.next_ticket;
-                let count = jobs.len();
-                for (index, job) in jobs.iter().enumerate() {
-                    self.check_pow(job.job.clone(), Check::Header { batch, index });
-                }
-                self.header_batches.insert(
-                    batch,
-                    HeaderBatch {
-                        peer,
-                        jobs,
-                        headers: new,
-                        on_side,
-                        newer: false,
-                        computed: vec![None; count],
-                        remaining: count,
-                        unavailable: false,
-                    },
-                );
-                self.headers_from = Some(peer);
+                self.check_header_hashes(peer, jobs, new, on_side, false);
             }
             Err(_) => self.offence(peer),
         }
+    }
+
+    /// Computes the hashes of a batch of new headers on the workers. Sync
+    /// with this peer goes on once they are all back.
+    ///
+    /// A block that waits for its shares is no block of the chain yet, so its
+    /// header comes again with the next batch. The hash this node has of it
+    /// already is used, and not computed again (Q178).
+    fn check_header_hashes(
+        &mut self,
+        peer: PeerId,
+        jobs: Vec<HeaderJob>,
+        headers: Vec<Share>,
+        on_side: bool,
+        newer: bool,
+    ) {
+        let computed: Vec<Option<ComputedPow>> = jobs
+            .iter()
+            .map(|job| {
+                let held = self.verified_ahead.get(&job.id)?;
+                held.is_of(&job.job).then_some(*held)
+            })
+            .collect();
+        let batch = self.next_ticket;
+        self.next_ticket += 1;
+        self.stats.headers_received_again += computed.iter().flatten().count() as u64;
+        let mut remaining = 0;
+        for (index, job) in jobs.iter().enumerate() {
+            if computed[index].is_none() {
+                remaining += 1;
+                self.check_pow(job.job.clone(), Check::Header { batch, index });
+            }
+        }
+        let entry = HeaderBatch {
+            peer,
+            jobs,
+            headers,
+            on_side,
+            newer,
+            computed,
+            remaining,
+            unavailable: false,
+        };
+        if remaining == 0 {
+            self.finish_headers(entry);
+            return;
+        }
+        self.header_batches.insert(batch, entry);
+        self.headers_from = Some(peer);
     }
 
     /// Headers of blocks whose rules this node does not know. It checks what
@@ -2788,7 +2991,7 @@ impl Node {
         }
         let run = headers
             .iter()
-            .take_while(|share| is_newer(&share.header))
+            .take_while(|share| is_newer(&share.header, self.chain.rule_heights()))
             .count();
         headers.truncate(run);
         // The first it lacks may build on any header it holds: a chain of
@@ -2803,29 +3006,24 @@ impl Node {
         match check_newer_headers(&self.chain, held, &headers, self.clock.now()) {
             Ok(jobs) if jobs.is_empty() => {}
             Ok(jobs) => {
-                let batch = self.next_ticket;
-                let count = jobs.len();
-                for (index, job) in jobs.iter().enumerate() {
-                    self.check_pow(job.job.clone(), Check::Header { batch, index });
-                }
-                self.header_batches.insert(
-                    batch,
-                    HeaderBatch {
-                        peer,
-                        jobs,
-                        headers: headers.split_off(run - count),
-                        on_side: false,
-                        newer: true,
-                        computed: vec![None; count],
-                        remaining: count,
-                        unavailable: false,
-                    },
-                );
-                self.headers_from = Some(peer);
+                let new = headers.split_off(run - jobs.len());
+                self.check_header_hashes(peer, jobs, new, false, true);
             }
             // The peer is left alone for a while, and no more.
-            Err(_) => self.no_help(peer),
+            Err(_) => {
+                self.set_unconfirmed(peer, true);
+                self.no_help(peer);
+            }
         }
+    }
+
+    /// Notes whether a peer offers blocks of newer rules whose work this node
+    /// can't confirm.
+    fn set_unconfirmed(&mut self, peer: PeerId, unconfirmed: bool) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.unconfirmed = unconfirmed;
+        }
+        self.watch_hint();
     }
 
     /// Every hash of a batch of newer headers is back. They count only if
@@ -2841,6 +3039,7 @@ impl Node {
                     header_pow_meets_block_difficulty(job, computed).is_ok()
                 })
             });
+        self.set_unconfirmed(entry.peer, !worked);
         let base = entry.headers[0].candidate.prev_block;
         let start = self
             .newer
@@ -2892,6 +3091,25 @@ impl Node {
         }
     }
 
+    /// Says that the peers may run newer rules, again every
+    /// [`OUTDATED_WARNING_EVERY`] seconds, and when it no longer looks so.
+    fn watch_hint(&mut self) {
+        let now = self.clock.now();
+        match (self.may_be_outdated(), self.said_maybe) {
+            (true, said)
+                if said.is_none_or(|at| now >= at.saturating_add(OUTDATED_WARNING_EVERY)) =>
+            {
+                self.said_maybe = Some(now);
+                tracing::warn!("{MAYBE_OUTDATED}");
+            }
+            (false, Some(_)) => {
+                self.said_maybe = None;
+                tracing::info!("the peers no longer look as if they ran newer rules");
+            }
+            _ => {}
+        }
+    }
+
     /// One hash of a batch of headers came back.
     fn on_header_hash(
         &mut self,
@@ -2922,6 +3140,11 @@ impl Node {
             // A failure on this machine says nothing about the peer.
             return;
         }
+        self.finish_headers(entry);
+    }
+
+    /// Every hash of a batch of headers is known.
+    fn finish_headers(&mut self, entry: HeaderBatch) {
         if entry.newer {
             self.take_newer(entry);
             return;
@@ -2941,7 +3164,8 @@ impl Node {
                 self.verified_ahead.clear();
             }
             self.verified_ahead.insert(job.id, *computed);
-            if !self.requested.contains(&job.id) {
+            // A block that waits is here: only what it lacks is missing.
+            if !self.requested.contains(&job.id) && self.waiting.rank_of(&job.id) != Some(1) {
                 wanted.push(job.id);
             }
         }
@@ -2952,6 +3176,12 @@ impl Node {
             self.follow_side(entry.peer, entry.on_side, base, entry.headers);
             return;
         }
+        self.batch = Some(Batch {
+            peer: entry.peer,
+            blocks: entry.jobs.iter().map(|job| job.id).collect(),
+            best: None,
+            asked: BTreeSet::new(),
+        });
         for chunk in wanted.chunks(MAX_BLOCKS_PER_REQUEST) {
             let chunk = chunk.to_vec();
             if self.send_request(entry.peer, Request::Blocks(chunk.clone())) {
@@ -3016,6 +3246,7 @@ impl Node {
             blocks.insert(side.headers.start());
             self.heavier = Some(HeavierFork {
                 blocks,
+                needed: BTreeSet::new(),
                 work: side.headers.work(),
             });
             self.left_out.clear();
@@ -3079,6 +3310,58 @@ impl Node {
         })
     }
 
+    /// Whether more than half of the blocks of the last headers still wait for
+    /// the shares between them, or are to come from another peer. What the
+    /// waiting ones lack is asked for here, as many at once as their peer
+    /// takes, and the next headers are not: they would be mostly the same ones
+    /// (DECISIONS.md, Q178). It asks once for each: if the answer didn't help,
+    /// the tick asks again.
+    ///
+    /// If no block is added for [`HEADERS_DEADLINE`], the headers are asked
+    /// for again, of the best peer there is then.
+    fn batch_waits(&mut self) -> bool {
+        let Some(mut batch) = self.batch.take() else {
+            return false;
+        };
+        let best = *self.chain.best_block().id();
+        let since = match batch.best {
+            Some((was, since)) if was == best => since,
+            _ => Instant::now(),
+        };
+        batch.best = Some((best, since));
+        let waiting: Vec<&Entry<Item, Source>> = batch
+            .blocks
+            .iter()
+            .filter(|id| self.waiting.rank_of(id) == Some(1))
+            .filter_map(|id| self.waiting.get(id))
+            .collect();
+        let asked_for = |id: &&Hash256| self.requested.contains(id);
+        let to_come = waiting.len() + batch.blocks.iter().filter(asked_for).count();
+        if 2 * to_come <= batch.blocks.len() || since.elapsed() > HEADERS_DEADLINE {
+            return false;
+        }
+        let needs: Vec<(Missing, u16, PeerId)> = waiting
+            .iter()
+            .filter(|entry| !batch.asked.contains(entry.lacks()))
+            .filter_map(|entry| {
+                let Source::Sync { peer } = entry.source else {
+                    return None;
+                };
+                let missing = self.missing_for(&entry.item)?;
+                Some((missing, self.shares_to_ask(&entry.item), peer))
+            })
+            .collect();
+        for (missing, shares, peer) in needs {
+            let id = missing.id();
+            self.fetch(missing, shares, peer, true);
+            if self.requested.contains(&id) {
+                batch.asked.insert(id);
+            }
+        }
+        self.batch = Some(batch);
+        true
+    }
+
     /// Starts sync with a peer that is ahead, if none is running.
     fn maybe_sync(&mut self) {
         if self.sync_checks_pending() {
@@ -3101,6 +3384,9 @@ impl Node {
                     .as_ref()
                     .is_some_and(|side| side.headers.work() > our_work)
             {
+                return;
+            }
+            if self.batch_waits() {
                 return;
             }
             // By work, not height: a fork may be higher and lighter, or
@@ -3243,7 +3529,7 @@ impl Node {
             let local = self.peer_id();
             let dialer_of_new = if outbound { local } else { peer };
             if dialer_of_new >= if existing.outbound { local } else { peer } {
-                self.swarm.close_connection(connection);
+                self.close_later(connection);
                 return;
             }
             replaced = Some((existing.connection, existing.outbound));
@@ -3258,7 +3544,7 @@ impl Node {
             return;
         }
         if let Some((old, _)) = replaced {
-            self.swarm.close_connection(old);
+            self.close_later(old);
         }
         let meter = self
             .traffic
@@ -3271,6 +3557,24 @@ impl Node {
         self.peers.insert(peer, state);
         let handshake = self.our_handshake();
         self.send_request(peer, Request::Handshake(handshake));
+    }
+
+    /// Closes a connection to a peer that has another one, once gossip on both
+    /// sides had the time to say what it listens to.
+    fn close_later(&mut self, connection: ConnectionId) {
+        let at = self.ticks + SPARE_CONNECTION_TICKS;
+        self.spare.push((at, connection));
+    }
+
+    /// The peers this node knows to listen for shares and blocks: what it
+    /// sends by gossip reaches these, and no others.
+    fn listeners(&self) -> BTreeSet<PeerId> {
+        let topics = [self.shares_topic.hash(), self.blocks_topic.hash()];
+        let peers = self.swarm.behaviour().gossip.all_peers();
+        peers
+            .filter(|(_, listens)| topics.iter().all(|topic| listens.contains(&topic)))
+            .map(|(peer, _)| *peer)
+            .collect()
     }
 
     /// Whether a newcomer that dialed from `address` may have an inbound
@@ -3309,6 +3613,8 @@ impl Node {
             .get(&peer)
             .is_some_and(|state| state.connection == connection)
         {
+            // A spare one may still be open. The peer goes with the one kept.
+            let _ = self.swarm.disconnect_peer_id(peer);
             self.on_disconnected(peer);
         }
     }
@@ -3324,6 +3630,7 @@ impl Node {
         if self.headers_from == Some(peer) {
             self.headers_from = None;
         }
+        self.forget_batch(&peer);
         if self.side.as_ref().is_some_and(|side| side.peer == peer) {
             self.side = None;
         }
@@ -3420,6 +3727,7 @@ impl Node {
         }
         self.open_extra_workers();
         self.watch_lead();
+        self.watch_hint();
         for peer in self.bans.expire(now) {
             self.swarm.behaviour_mut().blocked.unblock_peer(peer);
             self.peers_dirty = true;
@@ -3513,6 +3821,27 @@ impl Node {
             .map(|(peer, _)| *peer)
             .collect();
         for peer in silent {
+            let _ = self.swarm.disconnect_peer_id(peer);
+        }
+
+        // Connections that are not needed any more (Q181).
+        let ticks = self.ticks;
+        for (_, connection) in self.spare.extract_if(.., |(at, _)| *at <= ticks) {
+            self.swarm.close_connection(connection);
+        }
+        let listeners = self.listeners();
+        let deaf: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(peer, state)| {
+                self.ticks.saturating_sub(state.connected_tick) > LISTEN_DEADLINE_TICKS
+                    && !listeners.contains(peer)
+            })
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in deaf {
+            self.stats.not_listening += 1;
+            tracing::debug!(%peer, "disconnected: it does not listen for shares and blocks");
             let _ = self.swarm.disconnect_peer_id(peer);
         }
 
@@ -3630,11 +3959,18 @@ impl Node {
         Some(turns[(self.ticks % turns.len() as u64) as usize])
     }
 
+    /// Nothing waits any longer for the blocks of headers `peer` sent: it has
+    /// gone or rests, and another peer is asked.
+    fn forget_batch(&mut self, peer: &PeerId) {
+        self.batch.take_if(|batch| batch.peer == *peer);
+    }
+
     /// A peer didn't help with catching up: it rests (Q148).
     fn no_help(&mut self, peer: PeerId) {
         if self.side.as_ref().is_some_and(|side| side.peer == peer) {
             self.side = None;
         }
+        self.forget_batch(&peer);
         if let Some(state) = self.peers.get_mut(&peer) {
             self.stats.no_help += 1;
             state.rest.no_help(Instant::now());
@@ -3906,9 +4242,10 @@ fn share_error_outcome(error: &ShareError) -> Outcome {
 /// Whether a block that does not decode begins with a header of rules newer
 /// than this node's. A block's header and candidate come first, laid out as
 /// in a share, and no change of the rules changes that (DECISIONS.md, Q170).
-fn starts_with_a_newer_header(mut data: &[u8], network: Network) -> bool {
-    <Share as borsh::BorshDeserialize>::deserialize(&mut data)
-        .is_ok_and(|share| is_newer(&share.header) && share.header.chain_id == network.chain_id())
+fn starts_with_a_newer_header(mut data: &[u8], network: Network, heights: RuleHeights) -> bool {
+    <Share as borsh::BorshDeserialize>::deserialize(&mut data).is_ok_and(|share| {
+        is_newer(&share.header, heights) && share.header.chain_id == network.chain_id()
+    })
 }
 
 /// The TCP port of an address, if it has one.
@@ -4061,10 +4398,19 @@ pub fn start(
             runtime.block_on(async move {
                 let (done, pow_done) = mpsc::unbounded_channel();
                 let setup = (|| {
-                    let chain = match &config.data_dir {
-                        Some(dir) => Chain::open(Box::new(NativeRuntime), dir)?,
-                        None => Chain::new(Box::new(NativeRuntime)),
+                    let storage = match &config.data_dir {
+                        Some(dir) => Storage::open(dir)?,
+                        None => Storage::in_memory()?,
                     };
+                    let runtime = Box::new(NativeRuntime);
+                    let chain = Chain::with_rule_heights(runtime, storage, config.rule_heights)?;
+                    if chain.taken_off() > 0 {
+                        tracing::warn!(
+                            blocks = chain.taken_off(),
+                            "the rules had changed before this version was started: \
+                             what the old ones added since is taken off"
+                        );
+                    }
                     let extra = config
                         .catch_up_workers
                         .saturating_sub(config.pow_workers.max(1));
@@ -4318,15 +4664,16 @@ mod tests {
                 bytes
             };
             let network = Network::Testnet;
-            let today = sc_primitives::constants::SHARE_VERSION;
+            let heights = network.rule_heights();
+            let today = heights.newest_share_version();
             let newer = bytes(today + 1, network.chain_id());
             assert!(sc_primitives::decode::<Block>(&newer).is_err());
-            assert!(starts_with_a_newer_header(&newer, network));
+            assert!(starts_with_a_newer_header(&newer, network, heights));
             let known = bytes(today, network.chain_id());
-            assert!(!starts_with_a_newer_header(&known, network));
+            assert!(!starts_with_a_newer_header(&known, network, heights));
             let elsewhere = bytes(today + 1, network.chain_id() + 1);
-            assert!(!starts_with_a_newer_header(&elsewhere, network));
-            assert!(!starts_with_a_newer_header(&newer[..40], network));
+            assert!(!starts_with_a_newer_header(&elsewhere, network, heights));
+            assert!(!starts_with_a_newer_header(&newer[..40], network, heights));
         }
 
         #[test]

@@ -23,8 +23,11 @@ fn a_node_that_catches_up_gets_nearly_every_share_once() {
         "{count} shares, {} received, {} requests",
         stats.items_received, stats.requests_sent
     );
+    // Once it has the blocks it may ask for the newest 128 shares while they are
+    // on their way already. That happens in three of a hundred runs. Before,
+    // it was 2,466.
     assert!(
-        stats.items_received <= count + count / 4,
+        stats.items_received <= count + count / 4 + 128,
         "{} received for {count} shares",
         stats.items_received
     );

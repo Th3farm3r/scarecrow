@@ -14,10 +14,8 @@ use sc_chain::{Chain, StoredBlock};
 use sc_crypto::share_id;
 use sc_pow::difficulty::{WindowEntry, next_block_difficulty};
 use sc_pow::{ProofOfWork, meets_difficulty, randomx_key_height};
-use sc_primitives::constants::{
-    BLOCK_DIFFICULTY_WINDOW, SHARE_VERSION, TIMESTAMP_FUTURE_LIMIT_SECS,
-};
-use sc_primitives::{Hash256, Share};
+use sc_primitives::constants::{BLOCK_DIFFICULTY_WINDOW, TIMESTAMP_FUTURE_LIMIT_SECS};
+use sc_primitives::{Hash256, RuleHeights, Share, ShareHeader};
 use sc_sharechain::rules::commitment_matches_candidate;
 use sc_sharechain::{ComputedPow, PowJob};
 
@@ -32,6 +30,8 @@ pub enum HeaderError {
     NotLinked(Hash256),
     /// A header's commitment does not match its candidate.
     CommitmentDoesNotMatch(Hash256),
+    /// A header's version is not the one of its height.
+    WrongVersion(Hash256),
     /// A header's block difficulty is not the LWMA-1 result.
     WrongDifficulty(Hash256),
     /// A header's proof of work does not meet its block difficulty.
@@ -55,6 +55,7 @@ impl fmt::Display for HeaderError {
             HeaderError::CommitmentDoesNotMatch(id) => {
                 write!(f, "header {id} does not commit to its candidate")
             }
+            HeaderError::WrongVersion(id) => write!(f, "header {id} has the wrong version"),
             HeaderError::WrongDifficulty(id) => write!(f, "header {id} has the wrong difficulty"),
             HeaderError::ProofOfWorkTooWeak(id) => {
                 write!(f, "header {id} does not meet its block difficulty")
@@ -153,13 +154,27 @@ pub fn check_headers_on(
     side: Option<&SideHeaders>,
     headers: &[Share],
 ) -> Result<Vec<HeaderJob>, HeaderError> {
+    let heights = chain.rule_heights();
+    let wrong = |share: &&Share| {
+        let header = &share.header;
+        header.version != heights.share_version(header.share_height)
+    };
+    if let Some(wrong) = headers.iter().find(wrong) {
+        return Err(HeaderError::WrongVersion(share_id(&wrong.header)));
+    }
     check_linked(chain, side, headers, |stated, expected| stated == expected)
 }
 
 /// Whether a header comes from rules newer than this node's: every change
 /// of the rules at a height raises the share version (Q170).
-pub fn is_newer(header: &sc_primitives::ShareHeader) -> bool {
-    header.version > SHARE_VERSION
+pub fn is_newer(header: &ShareHeader, heights: RuleHeights) -> bool {
+    header.version > heights.newest_share_version()
+}
+
+/// Whether a header follows the rules from before a change below its height.
+/// Its miner runs an old release, which knows no better (Q170, Q177).
+pub fn is_outdated(header: &ShareHeader, heights: RuleHeights) -> bool {
+    heights.is_old_version(header.version, header.share_height)
 }
 
 /// [`check_headers_on`] for headers of rules this node does not know, which

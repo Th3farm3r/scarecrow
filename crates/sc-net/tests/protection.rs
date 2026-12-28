@@ -396,6 +396,46 @@ fn nodes_that_dial_each_other_at_once_settle_on_one_connection_each() {
     }
 }
 
+/// Gossip says what it listens to once, on the first connection to a peer. Of
+/// two crossed ones that was often the one closed, before the word got through,
+/// and one node never sent the other anything again (DECISIONS.md, Q181).
+#[test]
+fn nodes_that_dial_each_other_at_once_hear_each_other() {
+    let nets: Vec<Net> = (0..12).map(|_| Net::start(4)).collect();
+    // Well before the deadline for a peer that doesn't listen: 30 ticks.
+    std::thread::sleep(Duration::from_millis(1_500));
+    for net in &nets {
+        for index in 0..4 {
+            let (peers, listen, dropped) = net.call(index, |node| {
+                let dropped = node.stats().not_listening;
+                (
+                    node.connected_peers().len(),
+                    node.listening_peers(),
+                    dropped,
+                )
+            });
+            assert_eq!((peers, listen, dropped), (3, 3, 0), "node {index}");
+        }
+    }
+}
+
+/// Whatever makes a node believe that a peer doesn't listen, it doesn't last:
+/// they part, and a new connection says it again.
+#[test]
+fn a_peer_that_seems_deaf_is_connected_anew() {
+    let net = Net::start(2);
+    net.wait_fully_connected(&[0, 1]);
+    net.call(1, |node| node.stop_listening());
+    wait_until(20, "node 0 lets it go", || {
+        net.call(0, |node| node.stats().not_listening) >= 1
+    });
+    net.call(1, |node| node.listen_again());
+    net.wait_fully_connected(&[0, 1]);
+    net.mine_blocks(0, *ALICE, 2, &[0, 1]);
+    let offences = |index| net.call(index, |node| node.stats().offences + node.stats().bans);
+    assert_eq!((offences(0), offences(1)), (0, 0));
+}
+
 /// An IPv4 address of this machine that is not loopback: the one it would
 /// send from to a documentation address. Connecting a UDP socket sends no
 /// packet.
