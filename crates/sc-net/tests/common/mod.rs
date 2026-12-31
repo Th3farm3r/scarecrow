@@ -304,7 +304,7 @@ impl Net {
     /// clock moves on to the newest.
     pub fn newer_headers(&self, index: usize, height: u64, count: usize) -> Vec<Share> {
         use sc_pow::difficulty::{WindowEntry, next_block_difficulty};
-        let (mut window, mut header, mut parent) = self.call(index, move |node| {
+        let (mut window, mut header, mut parent, newer) = self.call(index, move |node| {
             let chain = node.chain();
             let base = chain
                 .blocks()
@@ -314,6 +314,8 @@ impl Net {
                 chain.blocks().difficulty_window(base),
                 base.block().share_header.clone(),
                 *base.id(),
+                // One above every version whose rules this node knows.
+                chain.rule_heights().newest_share_version() + 1,
             )
         });
         let mut headers = Vec::new();
@@ -325,7 +327,7 @@ impl Net {
                 state_root: Hash256::ZERO,
                 block_difficulty: next_block_difficulty(&window).unwrap(),
             };
-            header.version = sc_primitives::constants::SHARE_VERSION + 1;
+            header.version = newer;
             header.share_height += 1;
             header.prev_share = parent;
             header.timestamp += 120;
