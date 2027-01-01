@@ -97,11 +97,11 @@ impl Sim {
     ) -> Share {
         let parent = self.chain.shares().get(parent_share).unwrap();
         let block = self.chain.blocks().get(parent_block).unwrap();
-        let probe = share_header_on(&self.chain, parent, miner, 0).unwrap();
+        let probe = share_header_on(&self.chain, &parent, miner, 0).unwrap();
         self.work += probe.share_difficulty;
         self.work_since_block += probe.share_difficulty;
 
-        let mut header = share_header_on(&self.chain, parent, miner, self.now()).unwrap();
+        let mut header = share_header_on(&self.chain, &parent, miner, self.now()).unwrap();
         let candidate = BlockCandidate {
             height: block.height() + 1,
             prev_block: *block.id(),
@@ -131,10 +131,10 @@ impl Sim {
     ) -> Block {
         let parent = self.chain.shares().get(parent_share).unwrap();
         let block = self.chain.blocks().get(parent_block).unwrap();
-        let probe = share_header_on(&self.chain, parent, miner, 0).unwrap();
+        let probe = share_header_on(&self.chain, &parent, miner, 0).unwrap();
         self.work += probe.share_difficulty;
 
-        let mut share_header = share_header_on(&self.chain, parent, miner, self.now()).unwrap();
+        let mut share_header = share_header_on(&self.chain, &parent, miner, self.now()).unwrap();
         let candidate = candidate_on(&self.chain, block, &share_header, &transactions).unwrap();
         share_header.block_commitment = block_candidate_id(&candidate);
         // This nonce meets the block difficulty, and so the share difficulty.

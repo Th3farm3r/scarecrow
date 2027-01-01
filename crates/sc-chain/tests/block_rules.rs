@@ -562,7 +562,7 @@ fn a_share_whose_candidate_names_a_block_not_on_its_own_share_chain_is_rejected(
     let refused = sim.make_share(&first, &second, carol().address);
     assert_eq!(
         candidate_names_the_newest_block(
-            sim.chain.shares().get(&first).unwrap(),
+            &sim.chain.shares().get(&first).unwrap(),
             &refused.candidate
         ),
         Err(not_newest)

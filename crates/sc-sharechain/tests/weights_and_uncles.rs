@@ -246,7 +246,7 @@ fn a_chain_with_no_forks_has_no_uncles_to_include() {
     let mut world = World::new();
     let ids = world.extend_chain(&world.genesis_id(), 5, miner(1));
     let tip = world.store.get(&ids[4]).unwrap();
-    assert!(choose_uncles(&world.store, tip).ids().is_empty());
+    assert!(choose_uncles(&world.store, &tip).ids().is_empty());
 }
 
 #[test]
@@ -263,13 +263,13 @@ fn the_shares_that_lost_a_race_are_chosen_lowest_first() {
     // A child of main[4] has height 6, so heights 3 to 5 are in range.
     let tip = world.store.get(&main[4]).unwrap();
     assert_eq!(
-        choose_uncles(&world.store, tip).ids(),
+        choose_uncles(&world.store, &tip).ids(),
         &[side_3, side_4, side_5]
     );
     // From one share earlier, heights 2 to 4 are in range.
     let earlier = world.store.get(&main[3]).unwrap();
     assert_eq!(
-        choose_uncles(&world.store, earlier).ids(),
+        choose_uncles(&world.store, &earlier).ids(),
         &[side_2, side_3, side_4]
     );
 }
@@ -284,13 +284,13 @@ fn at_most_three_uncles_are_chosen_and_none_twice() {
         sides.push(world.extend(&main[1], miner(number)));
     }
     let tip = world.store.get(&main[2]).unwrap();
-    let first = choose_uncles(&world.store, tip).ids().to_vec();
+    let first = choose_uncles(&world.store, &tip).ids().to_vec();
     assert_eq!(first, sides[..3]);
 
     // The next share includes them. The share after it chooses the two that
     // are left, and not the three already included.
     let next = world.extend_with_uncles(&main[2], miner(1), first);
-    let second = choose_uncles(&world.store, world.store.get(&next).unwrap())
+    let second = choose_uncles(&world.store, &world.store.get(&next).unwrap())
         .ids()
         .to_vec();
     assert_eq!(second, sides[3..]);
@@ -306,7 +306,7 @@ fn a_share_whose_parent_is_not_an_ancestor_is_not_chosen() {
     let side_3 = world.extend(&main[1], miner(7));
     let off_4 = world.extend(&side_3, miner(8));
     let tip = world.store.get(&main[4]).unwrap();
-    let chosen = choose_uncles(&world.store, tip).ids().to_vec();
+    let chosen = choose_uncles(&world.store, &tip).ids().to_vec();
     assert_eq!(chosen, vec![side_3]);
     assert!(!chosen.contains(&off_4));
 }
@@ -325,7 +325,7 @@ proptest! {
             // includes the uncles the miner would choose there.
             let parent = ids[ids.len() - 1 - back.min(&(ids.len() - 1))];
             let stored = world.store.get(&parent).unwrap();
-            let uncles = choose_uncles(&world.store, stored).ids().to_vec();
+            let uncles = choose_uncles(&world.store, &stored).ids().to_vec();
             let timestamp = stored.header().timestamp + 10;
             let share = world.child_with_uncles(&parent, miner(step as u8), timestamp, uncles);
             let checked = world.check(&share);

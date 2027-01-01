@@ -152,7 +152,7 @@ impl World {
         uncles: Vec<Hash256>,
     ) -> Share {
         let parent = self.store.get(parent).expect("the parent is in the store");
-        let share_difficulty = share_difficulty_after(&self.store, parent).unwrap();
+        let share_difficulty = share_difficulty_after(&self.store, &parent).unwrap();
         // On the newest block of its chain, or on the known one if a test has
         // not told the world of that block.
         let on = parent.newest_block();

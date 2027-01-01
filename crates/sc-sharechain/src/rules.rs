@@ -3,6 +3,8 @@
 //! [`crate::check::check_share`] runs them in order. A rule reads only what
 //! it is given, so each can be tested on its own.
 
+use std::sync::Arc;
+
 use sc_crypto::block_candidate_id;
 use sc_pow::meets_difficulty;
 use sc_primitives::constants::TIMESTAMP_FUTURE_LIMIT_SECS;
@@ -42,10 +44,10 @@ pub fn chain_id_matches(header: &ShareHeader, network: Network) -> Result<(), Sh
 }
 
 /// Share rule 1, first half: the parent share is known. Returns it.
-pub fn parent_is_known<'a>(
-    store: &'a ShareStore,
+pub fn parent_is_known(
+    store: &ShareStore,
     header: &ShareHeader,
-) -> Result<&'a StoredShare, ShareError> {
+) -> Result<Arc<StoredShare>, ShareError> {
     store
         .get(&header.prev_share)
         .ok_or(ShareError::ParentUnknown(header.prev_share))
@@ -174,10 +176,10 @@ pub fn timestamp_is_not_too_far_ahead(header: &ShareHeader, now: u64) -> Result<
 
 /// Share rule 4, first part: each uncle is a known valid share. Returns the
 /// uncles in the order the header lists them.
-pub fn uncles_are_known<'a>(
-    store: &'a ShareStore,
+pub fn uncles_are_known(
+    store: &ShareStore,
     header: &ShareHeader,
-) -> Result<Vec<&'a StoredShare>, ShareError> {
+) -> Result<Vec<Arc<StoredShare>>, ShareError> {
     header
         .uncles
         .ids()
@@ -202,7 +204,7 @@ pub fn uncles_are_not_repeated(header: &ShareHeader) -> Result<(), ShareError> {
 /// (Q177): `max_depth` says how far.
 pub fn uncle_heights_are_in_range(
     header: &ShareHeader,
-    uncles: &[&StoredShare],
+    uncles: &[Arc<StoredShare>],
     max_depth: u64,
 ) -> Result<(), ShareError> {
     for uncle in uncles {
@@ -221,7 +223,7 @@ pub fn uncle_heights_are_in_range(
 pub fn uncles_are_not_ancestors(
     store: &ShareStore,
     header: &ShareHeader,
-    uncles: &[&StoredShare],
+    uncles: &[Arc<StoredShare>],
 ) -> Result<(), ShareError> {
     for uncle in uncles {
         if store.is_on_chain_of(uncle.id(), &header.prev_share) {
@@ -237,7 +239,7 @@ pub fn uncles_are_not_ancestors(
 pub fn uncle_parents_are_ancestors(
     store: &ShareStore,
     header: &ShareHeader,
-    uncles: &[&StoredShare],
+    uncles: &[Arc<StoredShare>],
 ) -> Result<(), ShareError> {
     for uncle in uncles {
         if !store.is_on_chain_of(&uncle.header().prev_share, &header.prev_share) {
@@ -256,7 +258,7 @@ pub fn uncle_branches_lost_to_a_block(
     store: &ShareStore,
     header: &ShareHeader,
     parent: &StoredShare,
-    uncles: &[&StoredShare],
+    uncles: &[Arc<StoredShare>],
 ) -> Result<(), ShareError> {
     for uncle in uncles {
         if !is_beside(store, uncle, parent, header.share_height) {
@@ -272,7 +274,7 @@ pub fn uncle_branches_lost_to_a_block(
 pub fn uncles_are_not_already_included(
     store: &ShareStore,
     header: &ShareHeader,
-    uncles: &[&StoredShare],
+    uncles: &[Arc<StoredShare>],
 ) -> Result<(), ShareError> {
     for uncle in uncles {
         let included = store

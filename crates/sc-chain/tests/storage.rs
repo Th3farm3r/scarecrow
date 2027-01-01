@@ -431,7 +431,7 @@ fn shares_off_the_best_share_chain_are_pruned_after_7_days() {
     let parent = *sim
         .chain
         .shares()
-        .parent(sim.chain.shares().get(&best).unwrap())
+        .parent(&sim.chain.shares().get(&best).unwrap())
         .unwrap()
         .id();
     let parent_block = block_under(&sim, &parent);

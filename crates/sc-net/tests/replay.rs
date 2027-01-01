@@ -50,7 +50,7 @@ fn memory() -> u64 {
 
 fn rebuild(from: &Path, builder: &mut Builder) {
     let real = Chain::open(Box::new(NativeRuntime), from).expect("the chain to replay opens");
-    let mut shares: Vec<&StoredShare> = real.shares().iter().collect();
+    let mut shares: Vec<Arc<StoredShare>> = real.shares().iter().collect();
     shares.sort_by_key(|share| share.arrival());
     let genesis = *real.shares().genesis_id();
     let mut ids = BTreeMap::from([(genesis, genesis)]);

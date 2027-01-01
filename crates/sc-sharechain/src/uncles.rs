@@ -41,15 +41,17 @@ pub fn lost_to_a_block(
     let too_long = ShareError::UncleBranchTooLong(*uncle.id());
     let lowest = parent.height().saturating_add(1);
     let lowest = lowest.saturating_sub(MAX_UNCLE_BRANCH);
-    let mut on_branch = uncle;
     let mut on_chain = store
         .ancestor_at_height(parent.id(), uncle.height())
         .ok_or(ShareError::UncleBranchDidNotLose(*uncle.id()))?;
+    let mut on_branch = store
+        .get(uncle.id())
+        .ok_or(ShareError::UncleUnknown(*uncle.id()))?;
     while on_branch.id() != on_chain.id() {
         if on_branch.height() <= lowest {
             return Err(too_long);
         }
-        (on_branch, on_chain) = match (store.parent(on_branch), store.parent(on_chain)) {
+        (on_branch, on_chain) = match (store.parent(&on_branch), store.parent(&on_chain)) {
             (Some(on_branch), Some(on_chain)) => (on_branch, on_chain),
             _ => return Err(too_long),
         };
@@ -95,7 +97,7 @@ pub fn choose_uncles(store: &ShareStore, parent: &StoredShare) -> Uncles {
 
     let mut chosen: Vec<Hash256> = Vec::new();
     for height in lowest..child_height {
-        for id in store.ids_at_height(height) {
+        for id in store.ids_at_height(height).as_slice() {
             if chosen.len() == MAX_UNCLES {
                 break;
             }
@@ -103,8 +105,8 @@ pub fn choose_uncles(store: &ShareStore, parent: &StoredShare) -> Uncles {
                 continue;
             }
             let is_allowed = store.get(id).is_some_and(|share| {
-                is_beside(store, share, parent, child_height)
-                    || (across_lost_blocks && lost_to_a_block(store, share, parent).is_ok())
+                is_beside(store, &share, parent, child_height)
+                    || (across_lost_blocks && lost_to_a_block(store, &share, parent).is_ok())
             });
             if is_allowed {
                 chosen.push(*id);

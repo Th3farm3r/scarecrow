@@ -179,7 +179,7 @@ pub fn precheck_share(
     rules::height_follows_parent(header, parent.header())?;
 
     // Rule 5: the candidate.
-    rules::candidate_names_the_newest_block(parent, candidate)?;
+    rules::candidate_names_the_newest_block(&parent, candidate)?;
     rules::commitment_matches_candidate(header, candidate)?;
     let prev_block = blocks.prev_block(&candidate.prev_block);
     rules::candidate_extends_a_known_block(candidate, prev_block.as_ref())?;
@@ -187,11 +187,11 @@ pub fn precheck_share(
 
     // Rule 2, second half: the difficulty.
     let expected_difficulty =
-        share_difficulty_after(store, parent).map_err(ShareError::Difficulty)?;
+        share_difficulty_after(store, &parent).map_err(ShareError::Difficulty)?;
     rules::share_difficulty_is_correct(header, expected_difficulty)?;
 
     // Rule 3: the timestamp.
-    rules::timestamp_is_after_the_median(header, median_timestamp_after(store, parent))?;
+    rules::timestamp_is_after_the_median(header, median_timestamp_after(store, &parent))?;
     rules::timestamp_is_not_too_far_ahead(header, now)?;
 
     // Rule 4: the uncles.
@@ -201,7 +201,7 @@ pub fn precheck_share(
     rules::uncle_heights_are_in_range(header, &uncles, max_depth)?;
     rules::uncles_are_not_ancestors(store, header, &uncles)?;
     if heights.has_deep_uncles(header.share_height) {
-        rules::uncle_branches_lost_to_a_block(store, header, parent, &uncles)?;
+        rules::uncle_branches_lost_to_a_block(store, header, &parent, &uncles)?;
     } else {
         rules::uncle_parents_are_ancestors(store, header, &uncles)?;
     }

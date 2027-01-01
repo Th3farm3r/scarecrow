@@ -30,6 +30,7 @@ use sc_primitives::constants::{
     TRANSACTION_VERSION,
 };
 use sc_primitives::{Address, Block, BlockCandidate, Hash256, Share, Transaction, TransactionBody};
+use sc_sharechain::payout_window_weights;
 
 const DAY: u64 = 86_400;
 /// A copy of the chain is kept after this many days.
@@ -305,6 +306,50 @@ fn load_node() {
         megabytes(highest)
     );
     drop(node);
+}
+
+/// What `get_block` works out for a block, one block after the other as the
+/// Barn's index asks for them, and for blocks far apart.
+#[test]
+#[ignore = "by hand: reads the payout windows of a chain that `make` made"]
+fn old_payouts() {
+    let chain = Chain::open(Box::new(NativeRuntime), &folder()).expect("the chain opens");
+    let top = chain.best_block().height();
+    let time = |what: &str, heights: &mut dyn Iterator<Item = u64>| {
+        let began = Instant::now();
+        let mut blocks = 0u32;
+        for height in heights {
+            let id = chain.blocks().ids_at_height(height)[0];
+            let header = &chain.blocks().get(&id).unwrap().block().share_header;
+            payout_window_weights(chain.shares(), header).expect("the window is there");
+            blocks += 1;
+        }
+        println!("{what}: {:?} a block", began.elapsed() / blocks);
+    };
+    time("2,000 old blocks in a row", &mut (1_000..3_000));
+    time(
+        "100 old blocks far apart",
+        &mut (1..=100).map(|n| n * (top / 110)),
+    );
+    time("the newest 300 blocks", &mut (top - 300..top));
+}
+
+/// How long the chain takes for its next blocks. After a start of a version
+/// before 0.3.0, or the first one on its folder, pruning decides on every
+/// share there is with the first of them.
+#[test]
+#[ignore = "by hand: adds three blocks to a chain that `make` made"]
+fn next_blocks() {
+    let mut chain = Chain::open(Box::new(NativeRuntime), &folder()).expect("the chain opens");
+    let mut pow = FakePow::new();
+    for _ in 0..3 {
+        let now = chain.best_share().header().timestamp + 120;
+        let block = block_on(&chain, person(1).address, now, Vec::new());
+        let began = Instant::now();
+        chain.add_block(&block, now, &mut pow).unwrap();
+        println!("a block added in {:?}", began.elapsed());
+    }
+    println!("  memory at the highest: {}", megabytes(memory().1));
 }
 
 #[test]

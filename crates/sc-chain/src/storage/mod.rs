@@ -5,8 +5,10 @@
 //!
 //! | Table | Holds |
 //! | --- | --- |
-//! | `meta` | The storage format, the genesis ID, the best block and the oldest stored tree version |
+//! | `meta` | The storage format, the genesis ID, the best block, the oldest stored tree version and what the tables of shares were made for |
 //! | `shares` | Every share but the genesis share (owned by `sc-sharechain`) |
+//! | `share_heights` | The same shares by height, each with the newest block on its chain (made from `shares`) |
+//! | `undecided_shares` | Those that pruning has not decided on (made from `shares`) |
 //! | `blocks` | Every valid block but the genesis block, with its cumulative difficulty and arrival |
 //! | `state_diffs` | The change each recent block made to the state |
 //! | `checkpoints` | Empty. Room for a finality checkpoint record per block, which phase 1 never writes |
@@ -19,12 +21,16 @@
 //! the data is on disk.
 //!
 //! There are no migrations. A data directory written by another storage
-//! format, or for another genesis block, is refused.
+//! format, or for another genesis block, is refused. The two tables made from
+//! `shares` are no part of the format: versions up to 0.2.0 don't know them,
+//! and they are made again after one of those wrote to the database
+//! (DECISIONS.md, Q183).
 
 pub(crate) mod tree;
 
 use std::cell::Cell;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -33,9 +39,12 @@ use redb::{
     Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
     TableDefinition, WriteTransaction,
 };
-use sc_primitives::{Block, Hash256};
-use sc_sharechain::ShareRecord;
-use sc_sharechain::persist::{SHARES, delete_share, load_shares, save_share};
+use sc_primitives::{Block, Hash256, Hashes, RuleHeights};
+use sc_sharechain::persist::{
+    ShareTables, index_shares, is_stored, stored_at_height, stored_share, stored_shares,
+    stored_shares_where, undecided_shares,
+};
+use sc_sharechain::{PrunePlan, ShareRecord, SharesOnDisk, StoredShare};
 
 pub use sc_sharechain::StorageError;
 
@@ -72,6 +81,13 @@ const META_FORMAT: &str = "format";
 const META_GENESIS: &str = "genesis";
 const META_BEST_BLOCK: &str = "best_block";
 const META_TREE_OLDEST: &str = "tree_oldest";
+/// The best block when the tables made from `shares` were last written to. A
+/// version that doesn't know them leaves it as it is.
+const META_INDEXED_AT: &str = "shares_indexed_at";
+/// The heights of the rules that every stored share is known to follow.
+const META_RULES: &str = "shares_follow_rules";
+/// The arrival number of the next share.
+const META_NEXT_ARRIVAL: &str = "next_share_arrival";
 
 fn corrupt(what: impl std::fmt::Display) -> StorageError {
     StorageError::Corrupt(what.to_string())
@@ -106,8 +122,12 @@ pub struct BlockRecord {
 /// Everything a node reads back when it starts.
 #[derive(Clone, Debug)]
 pub struct Loaded {
-    /// Every stored share, in order of arrival.
-    pub shares: Vec<ShareRecord>,
+    /// How many shares are stored.
+    pub shares: usize,
+    /// The arrival number of the next share.
+    pub next_share_arrival: u64,
+    /// The stored shares that pruning has not decided on, as (timestamp, ID).
+    pub undecided_shares: Vec<(u64, Hash256)>,
     /// Every stored block, in order of height and then arrival, so that a
     /// block's parent comes before it.
     pub blocks: Vec<BlockRecord>,
@@ -129,7 +149,7 @@ pub const CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The node's database.
 pub struct Storage {
-    db: Database,
+    db: Arc<Database>,
     /// The commits since the last one that waited for the disk.
     unwritten: Cell<u32>,
     /// When the oldest of them was made.
@@ -162,7 +182,7 @@ impl Storage {
 
     fn of(db: Database) -> Storage {
         Storage {
-            db,
+            db: Arc::new(db),
             unwritten: Cell::new(0),
             oldest_unwritten: Cell::new(None),
         }
@@ -225,7 +245,7 @@ impl Storage {
         }
         // A new database: create every table, and the tree's version 0,
         // the empty state of the genesis block.
-        batch.txn.open_table(SHARES)?;
+        ShareTables::open(&batch.txn)?;
         batch.txn.open_table(BLOCKS)?;
         batch.txn.open_table(STATE_DIFFS)?;
         batch.txn.open_table(CHECKPOINTS)?;
@@ -235,10 +255,72 @@ impl Storage {
         batch.commit()
     }
 
-    /// Reads back the shares, the blocks and the best block.
+    /// The stored shares, for reading them one by one.
+    pub fn shares_on_disk(&self) -> Arc<dyn SharesOnDisk> {
+        Arc::new(OnDisk(Arc::clone(&self.db)))
+    }
+
+    /// Makes the tables that help to find shares, unless they are true to
+    /// the stored shares already. Returns whether it had to.
+    ///
+    /// A version that doesn't know them may have written to this database
+    /// since. It adds a share, and then there are more shares than the tables
+    /// list; or it removes some too, which it does only with a new best block.
+    pub fn index_shares(&self) -> Result<bool, StorageError> {
+        {
+            let txn = self.db.begin_read()?;
+            let meta = txn.open_table(META)?;
+            let value = |key| -> Result<Option<Vec<u8>>, StorageError> {
+                Ok(meta.get(key)?.map(|bytes| bytes.value().to_vec()))
+            };
+            let indexed_at = value(META_INDEXED_AT)?;
+            if indexed_at.is_some()
+                && indexed_at == value(META_BEST_BLOCK)?
+                && stored_shares(&txn)?.is_some()
+            {
+                return Ok(false);
+            }
+        }
+        let batch = self.begin()?;
+        let next_arrival = index_shares(&batch.txn)?;
+        {
+            let mut meta = batch.txn.open_table(META)?;
+            let best = meta
+                .get(META_BEST_BLOCK)?
+                .ok_or_else(|| corrupt("no best block is stored"))?
+                .value()
+                .to_vec();
+            meta.insert(META_INDEXED_AT, best.as_slice())?;
+            meta.insert(META_NEXT_ARRIVAL, next_arrival.to_be_bytes().as_slice())?;
+            meta.remove(META_RULES)?;
+        }
+        batch.commit()?;
+        Ok(true)
+    }
+
+    /// Whether every stored share is known to follow the rules that change at
+    /// these heights.
+    pub fn follows_rules(&self, heights: RuleHeights) -> Result<bool, StorageError> {
+        let txn = self.db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        let known = meta.get(META_RULES)?;
+        Ok(known.is_some_and(|known| known.value() == encode_heights(heights)))
+    }
+
+    /// The IDs of the stored shares that `chosen` picks by their records.
+    pub fn shares_where(
+        &self,
+        chosen: impl Fn(&ShareRecord) -> bool,
+    ) -> Result<Vec<Hash256>, StorageError> {
+        stored_shares_where(&self.db.begin_read()?, chosen)
+    }
+
+    /// Reads back the blocks, the best block and what is known of the shares.
+    /// [`Storage::index_shares`] comes first.
     pub fn load(&self) -> Result<Loaded, StorageError> {
         let txn = self.db.begin_read()?;
-        let shares = load_shares(&txn.open_table(SHARES)?)?;
+        let shares =
+            stored_shares(&txn)?.ok_or_else(|| corrupt("the tables of shares do not agree"))?;
         let mut blocks = Vec::new();
         for entry in txn.open_table(BLOCKS)?.iter()? {
             let (_, value) = entry?;
@@ -249,8 +331,13 @@ impl Storage {
         let best_block = meta
             .get(META_BEST_BLOCK)?
             .ok_or_else(|| corrupt("no best block is stored"))?;
+        let next_arrival = meta
+            .get(META_NEXT_ARRIVAL)?
+            .ok_or_else(|| corrupt("no next arrival number is stored"))?;
         Ok(Loaded {
-            shares,
+            shares: usize::try_from(shares).map_err(corrupt)?,
+            next_share_arrival: u64_from("the next arrival number", next_arrival.value())?,
+            undecided_shares: undecided_shares(&txn)?,
             blocks,
             best_block: hash_from("the best block", best_block.value())?,
         })
@@ -385,11 +472,37 @@ fn read_tree_oldest(
     let bytes = meta
         .get(META_TREE_OLDEST)?
         .ok_or_else(|| corrupt("no oldest tree version is stored"))?;
+    u64_from("the oldest tree version", bytes.value())
+}
+
+fn u64_from(what: &str, bytes: &[u8]) -> Result<u64, StorageError> {
     let bytes: [u8; 8] = bytes
-        .value()
         .try_into()
-        .map_err(|_| corrupt("the oldest tree version is not 8 bytes"))?;
+        .map_err(|_| corrupt(format!("{what} is not 8 bytes")))?;
     Ok(u64::from_be_bytes(bytes))
+}
+
+fn encode_heights(heights: RuleHeights) -> Vec<u8> {
+    // Every height is named here, so that none is left out.
+    let RuleHeights { deep_uncles } = heights;
+    encode(&deep_uncles)
+}
+
+/// Reads the shares of a [`Storage`], each in a read of its own.
+struct OnDisk(Arc<Database>);
+
+impl SharesOnDisk for OnDisk {
+    fn share(&self, id: &Hash256) -> Result<Option<StoredShare>, StorageError> {
+        stored_share(&self.0.begin_read()?, id)
+    }
+
+    fn holds(&self, id: &Hash256) -> Result<bool, StorageError> {
+        is_stored(&self.0.begin_read()?, id)
+    }
+
+    fn ids_at_height(&self, height: u64) -> Result<Hashes, StorageError> {
+        stored_at_height(&self.0.begin_read()?, height)
+    }
 }
 
 /// One write transaction: everything that follows from one share or one
@@ -401,13 +514,44 @@ pub struct Batch<'a> {
 
 impl Batch<'_> {
     /// Stores a share.
-    pub fn save_share(&self, record: &ShareRecord) -> Result<(), StorageError> {
-        save_share(&mut self.txn.open_table(SHARES)?, record)
+    pub fn save_share(&self, share: &StoredShare) -> Result<(), StorageError> {
+        ShareTables::open(&self.txn)?.save(share)?;
+        let next = share.arrival().saturating_add(1);
+        self.txn
+            .open_table(META)?
+            .insert(META_NEXT_ARRIVAL, next.to_be_bytes().as_slice())?;
+        Ok(())
     }
 
-    /// Removes a pruned share.
-    pub fn delete_share(&self, id: &Hash256) -> Result<(), StorageError> {
-        delete_share(&mut self.txn.open_table(SHARES)?, id)
+    /// Removes the shares that pruning removes, and notes those it keeps.
+    pub fn settle_shares(&self, plan: &PrunePlan) -> Result<(), StorageError> {
+        let mut shares = ShareTables::open(&self.txn)?;
+        for id in &plan.remove {
+            shares.delete(id)?;
+        }
+        // For those just removed this changes nothing.
+        for (timestamp, _, id) in &plan.settled {
+            shares.keep(*timestamp, id)?;
+        }
+        Ok(())
+    }
+
+    /// Removes shares that do not follow the rules of their height.
+    pub fn delete_shares(&self, ids: &[Hash256]) -> Result<(), StorageError> {
+        let mut shares = ShareTables::open(&self.txn)?;
+        for id in ids {
+            shares.delete(id)?;
+        }
+        Ok(())
+    }
+
+    /// Notes that every stored share follows the rules that change at these
+    /// heights.
+    pub fn set_follows_rules(&self, heights: RuleHeights) -> Result<(), StorageError> {
+        self.txn
+            .open_table(META)?
+            .insert(META_RULES, encode_heights(heights).as_slice())?;
+        Ok(())
     }
 
     /// Stores a block.
@@ -449,9 +593,9 @@ impl Batch<'_> {
 
     /// Records the best block.
     pub fn set_best_block(&self, id: &Hash256) -> Result<(), StorageError> {
-        self.txn
-            .open_table(META)?
-            .insert(META_BEST_BLOCK, id.0.as_slice())?;
+        let mut meta = self.txn.open_table(META)?;
+        meta.insert(META_BEST_BLOCK, id.0.as_slice())?;
+        meta.insert(META_INDEXED_AT, id.0.as_slice())?;
         Ok(())
     }
 

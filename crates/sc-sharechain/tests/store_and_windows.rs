@@ -20,7 +20,7 @@ fn a_new_store_holds_only_the_genesis_share() {
     assert!(!world.store.is_empty());
     let genesis = world.store.get(world.store.genesis_id()).unwrap();
     assert_eq!(genesis.height(), 0);
-    assert!(world.store.parent(genesis).is_none());
+    assert!(world.store.parent(&genesis).is_none());
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn adding_a_share_twice_changes_nothing() {
     world.store.insert(second.clone());
     assert_eq!(world.store.len(), 2);
     assert_eq!(world.store.get(second.id()).unwrap().arrival(), arrival);
-    assert_eq!(world.store.ids_at_height(1), &[*second.id()]);
+    assert_eq!(world.store.ids_at_height(1).as_slice(), &[*second.id()]);
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn the_window_is_the_last_121_shares_oldest_first() {
     let ids = world.extend_chain(&genesis, 130, miner(1));
 
     // A young chain: every share from the genesis share on.
-    let young = difficulty_window(&world.store, world.store.get(&ids[4]).unwrap());
+    let young = difficulty_window(&world.store, &world.store.get(&ids[4]).unwrap());
     assert_eq!(young.len(), 6);
     assert_eq!(
         young[0],
@@ -193,19 +193,19 @@ fn the_window_is_the_last_121_shares_oldest_first() {
     assert_eq!(young[5].timestamp, START + 50);
 
     // A full window that still starts at the genesis share.
-    let first_full = difficulty_window(&world.store, world.store.get(&ids[119]).unwrap());
+    let first_full = difficulty_window(&world.store, &world.store.get(&ids[119]).unwrap());
     assert_eq!(first_full.len(), 121);
     assert_eq!(first_full[0].timestamp, START);
 
     // Later windows slide.
     let tip = world.store.get(&ids[129]).unwrap();
-    let window = difficulty_window(&world.store, tip);
+    let window = difficulty_window(&world.store, &tip);
     assert_eq!(window.len(), 121);
     assert_eq!(window[0].timestamp, START + 100);
     assert_eq!(window[120].timestamp, START + 1_300);
     assert_eq!(window[120].difficulty, tip.header().share_difficulty);
     assert_eq!(
-        share_difficulty_after(&world.store, tip),
+        share_difficulty_after(&world.store, &tip),
         next_share_difficulty(&window)
     );
 }
@@ -221,7 +221,7 @@ fn uncles_are_not_part_of_the_difficulty_window() {
     for step in 0..130 {
         plain_tip = plain.extend(&plain_tip, miner(1));
         let parent = with_uncles.store.get(&uncle_tip).unwrap();
-        let uncles = choose_uncles(&with_uncles.store, parent).ids().to_vec();
+        let uncles = choose_uncles(&with_uncles.store, &parent).ids().to_vec();
         let next = with_uncles.extend_with_uncles(&uncle_tip, miner(1), uncles);
         if step % 3 == 0 {
             // A late sibling of the new share, for the next share to include.
@@ -237,17 +237,17 @@ fn uncles_are_not_part_of_the_difficulty_window() {
         .sum();
     assert!(included > 30, "only {included} uncles were included");
     assert_eq!(
-        share_difficulty_after(&plain.store, plain.store.get(&plain_tip).unwrap()),
+        share_difficulty_after(&plain.store, &plain.store.get(&plain_tip).unwrap()),
         share_difficulty_after(
             &with_uncles.store,
-            with_uncles.store.get(&uncle_tip).unwrap()
+            &with_uncles.store.get(&uncle_tip).unwrap()
         )
     );
     assert_eq!(
-        median_timestamp_after(&plain.store, plain.store.get(&plain_tip).unwrap()),
+        median_timestamp_after(&plain.store, &plain.store.get(&plain_tip).unwrap()),
         median_timestamp_after(
             &with_uncles.store,
-            with_uncles.store.get(&uncle_tip).unwrap()
+            &with_uncles.store.get(&uncle_tip).unwrap()
         )
     );
 }
@@ -288,15 +288,15 @@ fn the_timestamp_window_is_the_last_11_shares() {
     let genesis = world.genesis_id();
     let ids = world.extend_chain(&genesis, 20, miner(1));
 
-    let young = recent_timestamps(&world.store, world.store.get(&ids[2]).unwrap());
+    let young = recent_timestamps(&world.store, &world.store.get(&ids[2]).unwrap());
     assert_eq!(young, vec![START + 30, START + 20, START + 10, START]);
 
     let tip = world.store.get(&ids[19]).unwrap();
-    let recent = recent_timestamps(&world.store, tip);
+    let recent = recent_timestamps(&world.store, &tip);
     assert_eq!(recent.len(), 11);
     assert_eq!(recent[0], START + 200);
     assert_eq!(recent[10], START + 100);
-    assert_eq!(median_timestamp_after(&world.store, tip), START + 150);
+    assert_eq!(median_timestamp_after(&world.store, &tip), START + 150);
 }
 
 #[test]
@@ -314,7 +314,7 @@ fn timestamps_out_of_order_move_the_median_only_when_they_are_many() {
     // The window is now shares 2 to 12, with timestamps 20 to 110 and 61. The
     // median is the sixth of eleven in order: 20, 30, 40, 50, 60, 61.
     assert_eq!(
-        median_timestamp_after(&world.store, world.store.get(&tip).unwrap()),
+        median_timestamp_after(&world.store, &world.store.get(&tip).unwrap()),
         START + 61
     );
 }

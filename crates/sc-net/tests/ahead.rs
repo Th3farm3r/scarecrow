@@ -17,7 +17,7 @@ fn a_chain_and_a_node_alone(count: u64) -> (Net, Vec<Share>, Vec<Block>, usize) 
         let chain = node.chain();
         let mut shares = Vec::new();
         let mut blocks = Vec::new();
-        let mut at = chain.best_share();
+        let mut at = chain.shares().get(chain.best_share().id()).unwrap();
         while at.height() > 0 {
             shares.push(at.share().clone());
             if let Some(block) = chain.blocks().get(at.id()) {

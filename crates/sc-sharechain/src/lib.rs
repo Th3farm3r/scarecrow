@@ -33,5 +33,5 @@ pub use check::{
 pub use error::ShareError;
 pub use persist::StorageError;
 pub use prune::{PrunePlan, Retention};
-pub use store::{ShareRecord, ShareStore, StoredShare};
+pub use store::{ShareRecord, ShareStore, SharesOnDisk, StoredShare};
 pub use weights::{WeightError, Weights, miner_weights, payout_window_weights};

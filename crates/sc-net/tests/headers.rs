@@ -158,7 +158,7 @@ fn a_fork_is_deep_from_721_blocks_below_the_best_block_on() {
             .unwrap()
             .id();
         let (parent, share) = (chain.blocks().get(&base), chain.shares().get(&base));
-        let mut share_header = share_header_on(&chain, share.unwrap(), *BOB, now).unwrap();
+        let mut share_header = share_header_on(&chain, &share.unwrap(), *BOB, now).unwrap();
         let candidate = candidate_on(&chain, parent.unwrap(), &share_header, &[]).unwrap();
         share_header.block_commitment = block_candidate_id(&candidate);
         let quality = candidate

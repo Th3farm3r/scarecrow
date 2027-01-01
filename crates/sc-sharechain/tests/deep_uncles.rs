@@ -75,7 +75,8 @@ fn weights_in_its_own_words(
         let header = share.header();
         *miners.entry(header.miner).or_default() += header.share_difficulty;
         for id in header.uncles.ids() {
-            let uncle = world.store.get(id).unwrap().header();
+            let uncle = world.store.get(id).unwrap();
+            let uncle = uncle.header();
             let (own, rest) = uncle_weight_split(uncle.share_difficulty);
             *miners.entry(uncle.miner).or_default() += own;
             match in_its_own_words(world, &header.prev_share, id).unwrap() {
@@ -115,11 +116,11 @@ fn check_steps(from: u64, steps: Vec<Step>) -> (u64, u64, u64) {
     for (number, (branch, anew, back, luck, picks)) in steps.into_iter().enumerate() {
         if anew == 0 {
             let other = tips[(branch + 1) % 4];
-            tips[branch] = *world
+            tips[branch] = world
                 .store
                 .chain_from(&other)
                 .nth(back)
-                .map_or(world.store.genesis_id(), |share| share.id());
+                .map_or(*world.store.genesis_id(), |share| *share.id());
         }
         let parent = tips[branch];
         let on = world.store.get(&parent).unwrap();
@@ -128,7 +129,7 @@ fn check_steps(from: u64, steps: Vec<Step>) -> (u64, u64, u64) {
 
         // What a node lists by itself: the lowest three that are allowed.
         let near: Vec<Hash256> = (height.saturating_sub(45)..=height)
-            .flat_map(|at| world.store.ids_at_height(at).to_vec())
+            .flat_map(|at| world.store.ids_at_height(at).as_slice().to_vec())
             .collect();
         let allowed: Vec<Hash256> = near
             .iter()
@@ -136,7 +137,7 @@ fn check_steps(from: u64, steps: Vec<Step>) -> (u64, u64, u64) {
             .take(3)
             .copied()
             .collect();
-        let chosen = choose_uncles(&world.store, on).ids().to_vec();
+        let chosen = choose_uncles(&world.store, &on).ids().to_vec();
         assert_eq!(chosen, allowed, "at height {height}");
 
         // A list picked at random, which the rules may refuse.

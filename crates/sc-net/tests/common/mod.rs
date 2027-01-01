@@ -667,7 +667,7 @@ impl Builder {
         let share = chain.shares().get(parent).expect("the parent is here");
         let on = chain.blocks().get(share.newest_block());
         let on = on.expect("its block is here");
-        let mut header = share_header_on(chain, share, miner, self.now).unwrap();
+        let mut header = share_header_on(chain, &share, miner, self.now).unwrap();
         let candidate = candidate_on(chain, on, &header, &[]).unwrap();
         header.block_commitment = block_candidate_id(&candidate);
         let needs = if is_block {

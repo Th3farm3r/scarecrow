@@ -4457,8 +4457,18 @@ pub fn start(
         }
         Err(_) => match thread.join() {
             Ok(Err(error)) => Err(error),
-            _ => Err(NetError::Transport("the node thread stopped".to_string())),
+            Ok(Ok(())) => Err(NetError::Transport("the node thread stopped".to_string())),
+            Err(reason) => Err(why_it_ended(reason)),
         },
+    }
+}
+
+/// Why the node's thread ended before its time. Reading an old share from the
+/// disk ends it with the database's error if it fails (DECISIONS.md, Q183).
+fn why_it_ended(reason: Box<dyn std::any::Any + Send>) -> NetError {
+    match reason.downcast::<StorageError>() {
+        Ok(error) => NetError::Storage(*error),
+        Err(_) => NetError::Transport("the node thread panicked".to_string()),
     }
 }
 
@@ -4501,7 +4511,7 @@ impl NodeHandle {
         match self.thread.take() {
             Some(thread) => thread
                 .join()
-                .unwrap_or_else(|_| Err(NetError::Transport("the node thread panicked".into()))),
+                .unwrap_or_else(|reason| Err(why_it_ended(reason))),
             None => Ok(()),
         }
     }
@@ -4511,7 +4521,7 @@ impl NodeHandle {
         match self.thread.take() {
             Some(thread) => thread
                 .join()
-                .unwrap_or_else(|_| Err(NetError::Transport("the node thread panicked".into()))),
+                .unwrap_or_else(|reason| Err(why_it_ended(reason))),
             None => Ok(()),
         }
     }

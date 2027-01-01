@@ -265,7 +265,7 @@ fn a_new_node_syncs_from_genesis_past_the_pruning_limit_and_reaches_the_same_tip
         let (deep, block) = orphan;
         let parent_block = chain.blocks().get(&block).unwrap();
         let mut header =
-            share_header_on(chain, chain.shares().get(&deep).unwrap(), *BOB, now).unwrap();
+            share_header_on(chain, &chain.shares().get(&deep).unwrap(), *BOB, now).unwrap();
         header.uncles = Default::default();
         let candidate = sc_primitives::BlockCandidate {
             height: parent_block.height() + 1,

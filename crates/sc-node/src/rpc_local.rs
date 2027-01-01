@@ -306,18 +306,8 @@ pub fn window_at(node: &Node, share_height: u64) -> Result<WindowAt, ErrorObject
     if share_height > best.height() {
         return Err(not_found(format!("share height {share_height}")));
     }
-    // A height with one share holds an ancestor of every share above it, so
-    // the walk back can start at the lowest such height above the one asked.
-    // Pruning removes only shares off the best chain, with their descendants.
-    let start = (share_height..best.height())
-        .take(PAYOUT_WINDOW_SHARES as usize)
-        .find_map(|above| match shares.ids_at_height(above) {
-            [only] => Some(*only),
-            _ => None,
-        })
-        .unwrap_or(*best.id());
     let at = shares
-        .ancestor_at_height(&start, share_height)
+        .ancestor_at_height(best.id(), share_height)
         .ok_or_else(|| not_found(format!("share height {share_height}")))?;
     let weights = miner_weights(shares, at.id(), PAYOUT_WINDOW_SHARES)
         .map_err(|error| ErrorObjectOwned::owned(-32603, error.to_string(), None::<()>))?;

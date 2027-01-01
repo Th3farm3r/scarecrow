@@ -11,6 +11,7 @@
 //! node remembers.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use sc_primitives::Hash256;
 
@@ -31,12 +32,22 @@ pub struct PrunePlan {
     pub remove: Vec<Hash256>,
     /// Shares that are kept for good from now on.
     pub keep: Vec<Hash256>,
+    /// The time, height and ID of all of these. A share that is removed
+    /// can't be asked for them afterwards.
+    pub settled: Vec<(u64, u64, Hash256)>,
 }
 
 impl Retention {
-    /// Every share in the store but the genesis share is undecided. This is
-    /// how a node starts after loading its shares: the shares kept for good
-    /// are found again by the first pass.
+    /// The shares that are undecided, as (timestamp, ID): what a node wrote
+    /// down before it stopped.
+    pub fn of(undecided: impl IntoIterator<Item = (u64, Hash256)>) -> Retention {
+        Retention {
+            unsettled: undecided.into_iter().collect(),
+        }
+    }
+
+    /// Every share in the store but the genesis share is undecided. The
+    /// shares kept for good are found by the first pass.
     pub fn new(store: &ShareStore) -> Retention {
         Retention {
             unsettled: store
@@ -71,13 +82,16 @@ impl Retention {
     /// share that stays keeps its uncles, because a payout window that holds
     /// it counts them (Q150).
     pub fn plan(&self, store: &ShareStore, best_share: &Hash256, cutoff: u64) -> PrunePlan {
-        let candidates: Vec<&StoredShare> = self
-            .unsettled
-            .range(..(cutoff, Hash256::ZERO))
-            .filter_map(|(_, id)| store.get(id))
-            .collect();
-        let heights = || candidates.iter().map(|share| share.height());
-        let (Some(lowest), Some(highest)) = (heights().min(), heights().max()) else {
+        // Their IDs alone: after an update there may be every share there is.
+        let mut candidates: BTreeMap<u64, Vec<Hash256>> = BTreeMap::new();
+        for (_, id) in self.unsettled.range(..(cutoff, Hash256::ZERO)) {
+            if let Some(share) = store.get(id) {
+                candidates.entry(share.height()).or_default().push(*id);
+            }
+        }
+        let (Some((&lowest, _)), Some((&highest, _))) =
+            (candidates.first_key_value(), candidates.last_key_value())
+        else {
             return PrunePlan::default();
         };
 
@@ -102,26 +116,27 @@ impl Retention {
         let mut plan = PrunePlan::default();
         // Highest first, so that a share's children, and the shares that
         // list it, are decided before it.
-        let mut by_height: BTreeMap<u64, Vec<&StoredShare>> = BTreeMap::new();
-        for share in candidates {
-            by_height.entry(share.height()).or_default().push(share);
-        }
         let mut removed: BTreeSet<Hash256> = BTreeSet::new();
-        for shares in by_height.values().rev() {
-            for share in shares {
-                let listers = (1..=reach(share.height()))
-                    .filter_map(|depth| share.height().checked_add(depth))
-                    .flat_map(|height| store.ids_at_height(height))
-                    .filter(|id| {
-                        store
-                            .get(id)
-                            .is_some_and(|other| other.header().uncles.ids().contains(share.id()))
-                    });
-                let rest_on_it: Vec<&Hash256> = store
-                    .children_of(share.id())
+        for (&height, ids) in candidates.iter().rev() {
+            // The shares above that may list one at this height.
+            let above: Vec<Arc<StoredShare>> = (1..=reach(height))
+                .filter_map(|depth| height.checked_add(depth))
+                .flat_map(|height| store.ids_at_height(height).as_slice().to_vec())
+                .filter_map(|id| store.get(&id))
+                .collect();
+            for id in ids {
+                let Some(share) = store.get(id) else {
+                    continue;
+                };
+                // Its children, and the shares that list it.
+                let rest_on_it: Vec<&Hash256> = above
                     .iter()
-                    .chain(listers)
+                    .filter(|other| {
+                        other.header().prev_share == *id || other.header().uncles.ids().contains(id)
+                    })
+                    .map(|other| other.id())
                     .collect();
+                let settled = (share.header().timestamp, height, *id);
                 // A share decided in an earlier pass and still here is kept
                 // for good.
                 let is_settled = |id: &Hash256| {
@@ -129,16 +144,18 @@ impl Retention {
                         !self.unsettled.contains(&(other.header().timestamp, *id))
                     })
                 };
-                if kept_for_good.contains(share.id())
+                if kept_for_good.contains(id)
                     || rest_on_it
                         .iter()
                         .any(|id| kept_for_good.contains(*id) || is_settled(id))
                 {
-                    kept_for_good.insert(*share.id());
-                    plan.keep.push(*share.id());
+                    kept_for_good.insert(*id);
+                    plan.keep.push(*id);
+                    plan.settled.push(settled);
                 } else if rest_on_it.iter().all(|id| removed.contains(*id)) {
-                    removed.insert(*share.id());
-                    plan.remove.push(*share.id());
+                    removed.insert(*id);
+                    plan.remove.push(*id);
+                    plan.settled.push(settled);
                 }
             }
         }
@@ -154,15 +171,15 @@ impl Retention {
     }
 
     /// Carries out a plan on the store and on this record of undecided
-    /// shares.
+    /// shares. Where the store has a disk, the caller has removed the shares
+    /// there first.
     pub fn apply(&mut self, store: &mut ShareStore, plan: &PrunePlan) {
-        for id in plan.keep.iter().chain(&plan.remove) {
-            if let Some(share) = store.get(id) {
-                self.unsettled.remove(&(share.header().timestamp, *id));
+        let removed: BTreeSet<&Hash256> = plan.remove.iter().collect();
+        for (timestamp, height, id) in &plan.settled {
+            self.unsettled.remove(&(*timestamp, *id));
+            if removed.contains(id) {
+                store.remove(id, *height);
             }
-        }
-        for id in &plan.remove {
-            store.remove(id);
         }
     }
 }
@@ -173,9 +190,9 @@ impl Retention {
 /// The store holds every ancestor of its shares. So where it holds one share
 /// at a height, that share is on every chain that reaches higher.
 fn on_best_chain_at_or_above(store: &ShareStore, tip: &Hash256, height: u64) -> Hash256 {
-    let top = store.get(tip).map_or(0, StoredShare::height);
+    let top = store.get(tip).map_or(0, |share| share.height());
     (height..top)
-        .find_map(|height| match store.ids_at_height(height) {
+        .find_map(|height| match store.ids_at_height(height).as_slice() {
             [only] => Some(*only),
             _ => None,
         })

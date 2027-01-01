@@ -110,8 +110,8 @@ pub fn miner_weights(
             // Before the rules changed, every uncle was beside its chain.
             let pays_the_includer = !heights.has_deep_uncles(share.height())
                 || store
-                    .parent(share)
-                    .is_some_and(|parent| is_beside(store, uncle, parent, share.height()));
+                    .parent(&share)
+                    .is_some_and(|parent| is_beside(store, &uncle, &parent, share.height()));
             add(pays_the_includer.then_some(header.miner), includer)?;
         }
     }

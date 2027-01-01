@@ -35,7 +35,6 @@ use sc_crypto::{decode_address, encode_address, transaction_id};
 use sc_net::{Node, NodeClient, NodeEvent};
 use sc_primitives::constants::PAYOUT_WINDOW_SHARES;
 use sc_primitives::{Address, Hash256, Network, Share, Transaction};
-use sc_sharechain::StoredShare;
 use sc_sharechain::weights::{WeightError, miner_weights, payout_window_weights};
 use sc_sharechain::window::share_difficulty_after;
 use serde::Serialize;
@@ -777,7 +776,7 @@ pub fn block(node: &Node, which: BlockRef) -> Result<BlockView, ErrorObjectOwned
 /// `get_share`.
 pub fn share(node: &Node, id: Hash256) -> Result<ShareView, ErrorObjectOwned> {
     let chain = node.chain();
-    let stored: &StoredShare = chain
+    let stored = chain
         .shares()
         .get(&id)
         .ok_or_else(|| not_found(format!("share {id}")))?;

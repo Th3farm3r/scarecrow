@@ -55,7 +55,8 @@ fn expected(
 /// parent, its uncles, and the same of those.
 fn check_what_is_kept(store: &ShareStore, kept: &BTreeSet<Hash256>) {
     for id in kept.iter().filter(|id| *id != store.genesis_id()) {
-        let header = store.get(id).expect("what is kept is here").header();
+        let share = store.get(id).expect("what is kept is here");
+        let header = share.header();
         assert!(store.contains(&header.prev_share));
         assert!(
             header
@@ -97,7 +98,7 @@ proptest! {
             }
             let on = world.store.get(&parent).unwrap();
             let uncles = if with_uncles {
-                choose_uncles(&world.store, on).ids().to_vec()
+                choose_uncles(&world.store, &on).ids().to_vec()
             } else {
                 Vec::new()
             };
@@ -115,7 +116,7 @@ proptest! {
             } else {
                 world.add(&share)
             };
-            retention.note(world.store.get(&id).unwrap());
+            retention.note(&world.store.get(&id).unwrap());
             undecided.insert(id);
             added.push(id);
             if pass != 0 {

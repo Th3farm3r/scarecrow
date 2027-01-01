@@ -4339,3 +4339,68 @@ over the network or onto the chain.
   counted as `other`.
 - **At most 8 versions are named,** the most common ones. The others count as
   `other` too, so made-up ones don't make the answer long.
+
+### Q183. Old shares are read from the disk (2027-01-01)
+
+A node held its whole share chain in memory for good, about 9 MB a day: on
+90 days 860 MB, and a seed with 2 GB would have been full after four months
+(to-designer/0184). The design is in to-designer/0185 and was accepted in
+to-agent/0132. No rule, message or answer changes.
+
+- **The floor.** In memory are the shares from a height on, the floor: that of
+  the best chain's block 720 below the best one, less a payout window, an
+  uncle and its branch (2,160 + 36 + 360 shares). No rule looks further back
+  than that from a fork the node would still take (Q176). The floor only
+  rises. Every share is on disk, as before.
+- **A read below the floor is slower, never different.** `get`, `parent`,
+  `children_of` and `ids_at_height` go to the disk, and no walk ends at the
+  floor. Nothing outside `ShareStore` knows where it is. Tests hold a chain
+  with every share in memory against one with none
+  (`sc-chain/tests/old_shares.rs`), and the whole suite passed once with the
+  floor above every share, but for one test that was stopped for time.
+- **Two more tables,** made from `shares`: `share_heights` gives the IDs at a
+  height with the newest block of each (Q149), and `undecided_shares` those
+  that pruning has not decided on. So a start reads the shares above the floor
+  and no others, and what an earlier pass kept stays kept.
+- **No short entries in memory.** The design kept an ID, parent, height, time
+  and uncles of every share under 7 days, for pruning. It isn't needed: a pass
+  reads about a dozen shares that the one before it did not, and the store
+  remembers the last 4,096 it read, and at most twice as many. A payout window
+  with its uncles fits.
+- **The storage format keeps its number.** Versions up to 0.2.0 don't know the
+  tables, so they may write without them. A start compares the number of
+  shares with the number listed, and the best block with the one the tables
+  were last written for. An older version that adds a share changes the first;
+  one that also removes some does so only with a new best block. If either
+  differs, the tables are made again.
+- **A database error ends the node.** A share that can't be read is not an
+  unknown share: a node that took it for one would refuse what others accept.
+  So nobody who asks for a share gets such an error as an answer. The node's
+  thread ends with it, and `scarecrowd` stops with it as its reason.
+- **A damaged share is found when it is read,** no longer at every start.
+- **`get_share` and `get_window_at`** find the best chain's share at a height
+  from the next height above with a single share, as pruning does (Q171).
+
+Measured against the version before it, on the build server while it did other
+work, with the stand-in for RandomX:
+
+| | Before | Now |
+|---|---|---|
+| Held for a chain of 90 days (785,455 shares, 65,450 blocks) | 860 MB | 174 MB |
+| The same while it loads, at the highest | 1,075 MB | 190 MB |
+| A start on it | 5.2 s | 0.9 s |
+| The first block after a start, for pruning | 3.8 s | 0.05 s |
+| A first sync of 15 days from a node of the same version | 164.3 s, 165.2 s | 164.3 s |
+| Payouts of an old block, one after the other, in a chain of 15 days | 0.4 ms | 0.9 ms |
+| Payouts of old blocks far apart, in the same | 0.7 ms | 8 ms, and up to 20 ms in one of 90 days |
+
+- **Once after an update** the tables are made, which took 11 s for 90 days,
+  and the first new block took 33 s, because pruning decides on every share
+  again. The node held up to 477 MB meanwhile.
+- **The decisions are the same.** On a made-up chain of 90 days with forks, lost
+  blocks, uncles across them and pruning (1,064,767 steps, 65,466 blocks), and on the
+  public chain's first 62,780 shares, a digest of every best share, best block,
+  payout window and number of shares, and of everything stored at the end, came
+  out equal (`sc-chain/tests/digest.rs`).
+- **What still grows** is the blocks, about 1.3 kB each while they are nearly
+  empty. Their bodies on disk are the next step.

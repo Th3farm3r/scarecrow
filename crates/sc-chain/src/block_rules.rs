@@ -198,8 +198,8 @@ pub fn share_descends_from_parent_block_share(
 ) -> Result<(), BlockError> {
     let newest = shares
         .get(&share_header.prev_share)
-        .map(|parent| parent.newest_block());
-    if newest != Some(parent_block) {
+        .map(|parent| *parent.newest_block());
+    if newest != Some(*parent_block) {
         return Err(BlockError::ShareNotOnParentBlockShareChain);
     }
     Ok(())

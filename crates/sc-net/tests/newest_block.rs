@@ -34,7 +34,7 @@ fn a_block_share_whose_body_never_comes_is_not_waited_for_for_ever() {
     let child = net.call(rogue, move |node| {
         let chain = node.chain();
         let on = chain.shares().get(&bare).unwrap();
-        let mut header = share_header_on(chain, on, *BOB, now + 1).unwrap();
+        let mut header = share_header_on(chain, &on, *BOB, now + 1).unwrap();
         let candidate = BlockCandidate {
             height: on.share().candidate.height + 1,
             prev_block: bare,

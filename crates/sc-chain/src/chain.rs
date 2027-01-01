@@ -15,10 +15,13 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use sc_crypto::share_id;
 use sc_pow::ProofOfWork;
-use sc_primitives::constants::SHARE_PRUNE_AFTER_SECS;
+use sc_primitives::constants::{
+    MAX_UNCLE_BRANCH, MAX_UNCLE_DEPTH_DEEP, PAYOUT_WINDOW_SHARES, SHARE_PRUNE_AFTER_SECS,
+};
 use sc_primitives::{Block, Hash256, Network, RuleHeights, Share, ShareHeader};
 use sc_sharechain::{
     ComputedPow, PowJob, PrunePlan, Retention, ShareError, ShareStore, StoredShare, check_share,
@@ -99,7 +102,7 @@ pub struct Chain {
     retention: Retention,
     blocks: BlockIndex,
     best_block: Hash256,
-    best_share: Hash256,
+    best_share: Arc<StoredShare>,
     best_state: State,
     /// The state after the last block this node accepted that did not
     /// become the best block. A node that follows a competing chain checks
@@ -116,6 +119,23 @@ pub struct Chain {
     /// How many blocks of the rules from before a change were taken off when
     /// this chain was loaded.
     taken_off: usize,
+}
+
+/// How many shares stay in memory below the oldest block that a fork may
+/// start from, 720 blocks back (Q176). The rules read no further down from
+/// there than a payout window, an uncle and its branch. Older shares are
+/// history, and are read from the disk (DECISIONS.md, Q183).
+pub const WHOLE_SHARES_BELOW_A_FORK: u64 =
+    PAYOUT_WINDOW_SHARES + MAX_UNCLE_DEPTH_DEEP + MAX_UNCLE_BRANCH;
+
+/// The height from which the shares are in memory while `best` is the best
+/// block.
+fn share_floor(blocks: &BlockIndex, best: &StoredBlock) -> u64 {
+    best.height()
+        .checked_sub(REACHABLE_BLOCKS)
+        .and_then(|height| blocks.ancestor_at_height(best.id(), height))
+        .map_or(0, |fork| fork.block().share_header.share_height)
+        .saturating_sub(WHOLE_SHARES_BELOW_A_FORK)
 }
 
 /// How long a block off the best chain is kept: until the best block is
@@ -186,10 +206,10 @@ impl Chain {
         let genesis_share = genesis_share();
         let genesis_id = share_id(&genesis_share.header);
         storage.prepare(&genesis_id)?;
+        storage.index_shares()?;
         let loaded = storage.load()?;
 
-        let shares = ShareStore::load(genesis_share, heights, loaded.shares);
-        let retention = Retention::new(&shares);
+        let retention = Retention::of(loaded.undecided_shares);
         let mut blocks = BlockIndex::new(genesis_id, genesis_block());
         let mut next_block_arrival = 1;
         let mut undecided_blocks = BTreeSet::new();
@@ -219,10 +239,17 @@ impl Chain {
                 "the stored state of the best block does not have its state root",
             ));
         }
-        let best_share = *shares
+        let shares = ShareStore::on_disk(
+            genesis_share,
+            heights,
+            storage.shares_on_disk(),
+            share_floor(&blocks, best),
+            loaded.shares,
+            loaded.next_share_arrival,
+        )?;
+        let best_share = shares
             .heaviest_chain_through(&loaded.best_block)
-            .ok_or_else(|| corrupt("the share of the best block is not stored"))?
-            .id();
+            .ok_or_else(|| corrupt("the share of the best block is not stored"))?;
 
         Ok(Chain {
             network: NETWORK,
@@ -253,17 +280,23 @@ impl Chain {
     /// their height, after moving the state to the best block that is left.
     /// Returns how many blocks, if there was anything. What this chain holds
     /// in memory is not true to the disk afterwards.
+    ///
+    /// Every share this version stores follows its rules. So this looks at
+    /// them only when another version, or other rules, had this database.
     fn take_off_blocks_of_other_rules(&mut self) -> Result<Option<usize>, StorageError> {
         let heights = self.rule_heights();
+        if self.storage.follows_rules(heights)? {
+            return Ok(None);
+        }
         let is_other =
             |header: &ShareHeader| header.version != heights.share_version(header.share_height);
-        let shares: Vec<Hash256> = self
-            .shares
-            .iter()
-            .filter(|share| is_other(share.header()))
-            .map(|share| *share.id())
-            .collect();
+        let shares = self
+            .storage
+            .shares_where(|record| is_other(&record.share.header))?;
         if shares.is_empty() {
+            let batch = self.storage.begin()?;
+            batch.set_follows_rules(heights)?;
+            batch.commit()?;
             return Ok(None);
         }
         // A block builds on the newest block below its share, so one that is
@@ -290,9 +323,8 @@ impl Chain {
             batch.delete_block(block.id())?;
             batch.delete_diff(block.id())?;
         }
-        for share in &shares {
-            batch.delete_share(share)?;
-        }
+        batch.delete_shares(&shares)?;
+        batch.set_follows_rules(heights)?;
         batch.commit()?;
         Ok(Some(blocks))
     }
@@ -322,6 +354,13 @@ impl Chain {
         &self.shares
     }
 
+    /// Lets go of the shares in memory below this height, or keeps fewer than
+    /// it does by itself. What the chain answers and decides is the same with
+    /// any number of them, only slower. Tests use it to show that.
+    pub fn hold_shares_from(&mut self, height: u64) {
+        self.shares.raise_floor(height);
+    }
+
     /// Every valid block this node knows.
     pub fn blocks(&self) -> &BlockIndex {
         &self.blocks
@@ -336,9 +375,7 @@ impl Chain {
 
     /// The end of the best share chain.
     pub fn best_share(&self) -> &StoredShare {
-        self.shares
-            .get(&self.best_share)
-            .expect("the best share is in the store")
+        &self.best_share
     }
 
     /// The state after the best block.
@@ -550,13 +587,10 @@ impl Chain {
         }
         .map_err(|error| ChainError::Share(self.naming_refused(error)))?;
         let stored = self.shares.insert(checked);
-        self.retention.note(stored);
-        let record = stored
-            .record()
-            .expect("a checked share has a proof-of-work hash");
+        self.retention.note(&stored);
 
         let batch = self.storage.begin()?;
-        batch.save_share(&record)?;
+        batch.save_share(&stored)?;
         commit(batch, share.header.timestamp, now)?;
 
         self.choose_best_share();
@@ -747,9 +781,7 @@ impl Chain {
             let height = self.blocks.get(&id).expect("just inserted").height();
             self.prune_old_states(&batch, height)?;
             let plan = self.plan_share_pruning(&id);
-            for pruned in &plan.remove {
-                batch.delete_share(pruned)?;
-            }
+            batch.settle_shares(&plan)?;
             let blocks = self.plan_block_pruning(&id, &plan);
             for (_, pruned) in &blocks.remove {
                 batch.delete_block(pruned)?;
@@ -780,6 +812,8 @@ impl Chain {
             }
             None => self.last_side_state = side_state.map(|state| (id, state)),
         }
+        self.shares
+            .raise_floor(share_floor(&self.blocks, self.best_block()));
         self.choose_best_share();
         Ok(())
     }
@@ -968,15 +1002,15 @@ impl Chain {
         let mut removed = BTreeSet::new();
         for (_, timestamp, id) in off_best {
             let block = self.blocks.get(&id).expect("found above");
-            let mut on_it = self
-                .shares
-                .children_of(&id)
+            let children = self.shares.children_of(&id);
+            let mut on_it = children
+                .as_slice()
                 .iter()
                 .filter(|child| !shares.remove.contains(child))
                 .filter_map(|child| self.shares.get(child))
                 .peekable();
             if on_it.peek().is_some() {
-                if on_it.any(|child| self.retention.is_kept(child, shares)) {
+                if on_it.any(|child| self.retention.is_kept(&child, shares)) {
                     plan.keep.push((timestamp, id));
                 }
                 continue;
@@ -999,11 +1033,10 @@ impl Chain {
     /// adds its full difficulty. Between equals, the share this node
     /// received first wins.
     fn choose_best_share(&mut self) {
-        self.best_share = *self
+        self.best_share = self
             .shares
             .heaviest_chain_through(&self.best_block)
-            .expect("the share of the best block is in the store")
-            .id();
+            .expect("the share of the best block is in the store");
     }
 }
 
