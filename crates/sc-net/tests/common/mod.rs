@@ -83,6 +83,8 @@ pub fn config_at(ip: &str, seeds: Vec<Multiaddr>) -> Config {
     config.listen = vec![format!("/ip4/{ip}/tcp/0").parse().unwrap()];
     config.tick = Duration::from_millis(100);
     config.pow_workers = 2;
+    // A release's own is for the real network.
+    config.checkpoint = None;
     config
 }
 

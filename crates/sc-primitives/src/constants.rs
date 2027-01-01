@@ -50,6 +50,14 @@ pub const DEEP_UNCLES_FROM_TESTNET: Option<u64> = None;
 /// The same on the main network. It stays unset until it is decided.
 pub const DEEP_UNCLES_FROM_MAINNET: Option<u64> = None;
 
+/// The block of the test network that this release vouches for
+/// (DECISIONS.md, Q184), or `None`. It is set when the release is built, to a
+/// block at least three days old. It is no rule: a chain without it is
+/// followed all the same.
+pub const CHECKPOINT_TESTNET: Option<crate::Checkpoint> = None;
+/// The same on the main network.
+pub const CHECKPOINT_MAINNET: Option<crate::Checkpoint> = None;
+
 // --- Genesis ------------------------------------------------------------
 
 /// Timestamp of the genesis block: 2026-12-24 16:39:00 UTC.

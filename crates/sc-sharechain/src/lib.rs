@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod check;
+pub mod checkpoint;
 pub mod error;
 pub mod persist;
 pub mod prune;
@@ -28,10 +29,11 @@ pub mod window;
 
 pub use check::{
     CheckedShare, ComputedPow, KnownBlocks, PowJob, PrecheckedShare, PrevBlock, check_share,
-    check_share_with_pow, precheck_share,
+    check_share_with_pow, check_vouched_share, precheck_share,
 };
+pub use checkpoint::{Vouch, VouchedChain};
 pub use error::ShareError;
 pub use persist::StorageError;
 pub use prune::{PrunePlan, Retention};
-pub use store::{ShareRecord, ShareStore, SharesOnDisk, StoredShare};
+pub use store::{ShareRecord, ShareStore, SharesOnDisk, StoredShare, Work};
 pub use weights::{WeightError, Weights, miner_weights, payout_window_weights};

@@ -5,9 +5,10 @@ use sc_pow::ProofOfWork;
 use sc_pow::randomx::RandomxError;
 use sc_primitives::{Hash256, Network, Share, ShareHeader};
 
+use crate::checkpoint::Vouch;
 use crate::error::ShareError;
 use crate::rules;
-use crate::store::ShareStore;
+use crate::store::{ShareStore, Work};
 use crate::window::{median_timestamp_after, share_difficulty_after};
 
 /// What a share's candidate needs to know about the block it builds on.
@@ -31,13 +32,13 @@ pub trait KnownBlocks {
     fn prev_block(&self, id: &Hash256) -> Option<PrevBlock>;
 }
 
-/// A share that has passed every share rule. Only [`check_share`] makes one,
-/// and [`ShareStore::insert`] accepts nothing else.
+/// A share that has passed every share rule, or whose work is vouched for and
+/// that has passed the others. Only the functions of this module make one, and [`ShareStore::insert`] accepts nothing else.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckedShare {
     id: Hash256,
     share: Share,
-    pow_hash: Hash256,
+    work: Work,
     cumulative_difficulty: u128,
 }
 
@@ -47,18 +48,13 @@ impl CheckedShare {
         &self.id
     }
 
-    /// The share's proof-of-work hash.
-    pub fn pow_hash(&self) -> &Hash256 {
-        &self.pow_hash
+    /// What is known of the share's work.
+    pub fn work(&self) -> Work {
+        self.work
     }
 
-    pub(crate) fn into_parts(self) -> (Hash256, Share, Hash256, u128) {
-        (
-            self.id,
-            self.share,
-            self.pow_hash,
-            self.cumulative_difficulty,
-        )
+    pub(crate) fn into_parts(self) -> (Hash256, Share, Work, u128) {
+        (self.id, self.share, self.work, self.cumulative_difficulty)
     }
 }
 
@@ -271,6 +267,30 @@ pub fn check_share_with_pow(
     finish_check(share, prechecked, computed)
 }
 
+/// Checks a share against every share rule but those on its work, for which a
+/// release vouches (DECISIONS.md, Q184). `vouch` must be for this share.
+pub fn check_vouched_share(
+    store: &ShareStore,
+    blocks: &dyn KnownBlocks,
+    network: Network,
+    share: &Share,
+    now: u64,
+    vouch: Vouch,
+) -> Result<CheckedShare, ShareError> {
+    let prechecked = precheck_share(store, blocks, network, share, now)?;
+    if *vouch.share_id() != prechecked.job.share_id {
+        return Err(ShareError::ProofOfWorkForAnotherShare);
+    }
+    Ok(CheckedShare {
+        id: prechecked.job.share_id,
+        share: share.clone(),
+        work: Work::Vouched {
+            is_block: vouch.is_block(),
+        },
+        cumulative_difficulty: prechecked.cumulative_difficulty,
+    })
+}
+
 /// The rules that need the proof-of-work hash.
 fn finish_check(
     share: &Share,
@@ -289,7 +309,7 @@ fn finish_check(
     Ok(CheckedShare {
         id: job.share_id,
         share: share.clone(),
-        pow_hash: computed.hash,
+        work: Work::Hashed(computed.hash),
         cumulative_difficulty: prechecked.cumulative_difficulty,
     })
 }

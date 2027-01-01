@@ -21,6 +21,10 @@
 //! - `--address <address>`: the address that receives mining rewards. The
 //!   node refuses one the wallet cannot sign for.
 //! - `--threads <n>`: miner threads. The default is half the cores.
+//! - `--check-every-hash`: checks the proof of work of every share and block,
+//!   also of those that this release vouches for. A first sync then takes
+//!   longer. For nodes that others catch up from, and for whoever wants to
+//!   check all the work.
 //! - `--rpc-bind <ip:port>`: the RPC address, which serves every method to
 //!   callers that hold the token in the data directory. Loopback addresses
 //!   only. The default is `127.0.0.1:28281`.
@@ -54,6 +58,7 @@ use sc_primitives::{Address, Network};
 const USAGE: &str = "usage: scarecrowd [--network testnet] [--data-dir <path>] \
                      [--seed <address>]... [--listen <ip:port>]... \
                      [--mine --address <address> [--threads <n>]] [--mine-alone] \
+                     [--check-every-hash] \
                      [--rpc-bind <ip:port>] \
                      [--rpc-public <ip:port> \
                      [--rpc-public-cert <file> --rpc-public-key <file>]]";
@@ -69,6 +74,7 @@ struct Options {
     address: Option<Address>,
     threads: Option<usize>,
     rpc_bind: SocketAddr,
+    check_every_hash: bool,
     rpc_public: Option<SocketAddr>,
     rpc_public_cert: Option<PathBuf>,
     rpc_public_key: Option<PathBuf>,
@@ -104,6 +110,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, Stop> {
         address: None,
         threads: None,
         rpc_bind: SocketAddr::from(([127, 0, 0, 1], DEFAULT_RPC_PORT)),
+        check_every_hash: false,
         rpc_public: None,
         rpc_public_cert: None,
         rpc_public_key: None,
@@ -137,6 +144,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, Stop> {
             }
             "--mine" => options.mine = true,
             "--mine-alone" => options.mine_alone = true,
+            "--check-every-hash" => options.check_every_hash = true,
             "--address" => {
                 let text = value("--address")?;
                 let address = decode_address(Network::Testnet, &text)
@@ -421,6 +429,9 @@ fn node() -> Ending {
     if !options.listen.is_empty() {
         config.listen = options.listen.clone();
     }
+    if options.check_every_hash {
+        config.checkpoint = None;
+    }
     // The workers share one RandomX cache per key: 256 MB each, whatever
     // the number of workers.
     let caches = SharedCaches::new();
@@ -526,6 +537,13 @@ mod tests {
         // A peer came and went: it warns again.
         assert!(!no_peer.warn(70, 0));
         assert!(no_peer.warn(100, 0));
+    }
+
+    #[test]
+    fn check_every_hash_is_read() {
+        assert!(!parse(args(&[])).unwrap().check_every_hash);
+        let options = parse(args(&["--check-every-hash"])).unwrap();
+        assert!(options.check_every_hash);
     }
 
     #[test]

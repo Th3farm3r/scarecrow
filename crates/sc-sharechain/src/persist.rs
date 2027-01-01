@@ -19,7 +19,7 @@ use redb::{
 };
 use sc_primitives::{Hash256, Hashes};
 
-use crate::store::{ShareRecord, StoredShare, is_block_by_work};
+use crate::store::{ShareRecord, StoredShare};
 
 /// Every share the node knows but the genesis share, by ID, as the Borsh
 /// bytes of a [`ShareRecord`].
@@ -162,7 +162,7 @@ pub fn index_shares(txn: &WriteTransaction) -> Result<u64, StorageError> {
         let id = key.value();
         let record = read_record(&id, value.value())?;
         let header = &record.share.header;
-        let from = if is_block_by_work(&record.share, &record.pow_hash) {
+        let from = if record.work.is_block(&record.share) {
             id
         } else {
             header.prev_share.0

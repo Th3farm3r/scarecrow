@@ -15,9 +15,9 @@ use sc_crypto::share_id;
 use sc_pow::difficulty::{WindowEntry, next_block_difficulty};
 use sc_pow::{ProofOfWork, meets_difficulty, randomx_key_height};
 use sc_primitives::constants::{BLOCK_DIFFICULTY_WINDOW, TIMESTAMP_FUTURE_LIMIT_SECS};
-use sc_primitives::{Hash256, RuleHeights, Share, ShareHeader};
+use sc_primitives::{Checkpoint, Hash256, RuleHeights, Share, ShareHeader};
 use sc_sharechain::rules::commitment_matches_candidate;
-use sc_sharechain::{ComputedPow, PowJob};
+use sc_sharechain::{ComputedPow, PowJob, VouchedChain};
 
 use crate::protocol::MAX_HEADERS_PER_REQUEST;
 
@@ -281,6 +281,129 @@ fn check_linked(
         previous_height = candidate.height;
     }
     Ok(jobs)
+}
+
+/// The IDs of a chain of headers from a block this node has up to the height
+/// of a checkpoint, before anything is known of their work (DECISIONS.md,
+/// Q184).
+///
+/// It holds IDs only, and no more than the checkpoint's height, whatever a
+/// peer sends.
+#[derive(Clone, Debug)]
+pub struct HeadersToCheckpoint {
+    checkpoint: Checkpoint,
+    ids: Vec<Hash256>,
+    /// The newest header's height, or that of the block the first builds on.
+    height: u64,
+    window: Vec<WindowEntry>,
+}
+
+/// What a batch of headers brought.
+#[derive(Debug)]
+pub enum Towards {
+    /// They go on, and the checkpoint is above them.
+    More,
+    /// The checkpoint is among them: this is the chain it vouches for.
+    Reached(VouchedChain),
+    /// This chain does not hold the checkpoint, or ends before it.
+    Elsewhere,
+}
+
+impl HeadersToCheckpoint {
+    /// No headers yet.
+    pub fn new(checkpoint: Checkpoint) -> HeadersToCheckpoint {
+        HeadersToCheckpoint {
+            checkpoint,
+            ids: Vec::new(),
+            height: 0,
+            window: Vec::new(),
+        }
+    }
+
+    /// The checkpoint they lead to.
+    pub fn checkpoint(&self) -> Checkpoint {
+        self.checkpoint
+    }
+
+    /// The newest header, if there is one: where the next batch begins.
+    pub fn tip(&self) -> Option<Hash256> {
+        self.ids.last().copied()
+    }
+
+    /// Takes the next batch, oldest first, of at most `max` headers. Every
+    /// header is checked for all but its work, as [`check_headers_on`] does
+    /// it. A batch that is not full and does not reach the checkpoint ends
+    /// before it.
+    pub fn take(
+        &mut self,
+        chain: &Chain,
+        headers: &[Share],
+        max: u16,
+    ) -> Result<Towards, HeaderError> {
+        let full = BLOCK_DIFFICULTY_WINDOW as usize + 1;
+        let heights = chain.rule_heights();
+        for share in headers {
+            let (header, candidate) = (&share.header, &share.candidate);
+            let id = share_id(header);
+            let mut previous = self.tip();
+            if previous.is_none() {
+                // Those this node has already come first.
+                if chain.blocks().get(&id).is_some() {
+                    continue;
+                }
+                let start = chain
+                    .blocks()
+                    .get(&candidate.prev_block)
+                    .ok_or(HeaderError::UnknownStart(id))?;
+                self.height = start.height();
+                self.window = chain.blocks().difficulty_window(start);
+                previous = Some(*start.id());
+            }
+            if header.version != heights.share_version(header.share_height) {
+                return Err(HeaderError::WrongVersion(id));
+            }
+            if Some(candidate.prev_block) != previous
+                || Some(candidate.height) != self.height.checked_add(1)
+            {
+                return Err(HeaderError::NotLinked(id));
+            }
+            commitment_matches_candidate(header, candidate)
+                .map_err(|_| HeaderError::CommitmentDoesNotMatch(id))?;
+            if next_block_difficulty(&self.window) != Ok(candidate.block_difficulty) {
+                return Err(HeaderError::WrongDifficulty(id));
+            }
+            self.window.push(WindowEntry {
+                timestamp: header.timestamp,
+                difficulty: candidate.block_difficulty,
+            });
+            if self.window.len() > full {
+                self.window.remove(0);
+            }
+            self.ids.push(id);
+            self.height = candidate.height;
+            if self.height >= self.checkpoint.height {
+                return Ok(match VouchedChain::new(self.checkpoint, &self.ids) {
+                    Some(chain) => Towards::Reached(chain),
+                    None => Towards::Elsewhere,
+                });
+            }
+        }
+        Ok(if headers.len() < usize::from(max) {
+            Towards::Elsewhere
+        } else {
+            Towards::More
+        })
+    }
+
+    /// How many IDs it holds.
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Whether it holds none.
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
 }
 
 /// How far below the best block a fork may leave the best chain and still

@@ -4404,3 +4404,35 @@ work, with the stand-in for RandomX:
   out equal (`sc-chain/tests/digest.rs`).
 - **What still grows** is the blocks, about 1.3 kB each while they are nearly
   empty. Their bodies on disk are the next step.
+
+### Q184. A release vouches for the work below one block (2027-01-01)
+
+Hashing is nearly all of a first sync's work. The design is in to-designer/0186
+and was accepted in to-agent/0132, with the uncles still hashed.
+
+- **A release names one block** at least three days old when it is built, by its
+  ID and height (`CHECKPOINT_TESTNET`). A new node takes the work of every
+  ancestor of that block's share as checked and hashes the rest: the block's
+  own share, every newer one and every uncle. Every other rule is checked, the
+  state too. There is no snapshot.
+- **The ID is enough.** It is the hash of a header that names the share and the
+  block before it, and so on down, so nobody can put in other ancestors. Before
+  it fetches blocks, a node asks for the headers up to that height and keeps
+  their IDs alone, at most one for each block below it. From then on a vouched
+  share vouches for the parent it names.
+- **It is no rule.** A chain without that block is followed, every hash checked.
+  A peer that doesn't show it is not blamed, and the next one is asked. If none
+  of those that say they are that high has it, the log says so in one line. A
+  peer has ten seconds and half a second for each answer, so that made-up
+  headers can't hold a node up.
+- **"Not computed" is stored as that.** `Work` is either a hash or the word of a
+  release, with whether the share is a block. The record of such a share begins
+  with a byte that is no share version, so a release from before it stops with
+  "stored data is corrupt" and doesn't misread it. Records with a hash are
+  written as before.
+- **A share below the named one is a block exactly if the one above it names it**
+  as the newest block (Q149). On the public chain's first 5,038 blocks that
+  told every share right.
+- **`--check-every-hash`** turns it off, for the seeds and for whoever wants to.
+  It counts for what comes from then on: what is stored already isn't hashed
+  again.

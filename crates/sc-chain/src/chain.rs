@@ -24,8 +24,8 @@ use sc_primitives::constants::{
 };
 use sc_primitives::{Block, Hash256, Network, RuleHeights, Share, ShareHeader};
 use sc_sharechain::{
-    ComputedPow, PowJob, PrunePlan, Retention, ShareError, ShareStore, StoredShare, check_share,
-    check_share_with_pow, precheck_share, rules as share_rules,
+    ComputedPow, PowJob, PrunePlan, Retention, ShareError, ShareStore, StoredShare, Vouch, Work,
+    check_share, check_share_with_pow, check_vouched_share, precheck_share, rules as share_rules,
 };
 
 use crate::block_index::{BlockIndex, StoredBlock};
@@ -75,7 +75,9 @@ enum PowSource<'a> {
     Compute(&'a mut dyn ProofOfWork),
     /// Computed beforehand from the share's job.
     Computed(&'a ComputedPow),
-    /// The share is held already, with its hash.
+    /// None: a release vouches for the work.
+    Vouched(Vouch),
+    /// The share is held already, and its work is known.
     AlreadyHeld,
 }
 
@@ -582,6 +584,9 @@ impl Chain {
                 now,
                 computed,
             ),
+            PowSource::Vouched(vouch) => {
+                check_vouched_share(&self.shares, &self.blocks, self.network, share, now, vouch)
+            }
             // A share not held has no hash to reuse.
             PowSource::AlreadyHeld => Err(ShareError::ProofOfWorkForAnotherShare),
         }
@@ -595,6 +600,17 @@ impl Chain {
 
         self.choose_best_share();
         Ok(id)
+    }
+
+    /// Adds a share as [`Chain::add_share`] does, without its hash: a release
+    /// vouches for its work (DECISIONS.md, Q184).
+    pub fn add_vouched_share(
+        &mut self,
+        share: &Share,
+        now: u64,
+        vouch: Vouch,
+    ) -> Result<Hash256, ChainError> {
+        self.add_share_from(share, now, PowSource::Vouched(vouch))
     }
 
     /// Checks a block and, if it passes every block rule, adds it to the
@@ -629,6 +645,17 @@ impl Chain {
             None => PowSource::AlreadyHeld,
         };
         self.add_block_from(block, now, source)
+    }
+
+    /// Adds a block as [`Chain::add_block`] does, without its share's hash: a
+    /// release vouches for its work (DECISIONS.md, Q184).
+    pub fn add_vouched_block(
+        &mut self,
+        block: &Block,
+        now: u64,
+        vouch: Vouch,
+    ) -> Result<Hash256, ChainError> {
+        self.add_block_from(block, now, PowSource::Vouched(vouch))
     }
 
     fn add_block_from(
@@ -693,12 +720,19 @@ impl Chain {
         let candidate = &block.candidate;
         let invalid = ChainError::Block;
         let stored_share = self.shares.get(id).expect("the share was just added");
-        let pow_hash = stored_share
-            .pow_hash()
-            .expect("only the genesis share has no proof-of-work hash, and it is a known block");
+        let work = stored_share
+            .work()
+            .expect("only the genesis share has no work, and it is a known block");
 
         // Rule 1, second half.
-        block_rules::proof_of_work_meets_block_difficulty(pow_hash, candidate).map_err(invalid)?;
+        match work {
+            Work::Hashed(hash) => {
+                block_rules::proof_of_work_meets_block_difficulty(&hash, candidate)
+            }
+            Work::Vouched { is_block: true } => Ok(()),
+            Work::Vouched { is_block: false } => Err(BlockError::ProofOfWorkTooWeak),
+        }
+        .map_err(invalid)?;
 
         // Rule 2. The share rules have already found the parent block.
         let parent = self

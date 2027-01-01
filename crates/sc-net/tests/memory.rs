@@ -15,6 +15,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -29,7 +30,9 @@ use sc_primitives::constants::{
     CHAIN_ID_TESTNET, GENESIS_TIMESTAMP, SCHEME_ID_ML_DSA_87, TRANSACTION_SIGNATURE_CONTEXT,
     TRANSACTION_VERSION,
 };
-use sc_primitives::{Address, Block, BlockCandidate, Hash256, Share, Transaction, TransactionBody};
+use sc_primitives::{
+    Address, Block, BlockCandidate, Checkpoint, Hash256, Share, Transaction, TransactionBody,
+};
 use sc_sharechain::payout_window_weights;
 
 const DAY: u64 = 86_400;
@@ -352,6 +355,29 @@ fn next_blocks() {
     println!("  memory at the highest: {}", megabytes(memory().1));
 }
 
+/// The processor time of the threads called `scarecrow-node`, by thread, in
+/// hundredths of a second.
+fn node_threads() -> BTreeMap<u64, u64> {
+    let mut times = BTreeMap::new();
+    for entry in std::fs::read_dir("/proc/self/task").into_iter().flatten() {
+        let path = entry.expect("a thread").path();
+        let stat = std::fs::read_to_string(path.join("stat")).unwrap_or_default();
+        // The name is cut off after 15 letters, and stands in brackets.
+        let Some((name, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        if name.ends_with("scarecrow-node") {
+            let id = path.file_name().unwrap().to_string_lossy().parse().unwrap();
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            let ticks = |at: usize| fields[at].parse::<u64>().unwrap();
+            times.insert(id, ticks(11) + ticks(12));
+        }
+    }
+    times
+}
+
+/// With `CHECKPOINT=<height>` the new node takes the work below that block as
+/// checked (DECISIONS.md, Q184).
 #[test]
 #[ignore = "by hand: a new node catches up from one that loaded a chain that `make` made"]
 fn sync() {
@@ -370,12 +396,40 @@ fn sync() {
     let target = height(&seed);
     let mut config = local_config(vec![seed.listen_address().clone()]);
     config.data_dir = Some(fresh.clone());
+    config.checkpoint = std::env::var("CHECKPOINT").ok().map(|height| {
+        let height: u64 = height.parse().expect("CHECKPOINT is a height");
+        let block = seed
+            .call(move |node| node.chain().blocks().ids_at_height(height)[0])
+            .expect("the node runs");
+        Checkpoint { block, height }
+    });
+    let served_by: Vec<u64> = node_threads().into_keys().collect();
     let began = Instant::now();
     let node = start_node(config, &clock);
     wait_until(24 * 3600, "the new node catches up", || {
         height(&node) >= target
     });
     let took = began.elapsed();
+    let stats = node.call(|node| node.stats()).expect("the node runs");
+    let traffic = node
+        .call(|node| format!("{:?}", node.traffic().totals()))
+        .expect("the node runs");
+    for (thread, hundredths) in node_threads() {
+        let whose = if served_by.contains(&thread) {
+            "the serving node's"
+        } else {
+            "the new node's"
+        };
+        println!(
+            "{whose} own thread: {}.{:02} s",
+            hundredths / 100,
+            hundredths % 100
+        );
+    }
+    println!(
+        "{} hashes, {} taken without; {traffic}",
+        stats.pow_checks, stats.vouched_for
+    );
     drop(node);
     let (_, highest) = memory();
     println!(

@@ -9,6 +9,7 @@
 pub mod address;
 pub mod auth_record;
 pub mod block;
+pub mod checkpoint;
 pub mod constants;
 pub mod encoding;
 pub mod hash;
@@ -21,6 +22,7 @@ pub mod transaction;
 pub use address::Address;
 pub use auth_record::AuthRecord;
 pub use block::{Block, BlockCandidate};
+pub use checkpoint::Checkpoint;
 pub use encoding::{DecodeError, decode, encode};
 pub use hash::Hash256;
 pub use hashes::Hashes;

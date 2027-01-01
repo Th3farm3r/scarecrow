@@ -86,9 +86,9 @@ fn again(dir: PathBuf, live: PathBuf) {
         .collect();
     records.sort_by_key(|record| record.arrival);
     let mut pow = Stored(
-        records
+        real.shares()
             .iter()
-            .map(|record| (sc_crypto::share_id(&record.share.header), record.pow_hash))
+            .map(|share| (*share.id(), *share.pow_hash().expect("it was hashed")))
             .collect(),
     );
     let mut chain = Chain::open(Box::new(NativeRuntime), &dir).unwrap();

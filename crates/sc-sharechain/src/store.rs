@@ -20,6 +20,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -30,12 +31,36 @@ use sc_primitives::{Hash256, Hashes, RuleHeights, Share, ShareHeader};
 use crate::check::CheckedShare;
 use crate::persist::StorageError;
 
+/// What a node knows of the work in a share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    /// Its proof-of-work hash, which meets its difficulty.
+    Hashed(Hash256),
+    /// A release vouches for it, and the hash was not computed: there is none
+    /// to read, and nothing that could be taken for one (DECISIONS.md, Q184).
+    Vouched {
+        /// Whether the share is a block by work.
+        is_block: bool,
+    },
+}
+
+impl Work {
+    /// Whether a share with this work is a block by work: its hash meets its
+    /// candidate's block difficulty, or the release says so.
+    pub fn is_block(&self, share: &Share) -> bool {
+        match self {
+            Work::Hashed(hash) => meets_difficulty(hash, share.candidate.block_difficulty),
+            Work::Vouched { is_block } => *is_block,
+        }
+    }
+}
+
 /// A share in the store, with what the node worked out when it checked it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredShare {
     id: Hash256,
     share: Share,
-    pow_hash: Option<Hash256>,
+    work: Option<Work>,
     cumulative_difficulty: u128,
     arrival: u64,
     /// The newest block on this share's chain, by work: this share if its
@@ -65,9 +90,18 @@ impl StoredShare {
         self.share.header.share_height
     }
 
-    /// The proof-of-work hash. The genesis share has none.
+    /// What is known of its work. The genesis share has none.
+    pub fn work(&self) -> Option<Work> {
+        self.work
+    }
+
+    /// The proof-of-work hash. The genesis share has none, and for a share
+    /// that a release vouches for it was not computed.
     pub fn pow_hash(&self) -> Option<&Hash256> {
-        self.pow_hash.as_ref()
+        match &self.work {
+            Some(Work::Hashed(hash)) => Some(hash),
+            Some(Work::Vouched { .. }) | None => None,
+        }
     }
 
     /// The difficulty of this share, its ancestors and all their uncles,
@@ -103,7 +137,7 @@ impl StoredShare {
         StoredShare {
             id,
             share: record.share,
-            pow_hash: Some(record.pow_hash),
+            work: Some(record.work),
             cumulative_difficulty: record.cumulative_difficulty,
             arrival: record.arrival,
             newest_block,
@@ -115,7 +149,7 @@ impl StoredShare {
     pub fn record(&self) -> Option<ShareRecord> {
         Some(ShareRecord {
             share: self.share.clone(),
-            pow_hash: self.pow_hash?,
+            work: self.work?,
             cumulative_difficulty: self.cumulative_difficulty,
             arrival: self.arrival,
         })
@@ -124,16 +158,68 @@ impl StoredShare {
 
 /// A share as this node stores it on disk: the share, and what the node
 /// worked out when it checked it.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+///
+/// A record with a hash is written as it was before releases vouched for
+/// shares: the share, which begins with its version, the hash and the rest. One
+/// without begins with [`VOUCHED`], which is no version, and says in the next
+/// byte whether the share is a block. An older release that meets one stops and
+/// says that its data is corrupt.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareRecord {
     /// The share: its header and its block candidate.
     pub share: Share,
-    /// Its proof-of-work hash.
-    pub pow_hash: Hash256,
+    /// What is known of its work.
+    pub work: Work,
     /// The cumulative difficulty of its chain, up to and including it.
     pub cumulative_difficulty: u128,
     /// Its position in the order this node received shares.
     pub arrival: u64,
+}
+
+/// The first byte of the record of a share without a hash.
+pub const VOUCHED: u8 = 0xFF;
+
+impl BorshSerialize for ShareRecord {
+    fn serialize<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        match &self.work {
+            Work::Hashed(hash) => {
+                if self.share.header.version == VOUCHED {
+                    return Err(io::Error::other("a share version that marks no hash"));
+                }
+                self.share.serialize(writer)?;
+                hash.serialize(writer)?;
+            }
+            Work::Vouched { is_block } => {
+                VOUCHED.serialize(writer)?;
+                is_block.serialize(writer)?;
+                self.share.serialize(writer)?;
+            }
+        }
+        self.cumulative_difficulty.serialize(writer)?;
+        self.arrival.serialize(writer)
+    }
+}
+
+impl BorshDeserialize for ShareRecord {
+    fn deserialize_reader<R: Read>(reader: &mut R) -> io::Result<ShareRecord> {
+        let first = u8::deserialize_reader(reader)?;
+        let (share, work) = if first == VOUCHED {
+            let is_block = bool::deserialize_reader(reader)?;
+            (
+                Share::deserialize_reader(reader)?,
+                Work::Vouched { is_block },
+            )
+        } else {
+            let share = Share::deserialize_reader(&mut [first].chain(&mut *reader))?;
+            (share, Work::Hashed(Hash256::deserialize_reader(reader)?))
+        };
+        Ok(ShareRecord {
+            share,
+            work,
+            cumulative_difficulty: u128::deserialize_reader(reader)?,
+            arrival: u64::deserialize_reader(reader)?,
+        })
+    }
 }
 
 /// The stored shares, as the store reads those it does not hold in memory.
@@ -272,7 +358,7 @@ impl ShareStore {
         let genesis = Arc::new(StoredShare {
             id: genesis_id,
             share: genesis,
-            pow_hash: None,
+            work: None,
             cumulative_difficulty: 0,
             arrival: 0,
             newest_block: genesis_id,
@@ -333,17 +419,17 @@ impl ShareStore {
     /// Where there is a disk, the caller stores the share there before it
     /// asks the store for anything else.
     pub fn insert(&mut self, checked: CheckedShare) -> Arc<StoredShare> {
-        let (id, share, pow_hash, cumulative_difficulty) = checked.into_parts();
+        let (id, share, work, cumulative_difficulty) = checked.into_parts();
         if let Some(held) = self.get(&id) {
             return held;
         }
         let arrival = self.next_arrival;
         self.next_arrival += 1;
-        let newest_block = self.newest_block_of(&id, &share, &pow_hash);
+        let newest_block = self.newest_block_of(&id, &share, &work);
         let stored = Arc::new(StoredShare {
             id,
             share,
-            pow_hash: Some(pow_hash),
+            work: Some(work),
             cumulative_difficulty,
             arrival,
             newest_block,
@@ -358,10 +444,10 @@ impl ShareStore {
     }
 
     /// The newest block on the chain of a share that is about to be placed:
-    /// the share itself if its hash meets its candidate's block difficulty,
-    /// otherwise its parent's newest block.
-    fn newest_block_of(&self, id: &Hash256, share: &Share, pow_hash: &Hash256) -> Hash256 {
-        if is_block_by_work(share, pow_hash) {
+    /// the share itself if it is a block by work, otherwise its parent's newest
+    /// block.
+    fn newest_block_of(&self, id: &Hash256, share: &Share, work: &Work) -> Hash256 {
+        if work.is_block(share) {
             return *id;
         }
         let parent = self.get(&share.header.prev_share);
@@ -624,9 +710,4 @@ impl ShareStore {
         }
         Some(best)
     }
-}
-
-/// Whether a share with this hash is a block by work.
-pub fn is_block_by_work(share: &Share, pow_hash: &Hash256) -> bool {
-    meets_difficulty(pow_hash, share.candidate.block_difficulty)
 }

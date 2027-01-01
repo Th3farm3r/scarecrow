@@ -197,6 +197,11 @@ scarecrowd --rpc-public 0.0.0.0:443 \
     --rpc-public-cert <file> --rpc-public-key <file>
 ```
 
+`--check-every-hash` makes a new node check the proof of work of the whole
+chain. Without it, the node takes the work below one block as checked, which
+the release names, and checks every other rule all the same. A node that others
+catch up from should be given it.
+
 Every address refuses a request whose Host header it does not serve: a
 loopback address serves loopback names, and a certificate adds the names it
 is for. A reverse proxy in front of a loopback address must send a loopback

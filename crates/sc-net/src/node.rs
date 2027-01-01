@@ -60,18 +60,19 @@ use sc_primitives::constants::{
     DEFAULT_P2P_PORT, GENESIS_TIMESTAMP, TIMESTAMP_FUTURE_LIMIT_SECS, TRANSACTION_VERSION,
 };
 use sc_primitives::{
-    Block, BlockCandidate, Hash256, Network, RuleHeights, Share, ShareHeader, Transaction,
+    Block, BlockCandidate, Checkpoint, Hash256, Network, RuleHeights, Share, ShareHeader,
+    Transaction,
 };
-use sc_sharechain::{ComputedPow, KnownBlocks, PowJob, ShareError};
+use sc_sharechain::{ComputedPow, KnownBlocks, PowJob, ShareError, Vouch, VouchedChain};
 use tokio::sync::mpsc;
 
 use crate::answers::{Answers, Offer};
 use crate::clock::Clock;
 use crate::codec::Codec;
 use crate::headers::{
-    HeaderError, HeaderJob, SideHeaders, check_headers_on, check_newer_headers,
-    header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer, is_outdated, locator,
-    lowest_fork,
+    HeaderError, HeaderJob, HeadersToCheckpoint, SideHeaders, Towards, check_headers_on,
+    check_newer_headers, header_pow_meets_block_difficulty, headers_after, is_deep_fork, is_newer,
+    is_outdated, locator, lowest_fork,
 };
 use crate::lead::Lead;
 use crate::peers::{
@@ -222,6 +223,10 @@ pub struct Config {
     /// The heights from which the rules change: the network's own. Tests set
     /// others.
     pub rule_heights: RuleHeights,
+    /// The block up to which a new node takes the work of the chain as
+    /// checked, if it is on it (DECISIONS.md, Q184): this release's own, or
+    /// `None` to check every hash.
+    pub checkpoint: Option<Checkpoint>,
     /// How many check, in all, while the node catches up and its miner is
     /// off: the ones beyond `pow_workers` run at a lower priority.
     pub catch_up_workers: usize,
@@ -245,6 +250,7 @@ impl Config {
             tick: Duration::from_secs(1),
             pow_workers: default_workers(),
             rule_heights: Network::Testnet.rule_heights(),
+            checkpoint: Network::Testnet.checkpoint(),
             catch_up_workers: catch_up_workers(),
         }
     }
@@ -298,7 +304,10 @@ impl From<StorageError> for NetError {
 pub struct NodeStats {
     /// Proof-of-work hashes computed for shares, blocks and headers.
     pub pow_checks: u64,
-    /// Of those, hashes of shares computed ahead of their turn.
+    /// Shares and blocks taken without a hash, because this release vouches
+    /// for their work (Q184).
+    pub vouched_for: u64,
+    /// Of the hashes, those of shares computed ahead of their turn.
     pub hashed_ahead: u64,
     /// Unsolicited shares and blocks dropped unchecked past a peer's budget.
     pub dropped_over_budget: u64,
@@ -556,6 +565,33 @@ enum Check {
     },
 }
 
+/// What is known of the chain below the checkpoint (DECISIONS.md, Q184).
+#[derive(Debug)]
+enum BelowCheckpoint {
+    /// Every hash is checked: there is no checkpoint, it is passed, or no peer
+    /// has shown a chain with it.
+    Nothing,
+    /// The IDs of its headers are being fetched from `from`.
+    Asking {
+        headers: HeadersToCheckpoint,
+        from: Option<PeerId>,
+        /// When that peer was first asked.
+        since: Instant,
+        /// The peers whose chain does not hold it, or that did not send it.
+        without: BTreeSet<PeerId>,
+    },
+    /// The chain is known, and the work of its shares is vouched for.
+    Known(VouchedChain),
+}
+
+/// What is known of an item's work when the other rules have passed.
+enum Proof<'a> {
+    /// Its share is held already.
+    Held,
+    Hashed(&'a ComputedPow),
+    Vouched(Vouch),
+}
+
 /// A batch of headers whose hashes are being checked.
 #[derive(Clone, Debug)]
 struct HeaderBatch {
@@ -633,8 +669,10 @@ const SIDE_BLOCKS_AT_ONCE: usize = 64;
 #[derive(Clone, Debug)]
 enum Pending {
     Handshake,
+    /// `to_checkpoint`: for their IDs alone, up to the checkpoint (Q184).
     Headers {
         max: u16,
+        to_checkpoint: bool,
     },
     Blocks(Vec<Hash256>),
     Shares(Vec<Hash256>),
@@ -654,7 +692,10 @@ impl Pending {
     fn of(request: &Request) -> Pending {
         match request {
             Request::Handshake(_) => Pending::Handshake,
-            Request::Headers { max, .. } => Pending::Headers { max: *max },
+            Request::Headers { max, .. } => Pending::Headers {
+                max: *max,
+                to_checkpoint: false,
+            },
             Request::Blocks(ids) => Pending::Blocks(ids.clone()),
             Request::Shares(ids) => Pending::Shares(ids.clone()),
             Request::ShareChain { tip, max } => Pending::ShareChain {
@@ -709,6 +750,7 @@ pub struct Node {
     header_batches: BTreeMap<u64, HeaderBatch>,
     departed: VecDeque<(PeerId, Multiaddr)>,
     headers_from: Option<PeerId>,
+    below_checkpoint: BelowCheckpoint,
     share_chain_from: Option<PeerId>,
     /// The blocks header sync asked for: the next headers wait for these,
     /// and for nothing else that was asked (DECISIONS.md, Q154).
@@ -865,6 +907,18 @@ impl Node {
             })?;
         }
 
+        let below_checkpoint = match config.checkpoint {
+            Some(checkpoint) if chain.best_block().height() < checkpoint.height => {
+                BelowCheckpoint::Asking {
+                    headers: HeadersToCheckpoint::new(checkpoint),
+                    from: None,
+                    since: Instant::now(),
+                    without: BTreeSet::new(),
+                }
+            }
+            _ => BelowCheckpoint::Nothing,
+        };
+
         let stored_peers = chain
             .storage()
             .peers()?
@@ -919,6 +973,7 @@ impl Node {
             header_batches: BTreeMap::new(),
             departed: VecDeque::new(),
             headers_from: None,
+            below_checkpoint,
             share_chain_from: None,
             sync_blocks: BTreeSet::new(),
             batch: None,
@@ -1449,7 +1504,7 @@ impl Node {
             None => {
                 // Held already, or a block whose share is held: no hash is
                 // needed.
-                let outcome = self.finish_item(&item, None)?;
+                let outcome = self.finish_item(&item, Proof::Held)?;
                 self.chain.storage().write_out()?;
                 let added = item.id();
                 if self.judge(item, Source::Local, outcome) {
@@ -1818,13 +1873,17 @@ impl Node {
             if source.unsolicited() && !self.take_budget(source, now) {
                 return Ok(Outcome::Dropped);
             }
-            return Ok(self.finish_item(item, None)?);
+            return Ok(self.finish_item(item, Proof::Held)?);
         };
+        if let Some(vouch) = self.vouch_for(&id) {
+            self.stats.vouched_for += 1;
+            return Ok(self.finish_item(item, Proof::Vouched(vouch))?);
+        }
         // A hash computed ahead, from its header or from a share this node
         // asked for. The share rules check that it is for this share and
         // under the right key.
         if let Some(computed) = self.verified_ahead.remove(&id) {
-            return Ok(self.finish_item(item, Some(&computed))?);
+            return Ok(self.finish_item(item, Proof::Hashed(&computed))?);
         }
         if self.hashing_ahead.contains(&id) {
             return Ok(Outcome::Wait);
@@ -1904,24 +1963,37 @@ impl Node {
         self.checks.insert(ticket, check);
     }
 
+    /// Whether this release vouches for the work of the share with this ID.
+    fn vouch_for(&self, id: &Hash256) -> Option<Vouch> {
+        match &self.below_checkpoint {
+            BelowCheckpoint::Known(chain) => chain.vouch_for(id),
+            _ => None,
+        }
+    }
+
     /// Adds an item whose hash is known, or not needed.
-    fn finish_item(
-        &mut self,
-        item: &Item,
-        computed: Option<&ComputedPow>,
-    ) -> Result<Outcome, StorageError> {
+    fn finish_item(&mut self, item: &Item, proof: Proof<'_>) -> Result<Outcome, StorageError> {
         let now = self.clock.now();
         let share_was_new = !self.chain.shares().contains(&item.id());
-        let result = match (item, computed) {
-            (Item::Share(share), Some(computed)) => {
+        let result = match (item, proof) {
+            (Item::Share(share), Proof::Hashed(computed)) => {
                 self.chain.add_share_with_pow(share, now, computed)
             }
-            // A share with no hash is one the node holds already.
-            (Item::Share(share), None) => Ok(share_id(&share.header)),
-            (Item::Block(block), computed) => self.chain.add_block_with_pow(block, now, computed),
+            (Item::Share(share), Proof::Vouched(vouch)) => {
+                self.chain.add_vouched_share(share, now, vouch)
+            }
+            (Item::Share(share), Proof::Held) => Ok(share_id(&share.header)),
+            (Item::Block(block), Proof::Hashed(computed)) => {
+                self.chain.add_block_with_pow(block, now, Some(computed))
+            }
+            (Item::Block(block), Proof::Vouched(vouch)) => {
+                self.chain.add_vouched_block(block, now, vouch)
+            }
+            (Item::Block(block), Proof::Held) => self.chain.add_block_with_pow(block, now, None),
         };
         match result {
             Ok(id) => {
+                self.added_below_checkpoint(&id);
                 if share_was_new {
                     let _ = self.events.send(NodeEvent::Share {
                         id,
@@ -1961,7 +2033,7 @@ impl Node {
             Check::Item { item, source } => {
                 self.in_check.remove(&item.id());
                 let outcome = match done.result {
-                    Some(Ok(computed)) => self.finish_item(&item, Some(&computed))?,
+                    Some(Ok(computed)) => self.finish_item(&item, Proof::Hashed(&computed))?,
                     // A failure on this machine says nothing about the item.
                     Some(Err(error)) => {
                         tracing::error!("a proof-of-work hash could not be computed: {error}");
@@ -2268,6 +2340,7 @@ impl Node {
     ) -> Result<(), NetError> {
         let source = Source::Sync { peer: from };
         self.stats.items_received += items.len() as u64;
+        self.note_below_checkpoint(&items);
         let mut added = Vec::new();
         let mut waits = BTreeSet::new();
         for item in items {
@@ -2307,6 +2380,7 @@ impl Node {
         let id = share_id(&share.header);
         let floor = self.chain.best_share().share().header.share_difficulty / 4;
         if share.header.share_difficulty < floor
+            || self.vouch_for(&id).is_some()
             || self.chain.shares().contains(&id)
             || self.in_check.contains(&id)
             || self.hashing_ahead.contains(&id)
@@ -2770,6 +2844,13 @@ impl Node {
             (Pending::Handshake, Response::Handshake(handshake)) => {
                 self.on_handshake(peer, handshake);
             }
+            (
+                Pending::Headers {
+                    max,
+                    to_checkpoint: true,
+                },
+                Response::Headers(headers),
+            ) => self.on_headers_to_checkpoint(peer, &headers, max),
             (Pending::Headers { .. }, Response::Headers(headers)) => {
                 self.on_headers(peer, headers);
             }
@@ -2880,6 +2961,160 @@ impl Node {
         }
     }
 
+    /// Asks one of the peers that are ahead for the headers up to the
+    /// checkpoint, if they are still to be fetched. Returns whether sync waits
+    /// for them (DECISIONS.md, Q184).
+    ///
+    /// A peer whose own chain is shorter than that is not asked. If there is
+    /// no other, sync goes on without, and asks the next time.
+    fn ask_to_checkpoint(&mut self, ahead: &[PeerId]) -> bool {
+        let BelowCheckpoint::Asking {
+            headers,
+            from,
+            without,
+            ..
+        } = &mut self.below_checkpoint
+        else {
+            return false;
+        };
+        let checkpoint = headers.checkpoint();
+        if self.chain.best_block().height() >= checkpoint.height {
+            self.below_checkpoint = BelowCheckpoint::Nothing;
+            return false;
+        }
+        let reaches = |peer: &&PeerId| {
+            self.peers
+                .get(peer)
+                .and_then(|state| state.handshake.as_ref())
+                .is_some_and(|handshake| handshake.best_block_height >= checkpoint.height)
+        };
+        let reach: Vec<PeerId> = ahead.iter().filter(reaches).copied().collect();
+        let mut to_ask: Vec<PeerId> = reach
+            .iter()
+            .filter(|peer| !without.contains(peer))
+            .copied()
+            .collect();
+        if to_ask.is_empty() {
+            if !reach.is_empty() {
+                tracing::warn!(
+                    height = checkpoint.height,
+                    block = %checkpoint.block,
+                    "no peer has the block that this release names: every hash is checked"
+                );
+                self.below_checkpoint = BelowCheckpoint::Nothing;
+            }
+            return false;
+        }
+        // The one that sent the last headers goes on. Another starts anew.
+        match from.and_then(|from| to_ask.iter().position(|peer| *peer == from)) {
+            Some(at) => to_ask.swap(0, at),
+            None => *headers = HeadersToCheckpoint::new(checkpoint),
+        }
+        let tip = headers.tip();
+        for (index, peer) in to_ask.into_iter().enumerate() {
+            let tip = tip.filter(|_| index == 0);
+            let mut ids = locator(&self.chain);
+            if let Some(tip) = tip {
+                ids.insert(0, tip);
+                ids.truncate(MAX_LOCATOR_IDS);
+            }
+            let request = Request::Headers {
+                locator: ids,
+                max: MAX_HEADERS_PER_REQUEST,
+            };
+            let pending = Pending::Headers {
+                max: MAX_HEADERS_PER_REQUEST,
+                to_checkpoint: true,
+            };
+            if self.send_request_as(peer, request, pending) {
+                self.headers_from = Some(peer);
+                if let BelowCheckpoint::Asking {
+                    headers,
+                    from,
+                    since,
+                    ..
+                } = &mut self.below_checkpoint
+                {
+                    if tip.is_none() {
+                        *headers = HeadersToCheckpoint::new(checkpoint);
+                        *since = Instant::now();
+                    }
+                    *from = Some(peer);
+                }
+                return true;
+            }
+        }
+        // Their request slots are full: they are asked in a moment.
+        true
+    }
+
+    /// Takes headers on the way to the checkpoint. Nothing in them is hashed
+    /// or kept but their IDs. A peer without the checkpoint is not blamed: its
+    /// chain is followed like any other (DECISIONS.md, Q184).
+    fn on_headers_to_checkpoint(&mut self, peer: PeerId, headers: &[Share], max: u16) {
+        let BelowCheckpoint::Asking {
+            headers: held,
+            from,
+            since,
+            without,
+        } = &mut self.below_checkpoint
+        else {
+            return;
+        };
+        if *from != Some(peer) {
+            return;
+        }
+        match held.take(&self.chain, headers, max) {
+            // Made-up headers cost their sender nothing, so it must not keep
+            // this node waiting with them for long.
+            Ok(Towards::More) if since.elapsed() <= time_to_checkpoint(held.len()) => {}
+            Ok(Towards::Reached(chain)) => {
+                let checkpoint = chain.checkpoint();
+                tracing::info!(
+                    height = checkpoint.height,
+                    block = %checkpoint.block,
+                    "the work below this block is not checked again: this release vouches for it"
+                );
+                self.below_checkpoint = BelowCheckpoint::Known(chain);
+            }
+            Ok(Towards::More | Towards::Elsewhere) | Err(_) => {
+                without.insert(peer);
+                *from = None;
+            }
+        }
+    }
+
+    /// Takes note of what came for the chain below the checkpoint: a share
+    /// that is vouched for vouches for its parent. An answer with a chain of
+    /// shares is gone through from its newest.
+    fn note_below_checkpoint(&mut self, items: &[Item]) {
+        let BelowCheckpoint::Known(chain) = &mut self.below_checkpoint else {
+            return;
+        };
+        for item in items.iter().rev() {
+            if !self.chain.shares().contains(&item.header().prev_share) {
+                chain.note(item.header());
+            }
+        }
+    }
+
+    /// An item was added. Once the checkpoint's own block is, nothing below it
+    /// is to come.
+    fn added_below_checkpoint(&mut self, id: &Hash256) {
+        let BelowCheckpoint::Known(chain) = &mut self.below_checkpoint else {
+            return;
+        };
+        chain.added(id);
+        if self.chain.best_block().height() >= chain.checkpoint().height {
+            tracing::info!(
+                shares = self.stats.vouched_for,
+                "caught up past the block that this release vouches for: \
+                 every hash is checked from here on"
+            );
+            self.below_checkpoint = BelowCheckpoint::Nothing;
+        }
+    }
+
     fn on_headers(&mut self, peer: PeerId, mut headers: Vec<Share>) {
         let heights = self.chain.rule_heights();
         // The peer hasn't heard that the rules changed, and nothing it has
@@ -2958,7 +3193,7 @@ impl Node {
         self.stats.headers_received_again += computed.iter().flatten().count() as u64;
         let mut remaining = 0;
         for (index, job) in jobs.iter().enumerate() {
-            if computed[index].is_none() {
+            if computed[index].is_none() && (newer || self.vouch_for(&job.id).is_none()) {
                 remaining += 1;
                 self.check_pow(job.job.clone(), Check::Header { batch, index });
             }
@@ -3151,19 +3386,21 @@ impl Node {
         }
         let mut wanted = Vec::new();
         for (job, computed) in entry.jobs.iter().zip(&entry.computed) {
-            let computed = computed.as_ref().expect("every hash is back");
-            if let Err(HeaderError::ProofOfWorkTooWeak(_)) =
-                header_pow_meets_block_difficulty(job, computed)
-            {
-                self.ban(entry.peer);
-                return;
+            // Without a hash, this release vouches for it (Q184).
+            if let Some(computed) = computed {
+                if let Err(HeaderError::ProofOfWorkTooWeak(_)) =
+                    header_pow_meets_block_difficulty(job, computed)
+                {
+                    self.ban(entry.peer);
+                    return;
+                }
+                // The block's own check uses this hash, so sync computes each
+                // block's hash once.
+                if self.verified_ahead.len() >= MAX_VERIFIED_AHEAD {
+                    self.verified_ahead.clear();
+                }
+                self.verified_ahead.insert(job.id, *computed);
             }
-            // The block's own check uses this hash, so sync computes each
-            // block's hash once.
-            if self.verified_ahead.len() >= MAX_VERIFIED_AHEAD {
-                self.verified_ahead.clear();
-            }
-            self.verified_ahead.insert(job.id, *computed);
             // A block that waits is here: only what it lacks is missing.
             if !self.requested.contains(&job.id) && self.waiting.rank_of(&job.id) != Some(1) {
                 wanted.push(job.id);
@@ -3394,6 +3631,9 @@ impl Node {
             let mut ahead = self.sync_candidates(now, |handshake| {
                 (handshake.best_block_work > our_work).then_some(handshake.best_block_work)
             });
+            if self.ask_to_checkpoint(&ahead) {
+                return;
+            }
             // The peer of the side headers is asked first, for the headers
             // after their tip (Q159).
             if let Some(side) = &self.side
@@ -4186,7 +4426,7 @@ fn answer_fits(pending: &Pending, response: &Response) -> bool {
         (Pending::Handshake, Response::Handshake(handshake)) => {
             handshake.agent.len() <= MAX_AGENT_BYTES
         }
-        (Pending::Headers { max }, Response::Headers(headers)) => {
+        (Pending::Headers { max, .. }, Response::Headers(headers)) => {
             headers.len() <= usize::from((*max).min(MAX_HEADERS_PER_REQUEST))
         }
         (Pending::Blocks(ids), Response::Blocks(blocks)) => {
@@ -4312,6 +4552,14 @@ fn kind_of_request(request: &Request) -> Option<Kind> {
         Request::Shares(ids) if ids.len() == 1 => Some(Kind::Shares),
         Request::Blocks(_) | Request::Shares(_) => Some(Kind::CatchUp),
     }
+}
+
+/// How long a peer may take to send so many headers on the way to the
+/// checkpoint: ten seconds, and half a second for each answer. At the rate
+/// of answers to one peer (Q158) one takes a tenth of a second.
+fn time_to_checkpoint(headers: usize) -> Duration {
+    let answers = headers / usize::from(MAX_HEADERS_PER_REQUEST);
+    HEADERS_DEADLINE + Duration::from_millis(500) * u32::try_from(answers).unwrap_or(u32::MAX)
 }
 
 /// Whether a request asks for help with catching up, as the upload limit
@@ -4710,10 +4958,14 @@ mod tests {
 
         #[test]
         fn lists_are_no_longer_than_asked_and_kinds_must_match() {
+            let asked_headers = |max| Pending::Headers {
+                max,
+                to_checkpoint: false,
+            };
             let headers = |count| Response::Headers(chain(count));
-            assert!(answer_fits(&Pending::Headers { max: 64 }, &headers(64)));
-            assert!(!answer_fits(&Pending::Headers { max: 64 }, &headers(65)));
-            assert!(!answer_fits(&Pending::Headers { max: 8 }, &headers(9)));
+            assert!(answer_fits(&asked_headers(64), &headers(64)));
+            assert!(!answer_fits(&asked_headers(64), &headers(65)));
+            assert!(!answer_fits(&asked_headers(8), &headers(9)));
             let peers = |count| Response::Peers(vec![String::new(); count]);
             assert!(answer_fits(&Pending::Peers, &peers(32)));
             assert!(!answer_fits(&Pending::Peers, &peers(33)));
